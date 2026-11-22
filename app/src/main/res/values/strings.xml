@@ -235,4 +235,96 @@
     <!-- Donate Preference -->
     <string name="donate_preference_title">Donate</string>
 
+
+
+    <!-- Charcoal & Teal: Welcome HUD -->
+    <string name="welcome_hud_title">Welcome to Termux!</string>
+    <string name="welcome_hud_status_wifi">Wi-Fi status</string>
+    <string name="welcome_hud_status_adb">ADB debugging status</string>
+    <string name="welcome_hud_status_shizuku">Shizuku status</string>
+    <string name="welcome_hud_status_vpn">VPN tunnel status</string>
+
+    <!-- Charcoal & Teal: Drawer -->
+    <string name="drawer_sessions_title">Sessions</string>
+
+    <!-- Charcoal & Teal: Customization preferences -->
+    <string name="pref_category_charcoal_teal">Charcoal Customization</string>
+    <string name="session_starred_desc">Starred session</string>
+    <string name="session_status_idle">Idle</string>
+    <string name="session_status_active">Active</string>
+    <string name="session_status_paused">Paused</string>
+    <string name="action_star_session">Star Session</string>
+    <string name="action_unstar_session">Unstar Session</string>
+    <string name="action_pause_activity">Pause Running Activity</string>
+    <string name="action_resume_activity">Resume Running Activity</string>
+    <string name="pref_category_interface_appearance">Interface &amp; Appearance</string>
+    <string name="pref_category_privacy_security">Privacy &amp; Security</string>
+    <string name="pref_category_power_terminal_ux">Power &amp; Terminal UX</string>
+    <string name="pref_category_environments_packages">Environments, AI &amp; Packages</string>
+    <string name="studio_app_lock_title">Terminal Session Lock (PIN)</string>
+    <string name="studio_app_lock_summary">Require numeric PIN or Biometrics before revealing terminal</string>
+    <string name="studio_change_pin_title">Change Terminal PIN</string>
+    <string name="pref_category_native_upgrades">Privileges &amp; System Bridges</string>
+    <string name="pref_category_termux_app">Termux App &amp; System</string>
+    <string name="studio_ui_font_title">UI font family</string>
+    <string name="studio_accent_palette_title">Color accent palette</string>
+    <string name="studio_infinite_scrollback_title">Infinite terminal scrollback</string>
+    <string name="studio_infinite_scrollback_summary">Dynamically expand scrollback buffer up to available memory</string>
+    <string name="pref_welcome_hud_mode_title">Welcome header</string>
+    <string name="pref_show_status_icons_title">Show status icons</string>
+    <string name="pref_show_status_icons_summary">Wi-Fi, ADB, Shizuku and VPN indicators under \"Welcome to Termux!\"</string>
+    <string name="pref_default_distro_env_title">Default distro environment</string>
+    <string name="pref_enable_shizuku_bridge_title">Shizuku privilege bridge</string>
+    <string name="pref_enable_shizuku_bridge_summary">Bind Shizuku and request permission when Termux opens</string>
+    <string name="pref_biometric_lock_elevated_title">Biometric lock</string>
+    <string name="pref_biometric_lock_elevated_summary">Require biometrics or device credential before revealing the terminal</string>
+    <string name="pref_charcoal_terminal_theme_title">Charcoal terminal theme</string>
+    <string name="pref_charcoal_terminal_theme_summary">#121417 background, #ECEFF1 text and an accent-colored cursor, even without ~/.termux/colors.properties</string>
+
+    <!-- Session sheet -->
+    <string name="action_delete_session">Delete Session</string>
+
+    <!-- About -->
+    <string name="about_screen_title">About</string>
+    <string name="about_action_copy">Copy</string>
+    <string name="about_action_close">Close</string>
+    <string name="about_copied">About info copied to clipboard</string>
+    <string name="about_loading">Loading…</string>
+
+    <!-- Native upgrades -->
+    <string name="pref_category_power_privacy_ux">Power &amp; Terminal UX</string>
+    <string name="studio_cursor_style_title">Terminal cursor style</string>
+    <string name="studio_cursor_blink_rate_title">Terminal cursor blink rate</string>
+    <string name="studio_disable_phantom_killer_title">Disable Android Process Killer</string>
+    <string name="studio_disable_phantom_killer_summary">Prevent Android 12-16 from killing background proot distros and local servers (requires Shizuku)</string>
+    <string name="studio_enable_alt_repos_title">Alternative Repositories &amp; PyPI Wheels</string>
+    <string name="studio_enable_alt_repos_summary">Auto-configure root-repo, x11-repo, tur-repo, glibc-repo &amp; TUR PyPI wheels</string>
+    <string name="studio_toolkit_profile_title">Starter Toolkit Profile</string>
+    <string name="studio_run_toolkit_sync_title">Run Toolkit Sync Now</string>
+    <string name="studio_run_toolkit_sync_summary">Install missing profile packages via apt/pkg and configure modern aliases</string>
+    <string name="studio_incognito_hardened_mode_title">Incognito Hardened Mode</string>
+    <string name="studio_incognito_hardened_mode_summary">FLAG_SECURE, no keyboard learning, HISTFILE=/dev/null &amp; clear tmp on exit</string>
+    <string name="studio_turbo_wakelock_title">Turbo Wakelock &amp; Low-Latency Wi-Fi</string>
+    <string name="studio_turbo_wakelock_summary">Unthrottled CPU partial wake lock and low-latency Wi-Fi lock for background tasks</string>
+    <string name="studio_smart_clipboard_bridge_title">Smart Image/File Clipboard Bridge</string>
+    <string name="studio_smart_clipboard_bridge_summary">Auto-stream clipboard image/file URIs to $PREFIX/tmp and paste POSIX file paths</string>
+    <string name="studio_visual_bell_and_haptics_title">Theme Visual Bell &amp; Crisp Haptics</string>
+    <string name="studio_visual_bell_and_haptics_summary">Subtle 120ms active theme border glow on bell and crisp tap haptics</string>
+
+    <string name="studio_saf_mount_title">Mount Android folder (SAF bridge)</string>
+    <string name="studio_saf_mount_summary">Pick a folder with the system picker; use saf-bridge in the terminal to list, pull, push and sync it</string>
+    <string name="studio_secret_vault_title">Hardware secret vault</string>
+    <string name="studio_secret_vault_summary">Environment variables encrypted with the AndroidKeyStore (AES-256-GCM) and injected into new sessions in memory only</string>
+    <string name="studio_proxy_tunnel_title">Proxy tunnel injector</string>
+    <string name="studio_proxy_tunnel_summary">Export ALL_PROXY / HTTP_PROXY / HTTPS_PROXY into every new session</string>
+    <string name="studio_proxy_endpoint_title">Proxy endpoint</string>
+    <string name="studio_event_hooks_title">Native event hooks</string>
+    <string name="studio_event_hooks_summary">Run scripts in ~/.termux/hooks on Wi-Fi, USB and power changes</string>
+
+    <!-- Remote servers (SFTP / FTP hub, floating pill, sandbox) -->
+    <string name="welcome_hud_status_server">SFTP / FTP servers</string>
+    <string name="welcome_hud_status_error_log">Live Error Log</string>
+    <string name="remote_floating_pill_description">Active remote servers</string>
+    <string name="remote_sandbox_title">Remote interface</string>
+
 </resources>

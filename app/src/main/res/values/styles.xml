@@ -1,17 +1,257 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:android="http://schemas.android.com/apk/res/android">
+<resources xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
 
-    <style name="TermuxAlertDialogStyle" parent="@android:style/Theme.Material.Light.Dialog.Alert">
-        <!-- Seen in buttons on alert dialog: -->
-        <item name="android:colorAccent">#212121</item>
+    <!-- ============================================================
+         Shapes
+         ============================================================ -->
+    <style name="ShapeAppearanceOverlay.Termux.Dialog" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">32dp</item>
     </style>
 
-    <style name="TermuxActivity.Drawer.ButtonBarStyle.Light" parent="@style/Widget.MaterialComponents.Button.TextButton">
-        <item name="android:textColor">@color/black</item>
+    <style name="ShapeAppearanceOverlay.Termux.BottomSheet" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSizeTopLeft">32dp</item>
+        <item name="cornerSizeTopRight">32dp</item>
+        <item name="cornerSizeBottomLeft">0dp</item>
+        <item name="cornerSizeBottomRight">0dp</item>
     </style>
 
-    <style name="TermuxActivity.Drawer.ButtonBarStyle.Dark" parent="@style/Widget.MaterialComponents.Button.TextButton">
-        <item name="android:textColor">@color/white</item>
+    <!-- ============================================================
+         Dialogs. Every accent slot resolves from the active palette through ?attr/studioColor*
+         (set by the ThemeOverlay.Termux.Accent.* overlays), never from a static colour.
+         ============================================================ -->
+
+    <!-- AppCompat / framework AlertDialog (used by androidx.preference ListPreference dialogs) -->
+    <style name="TermuxAlertDialogStyle" parent="Theme.Material3.Dark.Dialog.Alert">
+        <item name="android:colorAccent">?attr/studioColorPrimary</item>
+        <item name="colorAccent">?attr/studioColorPrimary</item>
+        <item name="colorPrimary">?attr/studioColorPrimary</item>
+        <item name="colorSecondary">?attr/studioColorPrimaryLight</item>
+        <item name="colorPrimaryContainer">?attr/studioColorContainer</item>
+        <item name="colorOnPrimaryContainer">?attr/studioColorOnContainer</item>
+        <item name="colorSurface">@color/charcoal_surface</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="android:textColorPrimary">@color/text_primary_charcoal</item>
+        <item name="android:windowBackground">@drawable/dialog_background_rounded</item>
+        <item name="buttonBarPositiveButtonStyle">@style/TermuxDialogButton</item>
+        <item name="buttonBarNegativeButtonStyle">@style/TermuxDialogButton</item>
+        <item name="buttonBarNeutralButtonStyle">@style/TermuxDialogButton</item>
+    </style>
+
+    <!-- MaterialAlertDialogBuilder: #1B1E23 rounded 32dp container + palette action buttons -->
+    <style name="TermuxMaterialAlertDialogTheme" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorPrimary">?attr/studioColorPrimary</item>
+        <item name="colorSecondary">?attr/studioColorPrimaryLight</item>
+        <item name="colorPrimaryContainer">?attr/studioColorContainer</item>
+        <item name="colorOnPrimaryContainer">?attr/studioColorOnContainer</item>
+        <item name="colorSurface">@color/charcoal_surface</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary_charcoal</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.Termux.Dialog</item>
+        <item name="buttonBarPositiveButtonStyle">@style/TermuxDialogButton</item>
+        <item name="buttonBarNegativeButtonStyle">@style/TermuxDialogButton</item>
+        <item name="buttonBarNeutralButtonStyle">@style/TermuxDialogButton</item>
+    </style>
+
+    <style name="TermuxDialogButton" parent="Widget.Material3.Button.TextButton.Dialog">
+        <item name="android:textColor">?attr/studioColorPrimary</item>
+    </style>
+
+    <style name="TermuxBottomSheetDialogTheme" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="colorPrimary">?attr/studioColorPrimary</item>
+        <item name="colorSecondary">?attr/studioColorPrimaryLight</item>
+        <item name="colorPrimaryContainer">?attr/studioColorContainer</item>
+        <item name="colorOnPrimaryContainer">?attr/studioColorOnContainer</item>
+        <item name="colorSurface">@color/charcoal_surface</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface_high</item>
+        <item name="colorSurfaceContainerLow">@color/charcoal_surface</item>
+        <item name="bottomSheetStyle">@style/TermuxBottomSheetStyle</item>
+    </style>
+
+    <style name="TermuxBottomSheetStyle" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.Termux.BottomSheet</item>
+        <item name="backgroundTint">@color/charcoal_surface</item>
+    </style>
+
+    <!-- ============================================================
+         Preferences (SettingsActivity)
+         ============================================================ -->
+    <style name="TermuxPreferenceThemeOverlay" parent="@style/PreferenceThemeOverlay">
+        <item name="switchPreferenceCompatStyle">@style/TermuxSwitchPreferenceCompat</item>
+    </style>
+
+    <!-- Renders every SwitchPreferenceCompat as a Material 3 MaterialSwitch (palette active track) -->
+    <style name="TermuxSwitchPreferenceCompat" parent="@style/Preference.SwitchPreferenceCompat.Material">
+        <item name="android:widgetLayout">@layout/preference_widget_material_switch</item>
+        <item name="widgetLayout">@layout/preference_widget_material_switch</item>
+    </style>
+
+    <!-- ============================================================
+         Drawer
+         ============================================================ -->
+
+    <!-- Pill-shaped Material 3 tonal button: palette container fill, palette on-container text/icon -->
+    <style name="TermuxDrawerTonalButton" parent="Widget.Material3.Button.TonalButton.Icon">
+        <item name="backgroundTint">?attr/studioColorContainer</item>
+        <item name="android:textColor">?attr/studioColorOnContainer</item>
+        <item name="iconTint">?attr/studioColorOnContainer</item>
+        <item name="rippleColor">?attr/studioColorRipple</item>
+        <item name="iconSize">18dp</item>
+        <item name="iconPadding">6dp</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">58dp</item>
+        <item name="cornerRadius">29dp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">16dp</item>
+    </style>
+
+    <!-- Legacy drawer ButtonBar styles (kept for theme attribute compatibility) -->
+    <style name="TermuxActivity.Drawer.ButtonBarStyle.Light" parent="@style/Widget.Material3.Button.TextButton">
+        <item name="android:textColor">?attr/studioColorPrimaryLight</item>
+    </style>
+
+    <style name="TermuxActivity.Drawer.ButtonBarStyle.Dark" parent="@style/Widget.Material3.Button.TextButton">
+        <item name="android:textColor">?attr/studioColorPrimaryLight</item>
+    </style>
+
+    <!-- ============================================================
+         Accent Theme Overlays: 4 matched tonal roles per palette.
+           primary          -> colorPrimary, colorAccent (+android:colorAccent), colorControlActivated
+           primaryLight     -> colorSecondary
+           primaryContainer -> colorPrimaryContainer / colorSecondaryContainer
+           onPrimaryContainer -> colorOnPrimaryContainer / colorOnSecondaryContainer
+         ============================================================ -->
+    <style name="ThemeOverlay.Termux.Accent.Teal" parent="">
+        <item name="colorPrimary">#26A69A</item>
+        <item name="colorAccent">#26A69A</item>
+        <item name="android:colorAccent">#26A69A</item>
+        <item name="colorSecondary">#80CBC4</item>
+        <item name="colorPrimaryContainer">#004D40</item>
+        <item name="colorOnPrimaryContainer">#A7FFEB</item>
+        <item name="colorSecondaryContainer">#004D40</item>
+        <item name="colorOnSecondaryContainer">#A7FFEB</item>
+        <item name="colorControlActivated">#26A69A</item>
+        <item name="colorControlHighlight">#3326A69A</item>
+        <item name="studioColorPrimary">#26A69A</item>
+        <item name="studioColorPrimaryLight">#80CBC4</item>
+        <item name="studioColorContainer">#004D40</item>
+        <item name="studioColorOnContainer">#A7FFEB</item>
+        <item name="studioColorRipple">#3326A69A</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.BurntRed" parent="">
+        <item name="colorPrimary">#E5533D</item>
+        <item name="colorAccent">#E5533D</item>
+        <item name="android:colorAccent">#E5533D</item>
+        <item name="colorSecondary">#FF8A75</item>
+        <item name="colorPrimaryContainer">#5C1910</item>
+        <item name="colorOnPrimaryContainer">#FFDAD4</item>
+        <item name="colorSecondaryContainer">#5C1910</item>
+        <item name="colorOnSecondaryContainer">#FFDAD4</item>
+        <item name="colorControlActivated">#E5533D</item>
+        <item name="colorControlHighlight">#33E5533D</item>
+        <item name="studioColorPrimary">#E5533D</item>
+        <item name="studioColorPrimaryLight">#FF8A75</item>
+        <item name="studioColorContainer">#5C1910</item>
+        <item name="studioColorOnContainer">#FFDAD4</item>
+        <item name="studioColorRipple">#33E5533D</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.RoyalBlue" parent="">
+        <item name="colorPrimary">#3D7EFF</item>
+        <item name="colorAccent">#3D7EFF</item>
+        <item name="android:colorAccent">#3D7EFF</item>
+        <item name="colorSecondary">#8AB4FF</item>
+        <item name="colorPrimaryContainer">#0D2B6B</item>
+        <item name="colorOnPrimaryContainer">#D6E3FF</item>
+        <item name="colorSecondaryContainer">#0D2B6B</item>
+        <item name="colorOnSecondaryContainer">#D6E3FF</item>
+        <item name="colorControlActivated">#3D7EFF</item>
+        <item name="colorControlHighlight">#333D7EFF</item>
+        <item name="studioColorPrimary">#3D7EFF</item>
+        <item name="studioColorPrimaryLight">#8AB4FF</item>
+        <item name="studioColorContainer">#0D2B6B</item>
+        <item name="studioColorOnContainer">#D6E3FF</item>
+        <item name="studioColorRipple">#333D7EFF</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.MustardYellow" parent="">
+        <item name="colorPrimary">#E0B020</item>
+        <item name="colorAccent">#E0B020</item>
+        <item name="android:colorAccent">#E0B020</item>
+        <item name="colorSecondary">#FFD54F</item>
+        <item name="colorPrimaryContainer">#4D3B00</item>
+        <item name="colorOnPrimaryContainer">#FFECB3</item>
+        <item name="colorSecondaryContainer">#4D3B00</item>
+        <item name="colorOnSecondaryContainer">#FFECB3</item>
+        <item name="colorControlActivated">#E0B020</item>
+        <item name="colorControlHighlight">#33E0B020</item>
+        <item name="studioColorPrimary">#E0B020</item>
+        <item name="studioColorPrimaryLight">#FFD54F</item>
+        <item name="studioColorContainer">#4D3B00</item>
+        <item name="studioColorOnContainer">#FFECB3</item>
+        <item name="studioColorRipple">#33E0B020</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.DustyPink" parent="">
+        <item name="colorPrimary">#E091A3</item>
+        <item name="colorAccent">#E091A3</item>
+        <item name="android:colorAccent">#E091A3</item>
+        <item name="colorSecondary">#F4B8C6</item>
+        <item name="colorPrimaryContainer">#592633</item>
+        <item name="colorOnPrimaryContainer">#FFD9E1</item>
+        <item name="colorSecondaryContainer">#592633</item>
+        <item name="colorOnSecondaryContainer">#FFD9E1</item>
+        <item name="colorControlActivated">#E091A3</item>
+        <item name="colorControlHighlight">#33E091A3</item>
+        <item name="studioColorPrimary">#E091A3</item>
+        <item name="studioColorPrimaryLight">#F4B8C6</item>
+        <item name="studioColorContainer">#592633</item>
+        <item name="studioColorOnContainer">#FFD9E1</item>
+        <item name="studioColorRipple">#33E091A3</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.SageGreen" parent="">
+        <item name="colorPrimary">#66BB6A</item>
+        <item name="colorAccent">#66BB6A</item>
+        <item name="android:colorAccent">#66BB6A</item>
+        <item name="colorSecondary">#A5D6A7</item>
+        <item name="colorPrimaryContainer">#1B4D20</item>
+        <item name="colorOnPrimaryContainer">#C8E6C9</item>
+        <item name="colorSecondaryContainer">#1B4D20</item>
+        <item name="colorOnSecondaryContainer">#C8E6C9</item>
+        <item name="colorControlActivated">#66BB6A</item>
+        <item name="colorControlHighlight">#3366BB6A</item>
+        <item name="studioColorPrimary">#66BB6A</item>
+        <item name="studioColorPrimaryLight">#A5D6A7</item>
+        <item name="studioColorContainer">#1B4D20</item>
+        <item name="studioColorOnContainer">#C8E6C9</item>
+        <item name="studioColorRipple">#3366BB6A</item>
+    </style>
+
+    <style name="ThemeOverlay.Termux.Accent.Lavender" parent="">
+        <item name="colorPrimary">#9D84E8</item>
+        <item name="colorAccent">#9D84E8</item>
+        <item name="android:colorAccent">#9D84E8</item>
+        <item name="colorSecondary">#C5B4F5</item>
+        <item name="colorPrimaryContainer">#31225E</item>
+        <item name="colorOnPrimaryContainer">#EADDFF</item>
+        <item name="colorSecondaryContainer">#31225E</item>
+        <item name="colorOnSecondaryContainer">#EADDFF</item>
+        <item name="colorControlActivated">#9D84E8</item>
+        <item name="colorControlHighlight">#339D84E8</item>
+        <item name="studioColorPrimary">#9D84E8</item>
+        <item name="studioColorPrimaryLight">#C5B4F5</item>
+        <item name="studioColorContainer">#31225E</item>
+        <item name="studioColorOnContainer">#EADDFF</item>
+        <item name="studioColorRipple">#339D84E8</item>
     </style>
 
 </resources>

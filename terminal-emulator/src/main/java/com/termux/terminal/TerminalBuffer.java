@@ -33,6 +33,8 @@ public final class TerminalBuffer {
     private int mActiveTranscriptRows = 0;
     /** The index in the circular buffer where the visible screen starts. */
     private int mScreenFirstRow = 0;
+    /** Monotonic count of lines scrolled off the top, used to adjust command start rows accurately. */
+    private long mTotalLinesScrolled = 0;
 
 
     /**
@@ -361,6 +363,14 @@ public final class TerminalBuffer {
                             lastNonSpaceIndex = i + 1;
                 }
 
+                if (oldLine.mIsPromptRow || oldLine.mIsCommandRow) {
+                    TerminalRow destRow = mLines[externalToInternalRow(currentOutputExternalRow)];
+                    if (destRow != null) {
+                        if (oldLine.mIsPromptRow) destRow.mIsPromptRow = true;
+                        if (oldLine.mIsCommandRow) destRow.mIsCommandRow = true;
+                    }
+                }
+
                 int currentOldCol = 0;
                 long styleAtCol = 0;
                 for (int i = 0; i < lastNonSpaceIndex; i++) {
@@ -381,6 +391,10 @@ public final class TerminalBuffer {
                             currentOutputExternalRow++;
                         }
                         currentOutputExternalColumn = 0;
+                        if (oldLine.mIsCommandRow) {
+                            TerminalRow wrappedDestRow = mLines[externalToInternalRow(currentOutputExternalRow)];
+                            if (wrappedDestRow != null) wrappedDestRow.mIsCommandRow = true;
+                        }
                     }
 
                     int offsetDueToCombiningChar = ((displayWidth <= 0 && currentOutputExternalColumn > 0) ? 1 : 0);
@@ -456,8 +470,14 @@ public final class TerminalBuffer {
         // position:
         blockCopyLinesDown(externalToInternalRow(bottomMargin), mScreenRows - bottomMargin);
 
+        // Check if transcript is reaching capacity and attempt dynamic expansion before wrapping
+        if (mActiveTranscriptRows >= mTotalRows - mScreenRows - 1) {
+            expandBufferIfMemoryAllows();
+        }
+
         // Update the screen location in the ring buffer:
         mScreenFirstRow = (mScreenFirstRow + 1) % mTotalRows;
+        mTotalLinesScrolled++;
         // Note that the history has grown if not already full:
         if (mActiveTranscriptRows < mTotalRows - mScreenRows) mActiveTranscriptRows++;
 
@@ -471,6 +491,38 @@ public final class TerminalBuffer {
                 removeScrolledOutTerminalBitmaps(blankRow);
             }
             mLines[blankRow].clear(style);
+        }
+    }
+
+    /**
+     * Dynamically expands {@link #mLines} by 10,000 rows whenever transcript history is about to fill up,
+     * guarded by a safe memory check (max 80% heap usage) to prevent OOM crashes.
+     */
+    private void expandBufferIfMemoryAllows() {
+        try {
+            Runtime runtime = Runtime.getRuntime();
+            long maxMemory = runtime.maxMemory();
+            long allocatedMemory = runtime.totalMemory();
+            long freeMemory = runtime.freeMemory();
+            long usedMemory = allocatedMemory - freeMemory;
+            if (usedMemory > maxMemory * 0.8) {
+                return;
+            }
+
+            int expansionChunk = 10000;
+            int newTotalRows = mTotalRows + expansionChunk;
+            TerminalRow[] newLines = new TerminalRow[newTotalRows];
+
+            for (int i = -mActiveTranscriptRows; i < mScreenRows; i++) {
+                int oldInternal = externalToInternalRow(i);
+                newLines[i + mActiveTranscriptRows] = mLines[oldInternal];
+            }
+
+            mLines = newLines;
+            mScreenFirstRow = mActiveTranscriptRows;
+            mTotalRows = newTotalRows;
+        } catch (OutOfMemoryError oom) {
+            // Out of memory during allocation attempt, preserve existing buffer
         }
     }
 
@@ -623,6 +675,400 @@ public final class TerminalBuffer {
 
         doTerminalBitmapsGC(30000);
         return terminalBitmap.mScrollLines;
+    }
+
+    /**
+     * Extracts the currently decoded sixel image as a cropped {@link Bitmap} and clears the sixel
+     * state, without embedding it inline in the text grid (for the pop-up graphics viewer).
+     */
+    public synchronized Bitmap sixelFinishToBitmap() {
+        if (mTerminalSixel == null) return null;
+        Bitmap result = null;
+        try {
+            Bitmap full = mTerminalSixel.getBitmap();
+            int w = mTerminalSixel.getWidth();
+            int h = mTerminalSixel.getHeight();
+            if (full != null && w > 0 && h > 0) {
+                int cw = Math.min(w, full.getWidth());
+                int ch = Math.min(h, full.getHeight());
+                if (cw > 0 && ch > 0) {
+                    result = Bitmap.createBitmap(full, 0, 0, cw, ch);
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof OutOfMemoryError) System.gc();
+            Logger.logError(mClient, LOG_TAG, "sixelFinishToBitmap failed: " + t.getMessage());
+        } finally {
+            mTerminalSixel = null;
+        }
+        return result;
+    }
+
+    /** Returns the monotonic number of lines scrolled off the top of the screen. */
+    public long getTotalLinesScrolled() {
+        return mTotalLinesScrolled;
+    }
+
+    /** Marks an external row as containing a shell prompt (via OSC 133;A/B). */
+    public void markPromptRow(int externalRow) {
+        if (externalRow < -mActiveTranscriptRows || externalRow >= mScreenRows) return;
+        TerminalRow row = mLines[externalToInternalRow(externalRow)];
+        if (row != null) row.mIsPromptRow = true;
+    }
+
+    /**
+     * Marks a submitted command spanning [startRow..endRow] (starting at {@code startCol} on
+     * {@code startRow}) as bold command rows, ignoring blank Enter presses.
+     */
+    public void markCommandRowsBold(int startRow, int startCol, int endRow) {
+        int minRow = -mActiveTranscriptRows;
+        int sRow = Math.max(minRow, Math.min(startRow, mScreenRows - 1));
+        int eRow = Math.max(sRow, Math.min(endRow, mScreenRows - 1));
+
+        boolean hasNonSpaceCommandText = false;
+        for (int r = sRow; r <= eRow && !hasNonSpaceCommandText; r++) {
+            TerminalRow line = mLines[externalToInternalRow(r)];
+            if (line == null) continue;
+            int colStart = (r == sRow) ? Math.max(0, Math.min(startCol, mColumns)) : 0;
+            int charStart = line.findStartOfColumn(colStart);
+            int charEnd = line.getSpaceUsed();
+            for (int i = charStart; i < charEnd; i++) {
+                if (line.mText[i] != ' ') {
+                    hasNonSpaceCommandText = true;
+                    break;
+                }
+            }
+        }
+        if (!hasNonSpaceCommandText) return;
+
+        for (int r = sRow; r <= eRow; r++) {
+            TerminalRow line = mLines[externalToInternalRow(r)];
+            if (line == null) continue;
+            int colStart = (r == sRow) ? Math.max(0, Math.min(startCol, mColumns)) : 0;
+            line.mIsCommandRow = true;
+            line.applyBoldRange(colStart, mColumns);
+        }
+    }
+
+    /** Returns true if {@code externalRow} is a post-Enter bold command row. */
+    public boolean isCommandRow(int externalRow) {
+        if (externalRow < -mActiveTranscriptRows || externalRow >= mScreenRows) return false;
+        TerminalRow line = mLines[externalToInternalRow(externalRow)];
+        return line != null && line.mIsCommandRow;
+    }
+
+    /** Returns true if {@code externalRow} is marked as a shell prompt row. */
+    public boolean isPromptRow(int externalRow) {
+        if (externalRow < -mActiveTranscriptRows || externalRow >= mScreenRows) return false;
+        TerminalRow line = mLines[externalToInternalRow(externalRow)];
+        return line != null && line.mIsPromptRow;
+    }
+
+    /**
+     * Given a tapped bold command/prompt row, returns {@code [startRow, endRow]} (inclusive external rows)
+     * covering the full command row(s) AND all regular-weight output lines immediately following the
+     * command up to the next command or prompt row, or {@code null} if {@code tappedRow} is not a
+     * submitted command/prompt row (e.g. an empty active prompt returns {@code null}).
+     */
+    public int[] findCommandAndOutputRange(int tappedRow) {
+        int minRow = -mActiveTranscriptRows;
+        if (tappedRow < minRow || tappedRow >= mScreenRows) return null;
+
+        int cmdStart;
+        int cmdEnd;
+        if (isCommandRow(tappedRow)) {
+            cmdStart = tappedRow;
+            while (cmdStart - 1 >= minRow && isCommandRow(cmdStart - 1)) {
+                cmdStart--;
+            }
+            cmdEnd = tappedRow;
+            while (cmdEnd + 1 < mScreenRows && isCommandRow(cmdEnd + 1)) {
+                cmdEnd++;
+            }
+        } else if (isPromptRow(tappedRow) && tappedRow + 1 < mScreenRows && isCommandRow(tappedRow + 1)) {
+            cmdStart = tappedRow;
+            cmdEnd = tappedRow + 1;
+            while (cmdEnd + 1 < mScreenRows && isCommandRow(cmdEnd + 1)) {
+                cmdEnd++;
+            }
+        } else {
+            return null;
+        }
+
+        int finalEnd = cmdEnd;
+        for (int r = cmdEnd + 1; r < mScreenRows; r++) {
+            TerminalRow line = mLines[externalToInternalRow(r)];
+            if (line == null) break;
+            if (line.mIsCommandRow || line.mIsPromptRow) break;
+            finalEnd = r;
+        }
+
+        while (finalEnd > cmdEnd) {
+            TerminalRow line = mLines[externalToInternalRow(finalEnd)];
+            if (line != null && !line.isBlank()) break;
+            finalEnd--;
+        }
+
+        return new int[]{cmdStart, finalEnd};
+    }
+
+    /**
+     * Given a tapped non-blank output row (not a command or prompt row), returns
+     * {@code [startRow, endRow]} (inclusive external rows) covering ONLY that contiguous output
+     * block between surrounding command/prompt boundaries, or {@code null} if blank or not output.
+     */
+    public int[] findOutputBlockRange(int tappedRow) {
+        int minRow = -mActiveTranscriptRows;
+        if (tappedRow < minRow || tappedRow >= mScreenRows) return null;
+
+        TerminalRow tapped = mLines[externalToInternalRow(tappedRow)];
+        if (tapped == null || tapped.isBlank() || tapped.mIsCommandRow || tapped.mIsPromptRow) {
+            return null;
+        }
+
+        int outStart = tappedRow;
+        while (outStart - 1 >= minRow) {
+            TerminalRow prev = mLines[externalToInternalRow(outStart - 1)];
+            if (prev == null || prev.mIsCommandRow || prev.mIsPromptRow) break;
+            outStart--;
+        }
+
+        int outEnd = tappedRow;
+        while (outEnd + 1 < mScreenRows) {
+            TerminalRow next = mLines[externalToInternalRow(outEnd + 1)];
+            if (next == null || next.mIsCommandRow || next.mIsPromptRow) break;
+            outEnd++;
+        }
+
+        while (outStart < tappedRow) {
+            TerminalRow line = mLines[externalToInternalRow(outStart)];
+            if (line != null && !line.isBlank()) break;
+            outStart++;
+        }
+        while (outEnd > tappedRow) {
+            TerminalRow line = mLines[externalToInternalRow(outEnd)];
+            if (line != null && !line.isBlank()) break;
+            outEnd--;
+        }
+
+        if (outEnd < outStart) return null;
+        return new int[]{outStart, outEnd};
+    }
+
+    /**
+     * Given a tapped bold command row, returns {@code [startRow, endRow]} (inclusive external rows)
+     * covering all regular-weight output lines immediately following the command up to the next
+     * command or prompt row, or {@code null} if there is no non-blank output.
+     */
+    public int[] findCommandOutputRange(int tappedCommandRow) {
+        if (!isCommandRow(tappedCommandRow)) return null;
+
+        int cmdEnd = tappedCommandRow;
+        while (cmdEnd + 1 < mScreenRows && isCommandRow(cmdEnd + 1)) {
+            cmdEnd++;
+        }
+
+        int outStart = cmdEnd + 1;
+        if (outStart >= mScreenRows) return null;
+
+        int outEnd = outStart - 1;
+        for (int r = outStart; r < mScreenRows; r++) {
+            TerminalRow line = mLines[externalToInternalRow(r)];
+            if (line == null) break;
+            if (line.mIsCommandRow || line.mIsPromptRow) break;
+            outEnd = r;
+        }
+
+        while (outEnd >= outStart) {
+            TerminalRow line = mLines[externalToInternalRow(outEnd)];
+            if (line != null && !line.isBlank()) break;
+            outEnd--;
+        }
+
+        if (outEnd < outStart) return null;
+        return new int[]{outStart, outEnd};
+    }
+
+    /**
+     * Captures a thread-safe snapshot of up to {@code maxLines} lines ending at the bottom of the
+     * screen, returning {@code String[]} along with the starting external row in {@code outFirstRow[0]}.
+     */
+    public String[] snapshotRecentLines(int maxLines, int[] outFirstRow) {
+        int activeHistory = getActiveTranscriptRows();
+        int totalAvailable = activeHistory + mScreenRows;
+        int count = Math.min(Math.max(1, maxLines), totalAvailable);
+        int startRow = mScreenRows - count;
+        if (outFirstRow != null && outFirstRow.length > 0) outFirstRow[0] = startRow;
+
+        String[] result = new String[count];
+        for (int i = 0; i < count; i++) {
+            int extRow = startRow + i;
+            if (extRow < -activeHistory || extRow >= mScreenRows) {
+                result[i] = "";
+                continue;
+            }
+            TerminalRow line = mLines[externalToInternalRow(extRow)];
+            if (line == null) {
+                result[i] = "";
+            } else {
+                int len = line.getSpaceUsed();
+                int lastNonSpace = len - 1;
+                while (lastNonSpace >= 0 && line.mText[lastNonSpace] == ' ') lastNonSpace--;
+                result[i] = (lastNonSpace >= 0) ? new String(line.mText, 0, lastNonSpace + 1) : "";
+            }
+        }
+        return result;
+    }
+
+    /**
+     * A logical (unwrapped) line reconstructed from one or more consecutive physical
+     * {@link TerminalRow}s, retaining exact {@code (externalRow, column)} coordinates for every
+     * character in {@link #text}. Used by Hint Mode so paths/URLs wrapping across the screen edge
+     * are captured intact and highlighted across every wrapped row.
+     */
+    public static final class LogicalLine {
+        public final String text;
+        public final int[] charExtRow;
+        public final int[] charCol;
+
+        public LogicalLine(String text, int[] charExtRow, int[] charCol) {
+            this.text = text;
+            this.charExtRow = charExtRow;
+            this.charCol = charCol;
+        }
+    }
+
+    /**
+     * Captures up to {@code maxPhysicalRows} recent physical rows and joins wrapped continuations
+     * into {@link LogicalLine}s with exact per-character {@code (externalRow, column)} mappings.
+     */
+    public java.util.List<LogicalLine> snapshotLogicalLines(int maxPhysicalRows) {
+        int activeHistory = getActiveTranscriptRows();
+        int totalAvailable = activeHistory + mScreenRows;
+        int count = Math.min(Math.max(1, maxPhysicalRows), totalAvailable);
+        int startRow = mScreenRows - count;
+
+        java.util.ArrayList<LogicalLine> logicalLines = new java.util.ArrayList<>();
+        StringBuilder sb = new StringBuilder(128);
+        int[] rowsBuf = new int[256];
+        int[] colsBuf = new int[256];
+        int bufLen = 0;
+
+        for (int i = 0; i < count; i++) {
+            int extRow = startRow + i;
+            if (extRow < -activeHistory || extRow >= mScreenRows) continue;
+            TerminalRow line = mLines[externalToInternalRow(extRow)];
+            if (line == null) {
+                if (bufLen > 0) {
+                    logicalLines.add(new LogicalLine(
+                        sb.toString(),
+                        java.util.Arrays.copyOf(rowsBuf, bufLen),
+                        java.util.Arrays.copyOf(colsBuf, bufLen)));
+                    sb.setLength(0);
+                    bufLen = 0;
+                }
+                continue;
+            }
+
+            int spaceUsed = line.getSpaceUsed();
+            int lastNonSpace = spaceUsed - 1;
+            while (lastNonSpace >= 0 && line.mText[lastNonSpace] == ' ') lastNonSpace--;
+
+            // Determine whether this physical row wraps into the next physical row.
+            boolean wrapsToNext = false;
+            if (i + 1 < count) {
+                int nextExtRow = extRow + 1;
+                if (nextExtRow >= -activeHistory && nextExtRow < mScreenRows) {
+                    TerminalRow nextLine = mLines[externalToInternalRow(nextExtRow)];
+                    if (nextLine != null && !nextLine.isBlank() && !nextLine.mIsPromptRow
+                            && line.mIsCommandRow == nextLine.mIsCommandRow) {
+                        if (line.mLineWrap) {
+                            wrapsToNext = true;
+                        } else if (lastNonSpace >= 0) {
+                            // Heuristic fallback for full-width wraps where mLineWrap wasn't set
+                            int lastCol = computeLastNonSpaceColumn(line, lastNonSpace);
+                            if (lastCol >= mColumns - 1 && nextLine.getSpaceUsed() > 0 && nextLine.mText[0] != ' ') {
+                                wrapsToNext = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            int limit = wrapsToNext ? spaceUsed : (lastNonSpace + 1);
+            int col = 0;
+            int idx = 0;
+            while (idx < limit) {
+                char c = line.mText[idx];
+                int cp;
+                int charCount;
+                if (Character.isHighSurrogate(c) && idx + 1 < limit && Character.isLowSurrogate(line.mText[idx + 1])) {
+                    cp = Character.toCodePoint(c, line.mText[idx + 1]);
+                    charCount = 2;
+                } else {
+                    cp = c;
+                    charCount = 1;
+                }
+                int w = WcWidth.width(cp);
+                int charColumn = (w <= 0) ? Math.max(0, col - 1) : col;
+
+                if (bufLen + charCount > rowsBuf.length) {
+                    int newCap = Math.max(rowsBuf.length * 2, bufLen + charCount + 64);
+                    rowsBuf = java.util.Arrays.copyOf(rowsBuf, newCap);
+                    colsBuf = java.util.Arrays.copyOf(colsBuf, newCap);
+                }
+                for (int k = 0; k < charCount; k++) {
+                    sb.append(line.mText[idx + k]);
+                    rowsBuf[bufLen] = extRow;
+                    colsBuf[bufLen] = charColumn;
+                    bufLen++;
+                }
+                if (w > 0) col += w;
+                idx += charCount;
+            }
+
+            if (!wrapsToNext) {
+                if (bufLen > 0) {
+                    logicalLines.add(new LogicalLine(
+                        sb.toString(),
+                        java.util.Arrays.copyOf(rowsBuf, bufLen),
+                        java.util.Arrays.copyOf(colsBuf, bufLen)));
+                    sb.setLength(0);
+                    bufLen = 0;
+                }
+            }
+        }
+
+        if (bufLen > 0) {
+            logicalLines.add(new LogicalLine(
+                sb.toString(),
+                java.util.Arrays.copyOf(rowsBuf, bufLen),
+                java.util.Arrays.copyOf(colsBuf, bufLen)));
+        }
+        return logicalLines;
+    }
+
+    private static int computeLastNonSpaceColumn(TerminalRow line, int lastNonSpaceIdx) {
+        int col = 0;
+        int idx = 0;
+        int lastCol = -1;
+        while (idx <= lastNonSpaceIdx) {
+            char c = line.mText[idx];
+            int cp;
+            if (Character.isHighSurrogate(c) && idx + 1 <= lastNonSpaceIdx && Character.isLowSurrogate(line.mText[idx + 1])) {
+                cp = Character.toCodePoint(c, line.mText[idx + 1]);
+                idx += 2;
+            } else {
+                cp = c;
+                idx += 1;
+            }
+            int w = WcWidth.width(cp);
+            if (w > 0) {
+                lastCol = col + w - 1;
+                col += w;
+            }
+        }
+        return lastCol;
     }
 
     /** Clears the {@link #mTerminalSixel} by setting it to `null`. */

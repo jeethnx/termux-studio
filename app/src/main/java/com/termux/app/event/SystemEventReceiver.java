@@ -38,8 +38,27 @@ public class SystemEventReceiver extends BroadcastReceiver {
         if (action == null) return;
 
         switch (action) {
+            case "com.termux.action.HOURLY_MASS_SYNC":
+                if (com.termux.app.custom.StudioPrefsManager.getSharedPreferences(context)
+                    .getBoolean("studio_auto_mass_sync_enabled", true)) {
+                    com.termux.app.custom.StudioMassSyncEngine.runFullAuditAndSync(context, false);
+                }
+                break;
+            case "com.termux.action.ADD_CHECKLIST_PKG":
+                if (intent.getStringExtra("pkg") != null) com.termux.app.custom.StudioUserPackagePlugin.addUserPackage(intent.getStringExtra("pkg"));
+                break;
+            case "com.termux.action.REMOVE_CHECKLIST_PKG":
+                if (intent.getStringExtra("pkg") != null) com.termux.app.custom.StudioUserPackagePlugin.removeUserPackage(intent.getStringExtra("pkg"));
+                break;
+            case "com.termux.action.HARVEST_CHECKLIST_PKGS":
+                com.termux.app.custom.StudioUserPackagePlugin.harvestUserInstalledPackages();
+                break;
             case Intent.ACTION_BOOT_COMPLETED:
                 onActionBootCompleted(context, intent);
+                if (com.termux.app.custom.StudioPrefsManager.getSharedPreferences(context)
+                    .getBoolean("studio_auto_mass_sync_enabled", true)) {
+                    com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(context);
+                }
                 break;
             case Intent.ACTION_PACKAGE_ADDED:
             case Intent.ACTION_PACKAGE_REMOVED:

@@ -204,10 +204,14 @@ public final class TermuxPropertyConstants {
     public static final String VALUE_TERMINAL_CURSOR_STYLE_BLOCK = "block";
     public static final String VALUE_TERMINAL_CURSOR_STYLE_UNDERLINE = "underline";
     public static final String VALUE_TERMINAL_CURSOR_STYLE_BAR = "bar";
+    public static final String VALUE_TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK = "rounded_block";
+    public static final String VALUE_TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK = "hollow_block";
 
     public static final int IVALUE_TERMINAL_CURSOR_STYLE_BLOCK = TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
     public static final int IVALUE_TERMINAL_CURSOR_STYLE_UNDERLINE = TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE;
     public static final int IVALUE_TERMINAL_CURSOR_STYLE_BAR = TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR;
+    public static final int IVALUE_TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK = TerminalEmulator.TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK;
+    public static final int IVALUE_TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK = TerminalEmulator.TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK;
     public static final int DEFAULT_IVALUE_TERMINAL_CURSOR_STYLE = TerminalEmulator.DEFAULT_TERMINAL_CURSOR_STYLE;
 
     /** Defines the bidirectional map for terminal cursor styles and their internal values */
@@ -216,6 +220,8 @@ public final class TermuxPropertyConstants {
             .put(VALUE_TERMINAL_CURSOR_STYLE_BLOCK, IVALUE_TERMINAL_CURSOR_STYLE_BLOCK)
             .put(VALUE_TERMINAL_CURSOR_STYLE_UNDERLINE, IVALUE_TERMINAL_CURSOR_STYLE_UNDERLINE)
             .put(VALUE_TERMINAL_CURSOR_STYLE_BAR, IVALUE_TERMINAL_CURSOR_STYLE_BAR)
+            .put(VALUE_TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK, IVALUE_TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK)
+            .put(VALUE_TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK, IVALUE_TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK)
             .build();
 
 

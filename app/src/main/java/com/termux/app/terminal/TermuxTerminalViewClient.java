@@ -17,8 +17,12 @@ import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.Toast;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
 import com.termux.R;
 import com.termux.app.TermuxActivity;
+import com.termux.app.custom.StudioPrefsManager;
 import com.termux.shared.file.FileUtils;
 import com.termux.shared.interact.MessageDialogUtils;
 import com.termux.shared.interact.ShareUtils;
@@ -229,6 +233,31 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
 
     @Override
+    public boolean hasMultiTapActionConfigured() {
+        return com.termux.app.custom.StudioTapGestureMapper.isAnyMultiTapConfigured(mActivity);
+    }
+
+    @Override
+    public boolean hasTripleTapActionConfigured() {
+        return com.termux.app.custom.StudioTapGestureMapper.isTripleTapConfigured(mActivity);
+    }
+
+    @Override
+    public boolean onDoubleTap(MotionEvent e) {
+        return com.termux.app.custom.StudioTapGestureMapper.execute(mActivity, 2);
+    }
+
+    @Override
+    public boolean onTripleTap(MotionEvent e) {
+        return com.termux.app.custom.StudioTapGestureMapper.execute(mActivity, 3);
+    }
+
+    @Override
+    public boolean isOneTapCopyEnabled() {
+        return com.termux.app.custom.StudioPrefsManager.isOneTapCopyEnabled(mActivity);
+    }
+
+    @Override
     public void copyModeChanged(boolean copyMode) {
         // Disable drawer while copying.
         mActivity.getDrawer().setDrawerLockMode(copyMode ? DrawerLayout.LOCK_MODE_LOCKED_CLOSED : DrawerLayout.LOCK_MODE_UNLOCKED);
@@ -239,6 +268,23 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
     @SuppressLint("RtlHardcoded")
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent e, TerminalSession currentSession) {
+        if (mActivity != null && mActivity.getHintModeController() != null
+            && mActivity.getHintModeController().handleKeyDown(keyCode, e)) {
+            return true;
+        }
+
+        if (mActivity != null && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onTerminalInputStarted();
+            // Accept inline Ghost Text autocomplete / autocorrect on Tab or Right Arrow (no modifiers)
+            if ((keyCode == KeyEvent.KEYCODE_TAB || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+                && !e.isCtrlPressed() && !e.isAltPressed() && !e.isShiftPressed()
+                && mActivity.getNativeUpgradeController().hasActiveGhostSuggestion()) {
+                if (mActivity.getNativeUpgradeController().acceptGhostSuggestion()) {
+                    return true;
+                }
+            }
+        }
+
         if (handleVirtualKeys(keyCode, e, true)) return true;
 
         if (keyCode == KeyEvent.KEYCODE_ENTER && !currentSession.isRunning()) {
@@ -355,10 +401,24 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
         return false;
     }
 
+    @Override
+    public boolean onShowContextMenu() {
+        return mActivity != null && mActivity.showThemedMoreContextMenu();
+    }
+
 
 
     @Override
     public boolean onCodePoint(final int codePoint, boolean ctrlDown, TerminalSession session) {
+        if (mActivity != null && mActivity.getHintModeController() != null
+            && mActivity.getHintModeController().handleCodePoint(codePoint, ctrlDown)) {
+            return true;
+        }
+
+        if (mActivity != null && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onTerminalInputStarted();
+        }
+
         if (mVirtualFnKeyDown) {
             int resultingKeyCode = -1;
             int resultingCodePoint = -1;
@@ -658,9 +718,15 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
     public void setTerminalCursorBlinkerState(boolean start) {
         if (start) {
-            // If set/update the cursor blinking rate is successful, then enable cursor blinker
-            if (mActivity.getTerminalView().setTerminalCursorBlinkerRate(mActivity.getProperties().getTerminalCursorBlinkRate()))
-                mActivity.getTerminalView().setTerminalCursorBlinkerState(true, true);
+            String blinkStr = StudioPrefsManager.getSharedPreferences(mActivity).getString("studio_cursor_blink_rate", null);
+            int blinkRate = mActivity.getProperties().getTerminalCursorBlinkRate();
+            if (blinkStr != null) {
+                try {
+                    blinkRate = Integer.parseInt(blinkStr);
+                } catch (NumberFormatException ignored) {}
+            }
+            if (mActivity.getTerminalView().setTerminalCursorBlinkerRate(blinkRate))
+                mActivity.getTerminalView().setTerminalCursorBlinkerState(blinkRate > 0, true);
             else
                 Logger.logError(LOG_TAG,"Failed to start cursor blinker");
         } else {
@@ -791,12 +857,62 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
     public void doPaste() {
         TerminalSession session = mActivity.getCurrentSession();
-        if (session == null) return;
-        if (!session.isRunning()) return;
+        if (session == null || !session.isRunning()) return;
+
+        boolean smartClipboard = StudioPrefsManager.getSharedPreferences(mActivity).getBoolean("studio_smart_clipboard_bridge", true);
+        if (smartClipboard) {
+            String filePath = checkAndSaveClipboardUri(mActivity);
+            if (filePath != null) {
+                session.getEmulator().paste(filePath);
+                return;
+            }
+        }
 
         String text = ShareUtils.getTextStringFromClipboardIfSet(mActivity, true);
         if (text != null)
             session.getEmulator().paste(text);
+    }
+
+    @Nullable
+    private String checkAndSaveClipboardUri(@NonNull Context context) {
+        try {
+            ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return null;
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return null;
+            ClipData.Item item = clip.getItemAt(0);
+            android.net.Uri uri = item.getUri();
+            if (uri == null) return null;
+
+            String mimeType = context.getContentResolver().getType(uri);
+            String ext = "bin";
+            if (mimeType != null) {
+                String extension = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType);
+                if (extension != null && !extension.isEmpty()) ext = extension;
+            }
+
+            java.io.File tmpDir = new java.io.File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "tmp");
+            if (!tmpDir.exists()) //noinspection ResultOfMethodCallIgnored
+                tmpDir.mkdirs();
+            java.io.File dest = new java.io.File(tmpDir, "clip_" + System.currentTimeMillis() + "." + ext);
+
+            try (java.io.InputStream in = context.getContentResolver().openInputStream(uri);
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dest)) {
+                if (in == null) return null;
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+
+            try {
+                android.system.Os.chmod(dest.getAbsolutePath(), 0600);
+            } catch (Throwable ignored) {}
+
+            return dest.getAbsolutePath();
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "Failed to copy clipboard URI: " + t.getMessage());
+            return null;
+        }
     }
 
 }

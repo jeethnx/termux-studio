@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 Charcoal Palette (Night) -->
+    <color name="charcoal_bg">#121417</color>
+    <color name="charcoal_surface">#1B1E23</color>
+    <color name="charcoal_surface_high">#252A30</color>
+    <color name="charcoal_outline">#2F3640</color>
+    <!-- Neutral pre-overlay fallbacks only. Every real accent comes from StudioThemeEngine palettes. -->
+    <color name="accent_default_primary">#90A4AE</color>
+    <color name="accent_default_primary_light">#CFD8DC</color>
+    <color name="accent_default_container">#37474F</color>
+    <color name="accent_default_on_container">#ECEFF1</color>
+    <color name="accent_default_ripple">#3390A4AE</color>
+    <color name="text_primary_charcoal">#ECEFF1</color>
+    <color name="text_secondary_charcoal">#90A4AE</color>
+    <color name="status_inactive">#888888</color>
+
+    <!-- Welcome HUD status icon tints -->
+    <color name="hud_icon_active">#FFFFFF</color>
+    <color name="hud_icon_inactive">#3A414A</color>
+</resources>

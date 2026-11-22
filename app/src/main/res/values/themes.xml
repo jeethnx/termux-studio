@@ -1,49 +1,200 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!--
-     https://material.io/develop/android/theming/dark
+     Material 3 Charcoal Application Theming.
+     Termux is dark-only in this build, so values-night inherits everything from here.
+
+     The accent slots below are NEUTRAL pre-overlay fallbacks. The real accent (7 palettes) is applied
+     by StudioThemeEngine.applyThemeOverlay() via the ThemeOverlay.Termux.Accent.* styles, which
+     override every tonal role: primary / primaryLight / primaryContainer / onPrimaryContainer.
     -->
 
-    <!-- TermuxApp Light DarkActionBar theme. -->
-    <style name="Theme.TermuxApp.Light.DarkActionBar" parent="Theme.BaseActivity.Light.DarkActionBar"/>
-    <!-- TermuxApp Light NoActionBar theme. -->
-    <style name="Theme.TermuxApp.Light.NoActionBar" parent="Theme.BaseActivity.Light.NoActionBar"/>
+    <!-- Shared accent + surface slots for every base theme -->
+    <style name="Theme.TermuxApp.Light.DarkActionBar" parent="Theme.Material3.Dark">
+        <item name="colorPrimary">@color/accent_default_primary</item>
+        <item name="colorAccent">@color/accent_default_primary</item>
+        <item name="colorOnPrimary">@color/charcoal_bg</item>
+        <item name="colorPrimaryContainer">@color/accent_default_container</item>
+        <item name="colorOnPrimaryContainer">@color/accent_default_on_container</item>
+        <item name="colorPrimaryDark">@color/charcoal_bg</item>
+        <item name="colorSecondary">@color/accent_default_primary_light</item>
+        <item name="colorOnSecondary">@color/charcoal_bg</item>
+        <item name="colorSecondaryContainer">@color/accent_default_container</item>
+        <item name="colorOnSecondaryContainer">@color/accent_default_on_container</item>
+        <item name="studioColorPrimary">@color/accent_default_primary</item>
+        <item name="studioColorPrimaryLight">@color/accent_default_primary_light</item>
+        <item name="studioColorContainer">@color/accent_default_container</item>
+        <item name="studioColorOnContainer">@color/accent_default_on_container</item>
+        <item name="studioColorRipple">@color/accent_default_ripple</item>
+        <item name="android:colorBackground">@color/charcoal_bg</item>
+        <item name="colorOnBackground">@color/text_primary_charcoal</item>
+        <item name="colorSurface">@color/charcoal_bg</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary_charcoal</item>
+        <item name="colorSurfaceContainerLowest">@color/charcoal_bg</item>
+        <item name="colorSurfaceContainerLow">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface_high</item>
+        <item name="colorSurfaceContainerHighest">@color/charcoal_surface_high</item>
+        <item name="colorOutline">@color/charcoal_outline</item>
+        <item name="colorOutlineVariant">@color/charcoal_outline</item>
+        <item name="colorControlActivated">@color/accent_default_primary</item>
+        <item name="colorControlHighlight">@color/accent_default_ripple</item>
+        <item name="android:colorAccent">@color/accent_default_primary</item>
+        <item name="android:windowBackground">@color/charcoal_bg</item>
+        <item name="android:statusBarColor">@color/charcoal_bg</item>
+        <item name="android:navigationBarColor">@color/charcoal_bg</item>
+        <item name="preferenceTheme">@style/TermuxPreferenceThemeOverlay</item>
+        <item name="materialAlertDialogTheme">@style/TermuxMaterialAlertDialogTheme</item>
+        <item name="bottomSheetDialogTheme">@style/TermuxBottomSheetDialogTheme</item>
+        <item name="alertDialogTheme">@style/TermuxAlertDialogStyle</item>
+    </style>
 
-    <!-- TermuxApp DayNight DarkActionBar theme. -->
-    <style name="Theme.TermuxApp.DayNight.DarkActionBar" parent="Theme.BaseActivity.DayNight.DarkActionBar"/>
-    <!-- TermuxApp DayNight NoActionBar theme. -->
-    <style name="Theme.TermuxApp.DayNight.NoActionBar" parent="Theme.BaseActivity.DayNight.NoActionBar"/>
+    <style name="Theme.TermuxApp.Light.NoActionBar" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/accent_default_primary</item>
+        <item name="colorAccent">@color/accent_default_primary</item>
+        <item name="colorOnPrimary">@color/charcoal_bg</item>
+        <item name="colorPrimaryContainer">@color/accent_default_container</item>
+        <item name="colorOnPrimaryContainer">@color/accent_default_on_container</item>
+        <item name="colorPrimaryDark">@color/charcoal_bg</item>
+        <item name="colorSecondary">@color/accent_default_primary_light</item>
+        <item name="colorOnSecondary">@color/charcoal_bg</item>
+        <item name="colorSecondaryContainer">@color/accent_default_container</item>
+        <item name="colorOnSecondaryContainer">@color/accent_default_on_container</item>
+        <item name="studioColorPrimary">@color/accent_default_primary</item>
+        <item name="studioColorPrimaryLight">@color/accent_default_primary_light</item>
+        <item name="studioColorContainer">@color/accent_default_container</item>
+        <item name="studioColorOnContainer">@color/accent_default_on_container</item>
+        <item name="studioColorRipple">@color/accent_default_ripple</item>
+        <item name="android:colorBackground">@color/charcoal_bg</item>
+        <item name="colorOnBackground">@color/text_primary_charcoal</item>
+        <item name="colorSurface">@color/charcoal_bg</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary_charcoal</item>
+        <item name="colorSurfaceContainerLowest">@color/charcoal_bg</item>
+        <item name="colorSurfaceContainerLow">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface_high</item>
+        <item name="colorSurfaceContainerHighest">@color/charcoal_surface_high</item>
+        <item name="colorOutline">@color/charcoal_outline</item>
+        <item name="colorOutlineVariant">@color/charcoal_outline</item>
+        <item name="colorControlActivated">@color/accent_default_primary</item>
+        <item name="colorControlHighlight">@color/accent_default_ripple</item>
+        <item name="android:colorAccent">@color/accent_default_primary</item>
+        <item name="android:windowBackground">@color/charcoal_bg</item>
+        <item name="android:statusBarColor">@color/charcoal_bg</item>
+        <item name="android:navigationBarColor">@color/charcoal_bg</item>
+        <item name="preferenceTheme">@style/TermuxPreferenceThemeOverlay</item>
+        <item name="materialAlertDialogTheme">@style/TermuxMaterialAlertDialogTheme</item>
+        <item name="bottomSheetDialogTheme">@style/TermuxBottomSheetDialogTheme</item>
+        <item name="alertDialogTheme">@style/TermuxAlertDialogStyle</item>
+    </style>
 
+    <!-- TermuxApp DayNight DarkActionBar theme (Used by <application>) -->
+    <style name="Theme.TermuxApp.DayNight.DarkActionBar" parent="Theme.Material3.Dark">
+        <item name="colorPrimary">@color/accent_default_primary</item>
+        <item name="colorAccent">@color/accent_default_primary</item>
+        <item name="colorOnPrimary">@color/charcoal_bg</item>
+        <item name="colorPrimaryContainer">@color/accent_default_container</item>
+        <item name="colorOnPrimaryContainer">@color/accent_default_on_container</item>
+        <item name="colorPrimaryDark">@color/charcoal_bg</item>
+        <item name="colorSecondary">@color/accent_default_primary_light</item>
+        <item name="colorOnSecondary">@color/charcoal_bg</item>
+        <item name="colorSecondaryContainer">@color/accent_default_container</item>
+        <item name="colorOnSecondaryContainer">@color/accent_default_on_container</item>
+        <item name="studioColorPrimary">@color/accent_default_primary</item>
+        <item name="studioColorPrimaryLight">@color/accent_default_primary_light</item>
+        <item name="studioColorContainer">@color/accent_default_container</item>
+        <item name="studioColorOnContainer">@color/accent_default_on_container</item>
+        <item name="studioColorRipple">@color/accent_default_ripple</item>
+        <item name="android:colorBackground">@color/charcoal_bg</item>
+        <item name="colorOnBackground">@color/text_primary_charcoal</item>
+        <item name="colorSurface">@color/charcoal_bg</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary_charcoal</item>
+        <item name="colorSurfaceContainerLowest">@color/charcoal_bg</item>
+        <item name="colorSurfaceContainerLow">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface_high</item>
+        <item name="colorSurfaceContainerHighest">@color/charcoal_surface_high</item>
+        <item name="colorOutline">@color/charcoal_outline</item>
+        <item name="colorOutlineVariant">@color/charcoal_outline</item>
+        <item name="colorControlActivated">@color/accent_default_primary</item>
+        <item name="colorControlHighlight">@color/accent_default_ripple</item>
+        <item name="android:colorAccent">@color/accent_default_primary</item>
+        <item name="android:windowBackground">@color/charcoal_bg</item>
+        <item name="android:statusBarColor">@color/charcoal_bg</item>
+        <item name="android:navigationBarColor">@color/charcoal_bg</item>
+        <item name="preferenceTheme">@style/TermuxPreferenceThemeOverlay</item>
+        <item name="materialAlertDialogTheme">@style/TermuxMaterialAlertDialogTheme</item>
+        <item name="bottomSheetDialogTheme">@style/TermuxBottomSheetDialogTheme</item>
+        <item name="alertDialogTheme">@style/TermuxAlertDialogStyle</item>
+    </style>
 
-    <!-- TermuxActivity DayNight NoActionBar theme. -->
+    <!-- TermuxApp DayNight NoActionBar theme (Used by SettingsActivity) -->
+    <style name="Theme.TermuxApp.DayNight.NoActionBar" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/accent_default_primary</item>
+        <item name="colorAccent">@color/accent_default_primary</item>
+        <item name="colorOnPrimary">@color/charcoal_bg</item>
+        <item name="colorPrimaryContainer">@color/accent_default_container</item>
+        <item name="colorOnPrimaryContainer">@color/accent_default_on_container</item>
+        <item name="colorPrimaryDark">@color/charcoal_bg</item>
+        <item name="colorSecondary">@color/accent_default_primary_light</item>
+        <item name="colorOnSecondary">@color/charcoal_bg</item>
+        <item name="colorSecondaryContainer">@color/accent_default_container</item>
+        <item name="colorOnSecondaryContainer">@color/accent_default_on_container</item>
+        <item name="studioColorPrimary">@color/accent_default_primary</item>
+        <item name="studioColorPrimaryLight">@color/accent_default_primary_light</item>
+        <item name="studioColorContainer">@color/accent_default_container</item>
+        <item name="studioColorOnContainer">@color/accent_default_on_container</item>
+        <item name="studioColorRipple">@color/accent_default_ripple</item>
+        <item name="android:colorBackground">@color/charcoal_bg</item>
+        <item name="colorOnBackground">@color/text_primary_charcoal</item>
+        <item name="colorSurface">@color/charcoal_bg</item>
+        <item name="colorOnSurface">@color/text_primary_charcoal</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary_charcoal</item>
+        <item name="colorSurfaceContainerLowest">@color/charcoal_bg</item>
+        <item name="colorSurfaceContainerLow">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainer">@color/charcoal_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/charcoal_surface_high</item>
+        <item name="colorSurfaceContainerHighest">@color/charcoal_surface_high</item>
+        <item name="colorOutline">@color/charcoal_outline</item>
+        <item name="colorOutlineVariant">@color/charcoal_outline</item>
+        <item name="colorControlActivated">@color/accent_default_primary</item>
+        <item name="colorControlHighlight">@color/accent_default_ripple</item>
+        <item name="android:colorAccent">@color/accent_default_primary</item>
+        <item name="android:windowBackground">@color/charcoal_bg</item>
+        <item name="android:statusBarColor">@color/charcoal_bg</item>
+        <item name="android:navigationBarColor">@color/charcoal_bg</item>
+        <item name="preferenceTheme">@style/TermuxPreferenceThemeOverlay</item>
+        <item name="materialAlertDialogTheme">@style/TermuxMaterialAlertDialogTheme</item>
+        <item name="bottomSheetDialogTheme">@style/TermuxBottomSheetDialogTheme</item>
+        <item name="alertDialogTheme">@style/TermuxAlertDialogStyle</item>
+    </style>
+
+    <!-- TermuxActivity DayNight NoActionBar theme -->
     <style name="Theme.TermuxActivity.DayNight.NoActionBar" parent="Theme.TermuxApp.DayNight.NoActionBar">
-        <!-- Primary brand color. -->
-        <item name="colorPrimary">@color/black</item>
-        <item name="colorPrimaryVariant">@color/black</item>
-
-        <item name="android:windowBackground">@color/black</item>
-
         <!-- Avoid action mode toolbar pushing down terminal content when
              selecting text on pre-6.0 (non-floating toolbar). -->
         <item name="android:windowActionModeOverlay">true</item>
 
-        <item name="android:windowTranslucentStatus">true</item>
-        <item name="android:windowTranslucentNavigation">true</item>
+        <item name="android:windowTranslucentStatus">false</item>
+        <item name="android:windowTranslucentNavigation">false</item>
 
         <!-- https://developer.android.com/training/tv/start/start.html#transition-color -->
         <item name="android:windowAllowReturnTransitionOverlap">true</item>
         <item name="android:windowAllowEnterTransitionOverlap">true</item>
 
         <!-- Left drawer. -->
-        <item name="buttonBarButtonStyle">@style/TermuxActivity.Drawer.ButtonBarStyle.Light</item>
-        <item name="termuxActivityDrawerBackground">@color/white</item>
-        <item name="termuxActivityDrawerImageTint">@color/black</item>
+        <item name="buttonBarButtonStyle">@style/TermuxActivity.Drawer.ButtonBarStyle.Dark</item>
+        <item name="termuxActivityDrawerBackground">@color/charcoal_surface</item>
+        <item name="termuxActivityDrawerImageTint">@color/accent_default_primary</item>
 
-        <!-- Extra keys colors. -->
-        <item name="extraKeysButtonTextColor">@color/white</item>
-        <item name="extraKeysButtonActiveTextColor">@color/red_400</item>
-        <item name="extraKeysButtonBackgroundColor">@color/black</item>
-        <item name="extraKeysButtonActiveBackgroundColor">@color/grey_500</item>
+        <!-- Extra keys colors: #252A30 key caps, #ECEFF1 text, active state tinted from the palette. -->
+        <item name="extraKeysButtonTextColor">@color/text_primary_charcoal</item>
+        <item name="extraKeysButtonActiveTextColor">@color/charcoal_bg</item>
+        <item name="extraKeysButtonBackgroundColor">@color/charcoal_surface_high</item>
+        <item name="extraKeysButtonActiveBackgroundColor">@color/accent_default_container</item>
     </style>
 
 </resources>

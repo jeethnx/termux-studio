@@ -2,7 +2,6 @@ package com.termux.app.terminal;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -17,6 +16,11 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.termux.R;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.termux.app.custom.CharcoalPreferences;
+import com.termux.app.custom.StudioFontHelper;
+import com.termux.app.custom.StudioPrefsManager;
+import com.termux.app.custom.StudioThemeEngine;
 import com.termux.shared.interact.ShareUtils;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 import com.termux.shared.termux.interact.TextInputDialogUtils;
@@ -45,6 +49,9 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     private static final int MAX_SESSIONS = 8;
 
     private SoundPool mBellSoundPool;
+
+    /** Handles of sessions that the user asked to delete and that are waiting for their process to die. */
+    private final java.util.Set<String> mPendingDeletes = new java.util.HashSet<>();
 
     private int mBellSoundId;
 
@@ -118,7 +125,13 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     public void onTextChanged(@NonNull TerminalSession changedSession) {
         if (!mActivity.isVisible()) return;
 
-        if (mActivity.getCurrentSession() == changedSession) mActivity.getTerminalView().onScreenUpdated();
+        if (mActivity.getCurrentSession() == changedSession) {
+            mActivity.getTerminalView().onScreenUpdated();
+
+            // Auto-hide the Welcome HUD once terminal output scrolls.
+            if (mActivity.getNativeUpgradeController() != null)
+                mActivity.getNativeUpgradeController().onTerminalOutput(changedSession);
+        }
     }
 
     @Override
@@ -136,6 +149,44 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     }
 
     @Override
+    public void onGraphicsPayloadReceived(@NonNull TerminalSession session,
+                                          @NonNull com.termux.terminal.TerminalGraphicsPayload payload) {
+        if (!mActivity.isVisible()) return;
+        if (session == mActivity.getCurrentSession()) {
+            mActivity.onGraphicsPayloadReceived(payload);
+        }
+    }
+
+    @Override
+    public void onHintModeCommand(@NonNull TerminalSession session, @NonNull String argument) {
+        if (!mActivity.isVisible()) return;
+        if (session == mActivity.getCurrentSession()) {
+            mActivity.onHintModeCommand(argument);
+        }
+    }
+
+    @Override
+    public void onShellPromptReady(@NonNull TerminalSession session) {
+        if (session == mActivity.getCurrentSession() && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onShellPromptReady(session);
+        }
+    }
+
+    @Override
+    public void onShellCommandStarted(@NonNull TerminalSession session) {
+        if (session == mActivity.getCurrentSession() && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onShellCommandStarted(session);
+        }
+    }
+
+    @Override
+    public void onShellCommandFinished(@NonNull TerminalSession session, int exitCode) {
+        if (session == mActivity.getCurrentSession() && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onShellCommandFinished(session, exitCode);
+        }
+    }
+
+    @Override
     public void onSessionFinished(@NonNull TerminalSession finishedSession) {
         TermuxService service = mActivity.getTermuxService();
 
@@ -144,6 +195,18 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
             mActivity.finishActivityIfNotFinishing();
             return;
         }
+
+        // User chose "Delete Session" in the long-press sheet: the process is now dead, finish removal.
+        if (finishedSession.mHandle != null && mPendingDeletes.remove(finishedSession.mHandle)) {
+            completeDelete(finishedSession);
+            return;
+        }
+
+        if (finishedSession == mActivity.getCurrentSession() && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().hideLoadingOverlay();
+        }
+        com.termux.app.custom.StudioErrorLogManager.getInstance(mActivity)
+            .recordSessionExit(finishedSession.mSessionName, finishedSession.getExitStatus());
 
         int index = service.getIndexOfSession(finishedSession);
 
@@ -258,6 +321,10 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
 
     @Override
     public Integer getTerminalCursorStyle() {
+        String studioStyle = StudioPrefsManager.getSharedPreferences(mActivity).getString("studio_cursor_style", null);
+        if (studioStyle != null && TermuxPropertyConstants.MAP_TERMINAL_CURSOR_STYLE.containsKey(studioStyle)) {
+            return TermuxPropertyConstants.MAP_TERMINAL_CURSOR_STYLE.get(studioStyle);
+        }
         return mActivity.getProperties().getTerminalCursorStyle();
     }
 
@@ -293,6 +360,11 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     public void setCurrentSession(TerminalSession session) {
         if (session == null) return;
 
+        if (mActivity.getCurrentSession() != session && mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().hideLoadingOverlay();
+            mActivity.getNativeUpgradeController().refreshTerminalFact();
+        }
+
         if (mActivity.getTerminalView().attachSession(session)) {
             // notify about switched session if not already displaying the session
             notifyOfSessionChange();
@@ -300,8 +372,18 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
 
         // We call the following even when the session is already being displayed since config may
         // be stale, like current session not selected or scrolled to.
+        int accent = StudioThemeEngine.getActivePalette(mActivity).primary;
+        TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
+        TerminalColors.COLOR_SCHEME.mDefaultColors[254] = accent;
+        if (session.getEmulator() != null && session.getEmulator().mColors != null) {
+            session.getEmulator().mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
+            session.getEmulator().mColors.mCurrentColors[254] = accent;
+        }
         checkAndScrollToSession(session);
         updateBackgroundColor();
+
+        // Re-bind the drawer rows so the active stadium pill follows the current session.
+        termuxSessionListNotifyUpdated();
     }
 
     void notifyOfSessionChange() {
@@ -366,8 +448,8 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         if (service == null) return;
 
         if (service.getTermuxSessionsSize() >= MAX_SESSIONS) {
-            new AlertDialog.Builder(mActivity).setTitle(R.string.title_max_terminals_reached).setMessage(R.string.msg_max_terminals_reached)
-                .setPositiveButton(android.R.string.ok, null).show();
+            StudioFontHelper.applyToDialog(mActivity, new MaterialAlertDialogBuilder(mActivity).setTitle(R.string.title_max_terminals_reached).setMessage(R.string.msg_max_terminals_reached)
+                .setPositiveButton(android.R.string.ok, null).show());
         } else {
             TerminalSession currentSession = mActivity.getCurrentSession();
 
@@ -378,11 +460,18 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
                 workingDirectory = currentSession.getCwd();
             }
 
-            TermuxSession newTermuxSession = service.createTermuxSession(null, null, null, workingDirectory, isFailSafe, sessionName);
+            String resolvedName = (sessionName == null || sessionName.trim().isEmpty())
+                ? (isFailSafe ? "TERMUX (FAILSAFE)" : "TERMUX")
+                : sessionName;
+            TermuxSession newTermuxSession = service.createTermuxSession(null, null, null, workingDirectory, isFailSafe, resolvedName);
             if (newTermuxSession == null) return;
 
             TerminalSession newTerminalSession = newTermuxSession.getTerminalSession();
             setCurrentSession(newTerminalSession);
+
+            if (mActivity.getNativeUpgradeController() != null) {
+                mActivity.getNativeUpgradeController().onTerminalSessionCreated(newTerminalSession, isFailSafe);
+            }
 
             mActivity.getDrawer().closeDrawers();
         }
@@ -455,6 +544,46 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         mActivity.termuxSessionListNotifyUpdated();
     }
 
+    /**
+     * Kill (if running) and remove a session. If it is the last session a fresh default session is
+     * spawned first, so the app never exits.
+     */
+    public void deleteSession(@Nullable TerminalSession session) {
+        if (session == null) return;
+        TermuxService service = mActivity.getTermuxService();
+        if (service == null) return;
+        if (service.getIndexOfSession(session) < 0) return;
+
+        if (session.isRunning()) {
+            if (session.mHandle != null) mPendingDeletes.add(session.mHandle);
+            session.finishIfRunning(); // SIGKILL -> onSessionFinished() -> completeDelete()
+        } else {
+            completeDelete(session);
+        }
+    }
+
+    private void completeDelete(@NonNull TerminalSession session) {
+        TermuxService service = mActivity.getTermuxService();
+        if (service == null) return;
+
+        if (session.mHandle != null) com.termux.app.terminal.TermuxSessionsListViewController.forgetSession(session.mHandle);
+
+        boolean wasCurrent = mActivity.getCurrentSession() == session;
+
+        // Never leave the app without a terminal.
+        if (service.getTermuxSessionsSize() <= 1) {
+            addNewSession(false, null);
+            wasCurrent = false; // addNewSession already switched to the fresh session
+        }
+
+        if (wasCurrent) {
+            removeFinishedSession(session);
+        } else {
+            service.removeTermuxSession(session);
+            termuxSessionListNotifyUpdated();
+        }
+    }
+
     public void checkAndScrollToSession(TerminalSession session) {
         if (!mActivity.isVisible()) return;
         TermuxService service = mActivity.getTermuxService();
@@ -494,7 +623,6 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     public void checkForFontAndColors() {
         try {
             File colorsFile = TermuxConstants.TERMUX_COLOR_PROPERTIES_FILE;
-            File fontFile = TermuxConstants.TERMUX_FONT_FILE;
 
             final Properties props = new Properties();
             if (colorsFile.isFile()) {
@@ -503,15 +631,30 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
                 }
             }
 
+            int accent = StudioThemeEngine.getActivePalette(mActivity).primary;
+            String accentHex = String.format(java.util.Locale.ROOT, "#%06X", accent & 0xFFFFFF);
+            props.setProperty("color254", accentHex);
+
+            // pref_charcoal_terminal_theme: force #121417 background, #ECEFF1 foreground and
+            // palette-colored cursor + prompt (~), even if ~/.termux/colors.properties does not exist yet.
+            if (CharcoalPreferences.isCharcoalTerminalThemeEnabled(
+                com.termux.app.custom.StudioPrefsManager.getSharedPreferences(mActivity))) {
+                CharcoalPreferences.applyCharcoalTerminalColors(mActivity, props);
+            }
+
             TerminalColors.COLOR_SCHEME.updateWith(props);
+            TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
+            TerminalColors.COLOR_SCHEME.mDefaultColors[254] = accent;
             TerminalSession session = mActivity.getCurrentSession();
             if (session != null && session.getEmulator() != null) {
                 session.getEmulator().mColors.reset();
+                session.getEmulator().mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
+                session.getEmulator().mColors.mCurrentColors[254] = accent;
             }
             updateBackgroundColor();
 
-            final Typeface newTypeface = (fontFile.exists() && fontFile.length() > 0) ? Typeface.createFromFile(fontFile) : Typeface.MONOSPACE;
-            mActivity.getTerminalView().setTypeface(newTypeface);
+            // studio_ui_font drives the terminal canvas typeface too ("monospace" honours ~/.termux/font.ttf).
+            StudioFontHelper.applyTerminalFont(mActivity, mActivity.getTerminalView());
         } catch (Exception e) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Error in checkForFontAndColors()", e);
         }

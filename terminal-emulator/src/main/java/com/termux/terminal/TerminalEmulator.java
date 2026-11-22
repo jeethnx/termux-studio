@@ -1,5 +1,7 @@
 package com.termux.terminal;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
@@ -226,7 +228,7 @@ public final class TerminalEmulator {
 
     /** The number of terminal transcript rows that can be scrolled back to. */
     public static final int TERMINAL_TRANSCRIPT_ROWS_MIN = 100;
-    public static final int TERMINAL_TRANSCRIPT_ROWS_MAX = 50000;
+    public static final int TERMINAL_TRANSCRIPT_ROWS_MAX = 500000;
     public static final int DEFAULT_TERMINAL_TRANSCRIPT_ROWS = 2000;
 
 
@@ -235,8 +237,13 @@ public final class TerminalEmulator {
     public static final int TERMINAL_CURSOR_STYLE_BLOCK = 0;
     public static final int TERMINAL_CURSOR_STYLE_UNDERLINE = 1;
     public static final int TERMINAL_CURSOR_STYLE_BAR = 2;
+    public static final int TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK = 3;
+    public static final int TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK = 4;
     public static final int DEFAULT_TERMINAL_CURSOR_STYLE = TERMINAL_CURSOR_STYLE_BLOCK;
-    public static final Integer[] TERMINAL_CURSOR_STYLES_LIST = new Integer[]{TERMINAL_CURSOR_STYLE_BLOCK, TERMINAL_CURSOR_STYLE_UNDERLINE, TERMINAL_CURSOR_STYLE_BAR};
+    public static final Integer[] TERMINAL_CURSOR_STYLES_LIST = new Integer[]{
+        TERMINAL_CURSOR_STYLE_BLOCK, TERMINAL_CURSOR_STYLE_UNDERLINE, TERMINAL_CURSOR_STYLE_BAR,
+        TERMINAL_CURSOR_STYLE_ROUNDED_BLOCK, TERMINAL_CURSOR_STYLE_HOLLOW_BLOCK
+    };
 
     /** The terminal cursor styles. */
     private int mCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE;
@@ -348,8 +355,78 @@ public final class TerminalEmulator {
 
 
 
+    /** Strict 10 MB memory ceiling for buffered Kitty / iTerm2 / Sixel graphics payloads. */
+    public static final int MAX_GRAPHICS_BUFFER_BYTES = 10 * 1024 * 1024;
+
     /** The {@link ITermImage} if an iTerm image command is being processed. */
     private ITermImage mITermImage;
+
+    /** Raw Sixel capture buffer (capped at {@link #MAX_GRAPHICS_BUFFER_BYTES}) for pop-up viewer/dump. */
+    private StringBuilder mSixelRawCapture;
+    private boolean mSixelRawOverflowed = false;
+
+    /** Kitty Graphics Protocol (`ESC _ G ... ST`) state and chunk accumulator (capped at 10 MB). */
+    private boolean mApcIsKitty = false;
+    private final StringBuilder mKittyBase64Accumulator = new StringBuilder();
+    private String mKittyHeaderParams = "";
+    private boolean mKittyOverflowed = false;
+    private int mKittyFormat = 100;
+    private int mKittyWidth = 0;
+    private int mKittyHeight = 0;
+
+    /** OSC 133 shell command boundary tracking for post-Enter bold styling. */
+    private int mCmdStartRow = -1;
+    private int mCmdStartCol = -1;
+    private long mCmdStartScrollSeq = -1;
+
+    /**
+     * Returns the current text typed after the shell prompt (OSC 133;B) up to the cursor
+     * (preserving trailing spaces typed before the cursor), or null if not currently editing
+     * a command on the primary screen.
+     */
+    public String getActivePromptInput() {
+        if (mCmdStartRow < 0 || isAlternateBufferActive()) return null;
+        int scrolled = (int) (mScreen.getTotalLinesScrolled() - mCmdStartScrollSeq);
+        int startRow = mCmdStartRow - scrolled;
+        if (startRow < 0 || startRow > mCursorRow || mCursorRow >= mRows) return null;
+        try {
+            if (startRow == mCursorRow && mCursorCol <= mCmdStartCol) return "";
+            int endCol = Math.max(0, mCursorCol - 1);
+            String raw = (startRow == mCursorRow)
+                ? mScreen.getSelectedText(mCmdStartCol, startRow, endCol, mCursorRow)
+                : mScreen.getSelectedText(mCmdStartCol, startRow, mCursorCol, mCursorRow);
+            if (raw == null) raw = "";
+            // Preserve trailing spaces up to cursor when editing on a single row (e.g. "pkg ")
+            if (startRow == mCursorRow) {
+                int expectedLen = mCursorCol - mCmdStartCol;
+                if (expectedLen > raw.length() && expectedLen - raw.length() <= 4) {
+                    StringBuilder sb = new StringBuilder(raw);
+                    while (sb.length() < expectedLen) sb.append(' ');
+                    raw = sb.toString();
+                }
+            }
+            return raw;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Returns true if the shell is currently at a prompt waiting for command entry (OSC 133;B). */
+    public boolean isAtShellPrompt() {
+        return mCmdStartRow >= 0 && !isAlternateBufferActive();
+    }
+
+    /** Returns true if there is no non-whitespace text after the cursor on the current row. */
+    public boolean isCursorAtEndOfPromptLine() {
+        if (!isAtShellPrompt() || mCursorRow < 0 || mCursorRow >= mRows) return false;
+        if (mCursorCol >= mColumns) return true;
+        try {
+            String after = mScreen.getSelectedText(mCursorCol, mCursorRow, mColumns - 1, mCursorRow);
+            return after == null || after.trim().isEmpty();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
 
 
@@ -1272,7 +1349,18 @@ public final class TerminalEmulator {
                 else if (ESC_DCS__SIXEL) {
                     mSixelCommandPartNum++;
 
-                    boolean isValidDcs = processSixelDcs(dcs);
+                    if (mSixelRawCapture != null && !mSixelRawOverflowed) {
+                        if (mSixelRawCapture.length() + dcs.length() > MAX_GRAPHICS_BUFFER_BYTES) {
+                            mSixelRawOverflowed = true;
+                            mSixelRawCapture.setLength(0);
+                            mScreen.sixelIgnore();
+                            Logger.logWarn(mClient, LOG_TAG, "Sixel graphics payload exceeded 10 MB safety cap; aborted.");
+                        } else {
+                            mSixelRawCapture.append(dcs);
+                        }
+                    }
+
+                    boolean isValidDcs = !mSixelRawOverflowed && processSixelDcs(dcs);
 
                     if (!isValidDcs) {
                         clearTerminalControlArgs();
@@ -1282,9 +1370,19 @@ public final class TerminalEmulator {
                     }
 
                     if (ESC_DCS__ESC && b == '\\') {
-                        int n = mScreen.sixelEnd(mCursorCol, mCursorRow, mCellWidthPixels, mCellHeightPixels);
-                        for(; n > 0; n--) {
-                            doLinefeed();
+                        Bitmap sixelBmp = mScreen.sixelFinishToBitmap();
+                        byte[] rawSixelBytes = (mSixelRawCapture != null && !mSixelRawOverflowed)
+                            ? (mSixelRawCapture.toString() + "\033\\").getBytes(StandardCharsets.UTF_8)
+                            : new byte[0];
+                        if (sixelBmp != null || rawSixelBytes.length > 0) {
+                            mSession.onGraphicsPayloadReceived(new TerminalGraphicsPayload(
+                                TerminalGraphicsPayload.Protocol.SIXEL,
+                                rawSixelBytes,
+                                sixelBmp,
+                                "Sixel DCS (" + rawSixelBytes.length + " bytes)",
+                                sixelBmp != null ? sixelBmp.getWidth() : 0,
+                                sixelBmp != null ? sixelBmp.getHeight() : 0,
+                                0));
                         }
 
                         // Clear DCS args buffer and variables and finish sequence.
@@ -1346,6 +1444,8 @@ public final class TerminalEmulator {
         ESC_DCS__CHECK_IF_SIXEL = true;
         mSixelCommandPartNum = 0;
         mSixelArgsCapacity = null;
+        mSixelRawCapture = null;
+        mSixelRawOverflowed = false;
         mScreen.sixelClear();
     }
 
@@ -1358,6 +1458,9 @@ public final class TerminalEmulator {
             ESC_DCS__SIXEL = true;
             ESC_DCS__CHECK_IF_SIXEL = false;
             mSixelCommandPartNum = 1;
+            mSixelRawOverflowed = false;
+            mSixelRawCapture = new StringBuilder(4096);
+            mSixelRawCapture.append("\033P").append(mTerminalControlArgs);
 
             // Do not actually increase capacity yet, as it will be increased by `doDcs()` after
             // first command has been received, which is checked to see if its a `Raster Attributes`
@@ -2597,7 +2700,13 @@ public final class TerminalEmulator {
                 continueSequence(ESC_APC__ESC);
                 break;
             default:
+                if (mTerminalControlArgs.length() == 0 && b == 'G') {
+                    mApcIsKitty = true;
+                    setTerminalControlArgsMaxLength(MAX_GRAPHICS_BUFFER_BYTES);
+                }
                 if (!collectTerminalControlArgs(b)) return;
+                continueSequence(ESC_APC);
+                break;
         }
     }
 
@@ -2607,8 +2716,9 @@ public final class TerminalEmulator {
     private void receiveApcEsc(final int b) {
         switch (b) {
             case '\\':
-                //doApc();
-                //clearApcTypeVariables();
+                doApc();
+                clearApcTypeVariables();
+                clearTerminalControlArgs();
                 break;
             default:
                 // The ESC character was not followed by a \, so insert the ESC and
@@ -2623,12 +2733,141 @@ public final class TerminalEmulator {
     /**
      * Clear {@link #ESC_APC} type variables.
      */
-    public void clearApcTypeVariables() {}
+    public void clearApcTypeVariables() {
+        mApcIsKitty = false;
+    }
 
     /**
-     * Do {@link #ESC_APC}. Check its docs for more info.
+     * Do {@link #ESC_APC} — handles Kitty Graphics Protocol (`ESC _ G <params>;<base64> ST`)
+     * with a strict 10 MB memory cap and routes completed payloads to the pop-up viewer.
      */
-    private void doApc() {}
+    private void doApc() {
+        if (!mApcIsKitty || mTerminalControlArgs.length() < 1 || mTerminalControlArgs.charAt(0) != 'G') {
+            return;
+        }
+
+        int semi = mTerminalControlArgs.indexOf(";", 1);
+        String params = (semi >= 0) ? mTerminalControlArgs.substring(1, semi) : mTerminalControlArgs.substring(1);
+        String payload = (semi >= 0 && semi + 1 < mTerminalControlArgs.length())
+            ? mTerminalControlArgs.substring(semi + 1) : "";
+
+        char action = 0;
+        int moreChunks = 0;
+        int imageId = 0;
+        int format = -1;
+        int width = -1;
+        int height = -1;
+
+        if (!params.isEmpty()) {
+            String[] parts = params.split(",");
+            for (String part : parts) {
+                int eq = part.indexOf('=');
+                if (eq <= 0 || eq >= part.length() - 1) continue;
+                String k = part.substring(0, eq);
+                String v = part.substring(eq + 1);
+                try {
+                    switch (k) {
+                        case "a": action = v.charAt(0); break;
+                        case "m": moreChunks = Integer.parseInt(v); break;
+                        case "i": imageId = Integer.parseInt(v); break;
+                        case "f": format = Integer.parseInt(v); break;
+                        case "s": width = Integer.parseInt(v); break;
+                        case "v": height = Integer.parseInt(v); break;
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+
+        // Handle Kitty capability query (`a=q`) so CLI tools detect support cleanly.
+        if (action == 'q') {
+            String resp = (imageId > 0) ? ("\033_Gi=" + imageId + ";OK\033\\") : "\033_G;OK\033\\";
+            mSession.write(resp);
+            return;
+        }
+        // Ignore delete/placement-only requests without image payload.
+        if (action == 'd' || action == 'p') {
+            return;
+        }
+
+        if (mKittyBase64Accumulator.length() == 0 && !mKittyOverflowed) {
+            mKittyHeaderParams = params;
+            mKittyFormat = (format > 0) ? format : 100;
+            mKittyWidth = Math.max(0, width);
+            mKittyHeight = Math.max(0, height);
+        } else {
+            if (format > 0) mKittyFormat = format;
+            if (width > 0) mKittyWidth = width;
+            if (height > 0) mKittyHeight = height;
+        }
+
+        if (!mKittyOverflowed && !payload.isEmpty()) {
+            if (mKittyBase64Accumulator.length() + payload.length() > MAX_GRAPHICS_BUFFER_BYTES) {
+                mKittyOverflowed = true;
+                mKittyBase64Accumulator.setLength(0);
+                Logger.logWarn(mClient, LOG_TAG, "Kitty graphics payload exceeded 10 MB safety cap; discarded.");
+            } else {
+                mKittyBase64Accumulator.append(payload);
+            }
+        }
+
+        if (moreChunks == 0) {
+            if (!mKittyOverflowed && mKittyBase64Accumulator.length() > 0) {
+                try {
+                    String b64 = mKittyBase64Accumulator.toString();
+                    byte[] rawBytes = Base64.decode(b64, Base64.DEFAULT);
+                    Bitmap bmp = decodeKittyBitmap(rawBytes, mKittyFormat, mKittyWidth, mKittyHeight);
+                    mSession.onGraphicsPayloadReceived(new TerminalGraphicsPayload(
+                        TerminalGraphicsPayload.Protocol.KITTY,
+                        rawBytes,
+                        bmp,
+                        "Kitty G" + (mKittyHeaderParams.isEmpty() ? "" : " " + mKittyHeaderParams),
+                        bmp != null ? bmp.getWidth() : mKittyWidth,
+                        bmp != null ? bmp.getHeight() : mKittyHeight,
+                        mKittyFormat));
+                } catch (Throwable t) {
+                    if (t instanceof OutOfMemoryError) System.gc();
+                    Logger.logWarn(mClient, LOG_TAG, "Kitty graphics decode failed: " + t.getMessage());
+                }
+            }
+            mKittyBase64Accumulator.setLength(0);
+            mKittyBase64Accumulator.trimToSize();
+            mKittyHeaderParams = "";
+            mKittyOverflowed = false;
+            mKittyFormat = 100;
+            mKittyWidth = 0;
+            mKittyHeight = 0;
+        }
+    }
+
+    private static Bitmap decodeKittyBitmap(byte[] rawBytes, int format, int width, int height) {
+        if (rawBytes == null || rawBytes.length == 0) return null;
+        try {
+            if (format == 100) {
+                return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+            }
+            if ((format == 24 || format == 32) && width > 0 && height > 0 && width <= 4096 && height <= 4096) {
+                int bpp = (format == 32) ? 4 : 3;
+                long expected = (long) width * (long) height * bpp;
+                if (rawBytes.length >= expected) {
+                    int[] pixels = new int[width * height];
+                    int off = 0;
+                    for (int i = 0; i < pixels.length; i++) {
+                        int r = rawBytes[off++] & 0xFF;
+                        int g = rawBytes[off++] & 0xFF;
+                        int bl = rawBytes[off++] & 0xFF;
+                        int a = (bpp == 4) ? (rawBytes[off++] & 0xFF) : 0xFF;
+                        pixels[i] = (a << 24) | (r << 16) | (g << 8) | bl;
+                    }
+                    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+                }
+            }
+            // Fallback: try generic BitmapFactory decode (PNG/JPEG/WebP/GIF)
+            return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+        } catch (Throwable t) {
+            if (t instanceof OutOfMemoryError) System.gc();
+            return null;
+        }
+    }
 
 
 
@@ -2718,8 +2957,7 @@ public final class TerminalEmulator {
                     // > Older versions of tmux have a limit of 256 bytes for the entire sequence.
                     // - https://iterm2.com/documentation-images.html
                     terminalControlArgsCapacity = 256;
-                    terminalControlArgsMaxLength = TerminalBitmap.MAX_BITMAP_SIZE +
-                        /* `1337;File=inline=1;size=209715200;name=xxxxxxxxxxxxxxxxxxxxxxxx;width=8192px;height=8192px;preserveAspectRatio=1:` */ 150;
+                    terminalControlArgsMaxLength = MAX_GRAPHICS_BUFFER_BYTES + 150;
                     break;
             }
 
@@ -2891,6 +3129,55 @@ public final class TerminalEmulator {
                 break;
             case 119: // Reset highlight color.
                 break;
+            case 133: // Shell integration semantic prompt markers (OSC 133;A / B / C / D)
+                if (!textParameter.isEmpty()) {
+                    char marker = textParameter.charAt(0);
+                    if (marker == 'A') {
+                        if (!isAlternateBufferActive()) {
+                            mScreen.markPromptRow(mCursorRow);
+                        }
+                        mCmdStartRow = -1;
+                    } else if (marker == 'B') {
+                        if (!isAlternateBufferActive()) {
+                            mScreen.markPromptRow(mCursorRow);
+                            mCmdStartRow = mCursorRow;
+                            mCmdStartCol = mCursorCol;
+                            mCmdStartScrollSeq = mScreen.getTotalLinesScrolled();
+                            mSession.onShellPromptReady();
+                        }
+                    } else if (marker == 'C') {
+                        if (mCmdStartRow >= 0 && !isAlternateBufferActive()) {
+                            int scrolled = (int) (mScreen.getTotalLinesScrolled() - mCmdStartScrollSeq);
+                            int adjustedStartRow = mCmdStartRow - scrolled;
+                            int endRow = (mCursorCol == 0 && mCursorRow > adjustedStartRow)
+                                ? (mCursorRow - 1) : mCursorRow;
+                            mScreen.markCommandRowsBold(adjustedStartRow, mCmdStartCol, endRow);
+                        }
+                        mCmdStartRow = -1;
+                        mSession.onShellCommandStarted();
+                    } else if (marker == 'D') {
+                        mCmdStartRow = -1;
+                        int exitCode = 0;
+                        int semi = textParameter.indexOf(';');
+                        if (semi >= 0 && semi + 1 < textParameter.length()) {
+                            try {
+                                String codeStr = textParameter.substring(semi + 1).trim();
+                                int nextSemi = codeStr.indexOf(';');
+                                if (nextSemi >= 0) codeStr = codeStr.substring(0, nextSemi);
+                                exitCode = Integer.parseInt(codeStr);
+                            } catch (NumberFormatException ignored) {}
+                        }
+                        mSession.onShellCommandFinished(exitCode);
+                    }
+                }
+                break;
+            case 7777: // Studio Hint Mode trigger: OSC 7777 ; HINT[:arg]
+                if (textParameter.startsWith("HINT")) {
+                    String hintArg = (textParameter.length() > 5 && textParameter.charAt(4) == ':')
+                        ? textParameter.substring(5) : "";
+                    mSession.onHintModeCommand(hintArg);
+                }
+                break;
             case 1337: // iTerm image
                 // - https://iterm2.com/documentation-images.html
                 // - https://iterm2.com/documentation-escape-codes.html
@@ -2970,26 +3257,26 @@ public final class TerminalEmulator {
                         clearTerminalControlArgs();
 
                     if (iTermImage != null && iTermImage.isImageDecoded()) {
-                        // Display image as inline in Terminal.
-                        if (iTermImage.isInline()) {
-                            int[] cursorDelta = mScreen.addTerminalBitmapForImage(iTermImage.getDecodedImage(),
-                                mCursorCol, mCursorRow, mCellWidthPixels, mCellHeightPixels,
-                                iTermImage.getWidth(), iTermImage.getHeight(),
-                                iTermImage.shouldPreserveAspectRatio());
-
-                            int col = cursorDelta[1] + mCursorCol;
-                            if (col < mColumns - 1) {
-                                cursorDelta[0] -= 1;
-                            } else {
-                                col = 0;
+                        byte[] rawBytes = iTermImage.getDecodedImage();
+                        if (rawBytes != null && rawBytes.length <= MAX_GRAPHICS_BUFFER_BYTES) {
+                            Bitmap bmp = null;
+                            try {
+                                bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+                            } catch (Throwable t) {
+                                if (t instanceof OutOfMemoryError) System.gc();
                             }
-                            for (; cursorDelta[0] > 0; cursorDelta[0]--) {
-                                doLinefeed();
-                            }
-                            mCursorCol = col;
+                            String meta = "iTerm2" + (iTermImage.isInline() ? " inline=1" : "")
+                                + (iTermImage.getWidth() > 0 ? " w=" + iTermImage.getWidth() : "")
+                                + (iTermImage.getHeight() > 0 ? " h=" + iTermImage.getHeight() : "");
+                            mSession.onGraphicsPayloadReceived(new TerminalGraphicsPayload(
+                                TerminalGraphicsPayload.Protocol.ITERM2,
+                                rawBytes,
+                                bmp,
+                                meta,
+                                bmp != null ? bmp.getWidth() : iTermImage.getWidth(),
+                                bmp != null ? bmp.getHeight() : iTermImage.getHeight(),
+                                0));
                         }
-                        // Saving files in downloads folder is not supported currently.
-                        else {}
                     }
                     break;
                 } else if (controlCommandPrefix.startsWith("ReportCellSize")) {

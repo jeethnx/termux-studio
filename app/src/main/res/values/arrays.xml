@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Welcome HUD Mode (pref_welcome_hud_mode) -->
+    <string-array name="pref_welcome_hud_mode_entries">
+        <item>Swipe from top edge (Auto-hide)</item>
+        <item>Pinned at top of terminal</item>
+        <item>Hidden</item>
+    </string-array>
+    <string-array name="pref_welcome_hud_mode_values">
+        <item>autohide</item>
+        <item>pinned</item>
+        <item>hidden</item>
+    </string-array>
+
+    <!-- Default Linux Distro Environment (studio_default_distro_env) -->
+    <string-array name="studio_default_distro_env_entries">
+        <item>Termux Native</item>
+        <item>Debian</item>
+        <item>Ubuntu</item>
+        <item>Alpine Linux</item>
+    </string-array>
+    <string-array name="studio_default_distro_env_values">
+        <item>native</item>
+        <item>debian</item>
+        <item>ubuntu</item>
+        <item>alpine</item>
+    </string-array>
+
+    <!-- UI Font Family (studio_ui_font) -->
+    <string-array name="studio_ui_font_entries">
+        <item>Default Rounded</item>
+        <item>Clean Sans</item>
+        <item>Terminal Mono</item>
+        <item>System Default</item>
+    </string-array>
+    <string-array name="studio_ui_font_values">
+        <item>rounded</item>
+        <item>geometric</item>
+        <item>monospace</item>
+        <item>system</item>
+    </string-array>
+
+    <!-- Charcoal Accent Palette (studio_accent_palette) -->
+    <string-array name="studio_accent_palette_entries">
+        <item>Teal (Charcoal &amp; Teal)</item>
+        <item>Burnt Red</item>
+        <item>Royal Blue</item>
+        <item>Mustard Yellow</item>
+        <item>Dusty Pink</item>
+        <item>Sage Green</item>
+        <item>Lavender</item>
+    </string-array>
+    <string-array name="studio_accent_palette_values">
+        <item>teal</item>
+        <item>burnt_red</item>
+        <item>royal_blue</item>
+        <item>mustard_yellow</item>
+        <item>dusty_pink</item>
+        <item>sage_green</item>
+        <item>lavender</item>
+    </string-array>
+
+    <!-- Terminal Cursor Style (studio_cursor_style) -->
+    <string-array name="studio_cursor_style_entries">
+        <item>Rounded Pill Block</item>
+        <item>Hollow Outline Block</item>
+        <item>Solid Block</item>
+        <item>Vertical Slim Bar</item>
+        <item>Low Underline</item>
+    </string-array>
+    <string-array name="studio_cursor_style_values">
+        <item>rounded_block</item>
+        <item>hollow_block</item>
+        <item>block</item>
+        <item>bar</item>
+        <item>underline</item>
+    </string-array>
+
+    <!-- Terminal Cursor Blink Rate (studio_cursor_blink_rate) -->
+    <string-array name="studio_cursor_blink_rate_entries">
+        <item>Steady (No Blink)</item>
+        <item>Smooth Pulse (600ms)</item>
+        <item>Fast Blink (350ms)</item>
+    </string-array>
+    <string-array name="studio_cursor_blink_rate_values">
+        <item>0</item>
+        <item>600</item>
+        <item>350</item>
+    </string-array>
+
+    <!-- Native Encrypted DNS (studio_private_dns_mode) -->
+    <string-array name="studio_dns_entries">
+        <item>Off (System Default)</item>
+        <item>Quad9 (Hardened &amp; Privacy - 9.9.9.9)</item>
+        <item>Cloudflare (Fast &amp; Anonymized)</item>
+        <item>AdGuard (Ad-Block &amp; Malware Shield)</item>
+        <item>Control D (Hardened Tracker Blocker)</item>
+        <item>Mullvad (Zero-Logs Anonymizing DNS)</item>
+        <item>CleanBrowsing (Security Filtered)</item>
+        <item>Custom Hostname...</item>
+    </string-array>
+    <string-array name="studio_dns_values">
+        <item>off</item>
+        <item>dns.quad9.net</item>
+        <item>one.one.one.one</item>
+        <item>dns.adguard.com</item>
+        <item>p0.freedns.controld.com</item>
+        <item>dns.mullvad.net</item>
+        <item>security-filter-dns.cleanbrowsing.org</item>
+        <item>custom</item>
+    </string-array>
+</resources>

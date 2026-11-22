@@ -19,6 +19,14 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.termux.R;
+import com.termux.app.custom.DistroLaunchScript;
+import com.termux.app.custom.NativeEventHookManager;
+import com.termux.app.custom.StudioBootstrapProvisioner;
+import com.termux.app.custom.StudioNativeServices;
+import com.termux.app.custom.StudioPrefsManager;
+import com.termux.app.custom.StudioSuiteProvisioner;
+import com.termux.app.custom.WirelessAdbEngine;
+import com.termux.app.custom.StudioSessionEnvironment;
 import com.termux.app.event.SystemEventReceiver;
 import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
 import com.termux.app.terminal.TermuxTerminalSessionServiceClient;
@@ -105,6 +113,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     /** If the user has executed the {@link TERMUX_SERVICE#ACTION_STOP_SERVICE} intent. */
     boolean mWantsToStop = false;
 
+    /** Runs ~/.termux/hooks scripts on Wi-Fi / USB / power events. */
+    private NativeEventHookManager mNativeEventHookManager;
+
     private static final String LOG_TAG = "TermuxService";
 
     @Override
@@ -120,6 +131,21 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         runStartForeground();
 
         SystemEventReceiver.registerPackageUpdateEvents(this);
+
+        // Native upgrades: Shizuku shell bridge (adb-su), SAF bridge (saf-bridge) and event hooks.
+        com.termux.app.custom.StudioNativeAuthority.maximizeProcessAuthority(this);
+        StudioNativeServices.ensureStarted(this);
+        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
+        DistroLaunchScript.write(this);
+        StudioBootstrapProvisioner.setupBashBashrc();
+        WirelessAdbEngine.autoConnectIfPossible(this);
+        if (StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_auto_mass_sync_enabled", true)
+                && new java.io.File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg").exists()) {
+            com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(this);
+            com.termux.app.custom.StudioMassSyncEngine.runFullAuditAndSync(this, false);
+        }
+        mNativeEventHookManager = new NativeEventHookManager(this);
+        mNativeEventHookManager.register();
     }
 
     @SuppressLint("Wakelock")
@@ -178,6 +204,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         TermuxShellManager.onAppExit(this);
 
         SystemEventReceiver.unregisterPackageUpdateEvents(this);
+
+        if (mNativeEventHookManager != null) {
+            mNativeEventHookManager.unregister();
+            mNativeEventHookManager = null;
+        }
+        StudioNativeServices.shutdown();
 
         runStopForeground();
     }
@@ -512,6 +544,13 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
                 Logger.logVerbose(LOG_TAG, "The onTermuxTaskExited() callback called for \"" + executionCommand.getCommandIdAndLabelLogString() + "\" TermuxTask command");
 
+                if (executionCommand.resultData != null) {
+                    int exitCode = executionCommand.resultData.exitCode != null ? executionCommand.resultData.exitCode : 0;
+                    String stderr = executionCommand.resultData.stderr != null ? executionCommand.resultData.stderr.toString() : null;
+                    com.termux.app.custom.StudioErrorLogManager.getInstance(this)
+                        .recordBackgroundTaskFailure(executionCommand.commandLabel, exitCode, stderr);
+                }
+
                 // If the execution command was started for a plugin, then process the results
                 if (executionCommand != null && executionCommand.isPluginExecutionCommand)
                     TermuxPluginUtils.processPluginExecutionCommandResult(this, LOG_TAG, executionCommand);
@@ -591,8 +630,24 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         // If the execution command was started for a plugin, only then will the stdout be set
         // Otherwise if command was manually started by the user like by adding a new terminal session,
         // then no need to set stdout
+        StudioNativeServices.ensureStarted(this);
+        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
+        StudioBootstrapProvisioner.setupBashBashrc();
+        DistroLaunchScript.write(this);
+
+        if (!executionCommand.isFailsafe && executionCommand.executable == null) {
+            if (StudioPrefsManager.sPendingTerminalCommand != null) {
+                String cmd = StudioPrefsManager.sPendingTerminalCommand;
+                StudioPrefsManager.sPendingTerminalCommand = null;
+                executionCommand.executable = "/data/data/com.termux/files/usr/bin/bash";
+                executionCommand.arguments = new String[]{"-c", cmd + "; echo ''; echo 'Press Enter to return to shell...'; read -r _; exec /data/data/com.termux/files/usr/bin/bash -l"};
+                executionCommand.workingDirectory = TermuxConstants.TERMUX_HOME_DIR_PATH;
+            }
+        }
+
         TermuxSession newTermuxSession = TermuxSession.execute(this, executionCommand, getTermuxTerminalSessionClient(),
-            this, new TermuxShellEnvironment(), null, executionCommand.isPluginExecutionCommand);
+            this, new TermuxShellEnvironment(), StudioSessionEnvironment.build(this, executionCommand.isFailsafe),
+            executionCommand.isPluginExecutionCommand);
         if (newTermuxSession == null) {
             Logger.logError(LOG_TAG, "Failed to execute new TermuxSession command for:\n" + executionCommand.getCommandIdAndLabelLogString());
             // If the execution command was started for a plugin, then process the error

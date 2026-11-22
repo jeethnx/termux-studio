@@ -3,13 +3,7 @@ plugins {
 }
 
 ext {
-    // The packageVariant defines the bootstrap variant that will be included in the app APK.
-    // This must be supported by com.termux.shared.termux.TermuxBootstrap.PackageVariant or app will
-    // crash at startup.
-    // Bootstrap of a different variant must not be manually installed by the user after app installation
-    // by replacing $PREFIX since app code is dependant on the variant used to build the APK.
-    // Currently supported values are: [ "apt-android-7" "apt-android-5" ]
-    packageVariant = System.getenv("TERMUX_PACKAGE_VARIANT") ?: "apt-android-7" // Default: "apt-android-7"
+    packageVariant = project.findProperty("TERMUX_PACKAGE_VARIANT") ?: (System.getenv("TERMUX_PACKAGE_VARIANT") ?: "apt-android-7")
 }
 
 android {
@@ -36,20 +30,30 @@ android {
         implementation "io.noties.markwon:recycler:$markwonVersion"
         implementation 'com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava'
 
+        implementation "dev.rikka.shizuku:api:13.1.5"
+        implementation "dev.rikka.shizuku:provider:13.1.5"
+        implementation "androidx.biometric:biometric:1.1.0"
+
         implementation project(":terminal-view")
         implementation project(":termux-shared")
+        implementation project(":lorie")
     }
 
     defaultConfig {
+        applicationId "com.termux"
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
-        versionCode 118
-        versionName "0.118.0"
+        versionCode 119
+        versionName "0.119.0-Studio"
 
         if (appVersionName) versionName = appVersionName
         validateVersionName(versionName)
 
         buildConfigField "String", "TERMUX_PACKAGE_VARIANT", "\"" + project.ext.packageVariant + "\"" // Used by TermuxApplication class
+
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
 
         manifestPlaceholders.TERMUX_PACKAGE_NAME = "com.termux"
         manifestPlaceholders.TERMUX_APP_NAME = "Termux"
@@ -77,6 +81,12 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     signingConfigs {
         debug {
             storeFile file('testkey_untrusted.jks')
@@ -90,7 +100,7 @@ android {
         release {
             minifyEnabled true
             shrinkResources false // Reproducible builds
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
 
         debug {
@@ -102,8 +112,8 @@ android {
         // Flag to enable support for the new language APIs
         coreLibraryDesugaringEnabled true
 
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
     externalNativeBuild {
@@ -147,8 +157,8 @@ android {
 
 dependencies {
     testImplementation "junit:junit:4.13.2"
-    testImplementation "org.robolectric:robolectric:4.10"
-    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:1.1.5"
+    testImplementation 'org.robolectric:robolectric:4.18'
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
 }
 
 task versionName {
@@ -236,8 +246,57 @@ task downloadBootstraps() {
     }
 }
 
+task downloadStudioFonts() {
+    doLast {
+        downloadFont("studio_font_rounded.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/varelaround/VarelaRound-Regular.ttf")
+        downloadFont("studio_font_bold.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat-ExtraBold.ttf")
+        downloadFont("studio_font_mono.ttf", "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/master/fonts/ttf/JetBrainsMono-Medium.ttf")
+    }
+}
+
+def downloadFont(String targetName, String urlStr) {
+    try {
+        def fontDir = new File(projectDir, "src/main/res/font")
+        fontDir.mkdirs()
+        def fontFile = new File(fontDir, targetName)
+        if (fontFile.exists() && fontFile.length() > 0) {
+            return
+        }
+        logger.quiet("Downloading font " + targetName + " from " + urlStr + " ...")
+        String currentUrl = urlStr
+        URLConnection conn = null
+        for (int redirectCount = 0; redirectCount < 5; redirectCount++) {
+            conn = new URL(currentUrl).openConnection()
+            if (conn instanceof HttpURLConnection) {
+                HttpURLConnection httpConn = (HttpURLConnection) conn
+                httpConn.setConnectTimeout(10000)
+                httpConn.setReadTimeout(10000)
+                httpConn.setInstanceFollowRedirects(true)
+                int status = httpConn.getResponseCode()
+                if (status == HttpURLConnection.HTTP_MOVED_TEMP || status == HttpURLConnection.HTTP_MOVED_PERM || status == 307 || status == 308) {
+                    currentUrl = httpConn.getHeaderField("Location")
+                    continue
+                }
+            }
+            break
+        }
+        if (conn != null) {
+            def input = conn.inputStream
+            def out = new BufferedOutputStream(new FileOutputStream(fontFile))
+            out << input
+            out.close()
+            input.close()
+            logger.quiet("Downloaded " + targetName + " successfully.")
+        }
+    } catch (Throwable t) {
+        logger.quiet("Offline build or error downloading font " + targetName + ": " + t.message)
+    }
+}
+
 afterEvaluate {
+    tasks.findByName("preBuild")?.dependsOn(downloadStudioFonts)
     android.applicationVariants.all { variant ->
         variant.javaCompileProvider.get().dependsOn(downloadBootstraps)
+        variant.javaCompileProvider.get().dependsOn(downloadStudioFonts)
     }
 }

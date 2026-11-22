@@ -2,4 +2,12 @@
 <resources>
     <attr name="termuxActivityDrawerBackground" format="reference" />
     <attr name="termuxActivityDrawerImageTint" format="reference" />
+
+    <!-- Tonal roles of the active StudioThemeEngine palette. Set by the accent overlays so that
+         dialog / bottom-sheet themes can resolve them without self-referencing colorPrimary. -->
+    <attr name="studioColorPrimary" format="color|reference" />
+    <attr name="studioColorPrimaryLight" format="color|reference" />
+    <attr name="studioColorContainer" format="color|reference" />
+    <attr name="studioColorOnContainer" format="color|reference" />
+    <attr name="studioColorRipple" format="color|reference" />
 </resources>

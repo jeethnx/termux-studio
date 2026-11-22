@@ -51,6 +51,10 @@ public final class TerminalRow {
     boolean mHasNonOneWidthOrSurrogateChars;
     /** If this row has a {@link TerminalBitmap}. Used for performance only. */
     public boolean mHasTerminalBitmap;
+    /** True if this row contains a submitted shell command (marked post-Enter via OSC 133;C). */
+    public boolean mIsCommandRow;
+    /** True if this row contains a shell prompt start (marked via OSC 133;A/B). */
+    public boolean mIsPromptRow;
 
     /** Construct a blank row (containing only whitespace, ' ') with a specified style. */
     public TerminalRow(int columns, long style) {
@@ -149,6 +153,20 @@ public final class TerminalRow {
         mSpaceUsed = mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
         mHasTerminalBitmap = false;
+        mIsCommandRow = false;
+        mIsPromptRow = false;
+    }
+
+    /** Applies the bold style attribute across [startCol, endCol) without altering cell colors or text. */
+    public void applyBoldRange(int startCol, int endCol) {
+        int from = Math.max(0, startCol);
+        int to = Math.min(mColumns, endCol);
+        for (int col = from; col < to; col++) {
+            long s = mStyle[col];
+            if (!TextStyle.isTerminalBitmap(s)) {
+                mStyle[col] = s | TextStyle.CHARACTER_ATTRIBUTE_BOLD;
+            }
+        }
     }
 
     // https://github.com/steven676/Android-Terminal-Emulator/commit/9a47042620bec87617f0b4f5d50568535668fe26

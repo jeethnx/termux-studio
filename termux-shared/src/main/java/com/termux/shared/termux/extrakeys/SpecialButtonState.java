@@ -40,6 +40,7 @@ public class SpecialButtonState {
         isActive = value;
         for (MaterialButton button : buttons) {
             button.setTextColor(value ? mExtraKeysView.getButtonActiveTextColor() : mExtraKeysView.getButtonTextColor());
+            mExtraKeysView.onSpecialButtonActiveStateChanged(button, value);
         }
     }
 

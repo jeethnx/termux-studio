@@ -41,6 +41,14 @@ public class TermuxTerminalSessionClientBase implements TerminalSessionClient {
     }
 
     @Override
+    public void onGraphicsPayloadReceived(@NonNull TerminalSession session, @NonNull com.termux.terminal.TerminalGraphicsPayload payload) {
+    }
+
+    @Override
+    public void onHintModeCommand(@NonNull TerminalSession session, @NonNull String argument) {
+    }
+
+    @Override
     public void onTerminalCursorStateChange(boolean state) {
     }
 

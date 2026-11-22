@@ -1,49 +1,396 @@
-<PreferenceScreen xmlns:app="http://schemas.android.com/apk/res-auto">
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:title="Settings">
 
-    <Preference
-        app:key="termux"
-        app:title="@string/termux_preferences_title"
-        app:summary="@string/termux_preferences_summary"
-        app:fragment="com.termux.app.fragments.settings.TermuxPreferencesFragment"/>
+    <!-- Interface & Appearance -->
+    <PreferenceCategory
+        app:key="pref_category_interface_appearance"
+        app:title="@string/pref_category_interface_appearance"
+        app:iconSpaceReserved="false">
 
-    <Preference
-        app:key="termux_api"
-        app:title="@string/termux_api_preferences_title"
-        app:summary="@string/termux_api_preferences_summary"
-        app:isPreferenceVisible="false"
-        app:fragment="com.termux.app.fragments.settings.TermuxAPIPreferencesFragment"/>
+        <ListPreference
+            app:key="studio_ui_font"
+            app:title="@string/studio_ui_font_title"
+            app:entries="@array/studio_ui_font_entries"
+            app:entryValues="@array/studio_ui_font_values"
+            app:defaultValue="rounded"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
 
-    <Preference
-        app:key="termux_float"
-        app:title="@string/termux_float_preferences_title"
-        app:summary="@string/termux_float_preferences_summary"
-        app:isPreferenceVisible="false"
-        app:fragment="com.termux.app.fragments.settings.TermuxFloatPreferencesFragment"/>
+        <ListPreference
+            app:key="studio_accent_palette"
+            app:title="@string/studio_accent_palette_title"
+            app:entries="@array/studio_accent_palette_entries"
+            app:entryValues="@array/studio_accent_palette_values"
+            app:defaultValue="teal"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
 
-    <Preference
-        app:key="termux_tasker"
-        app:title="@string/termux_tasker_preferences_title"
-        app:summary="@string/termux_tasker_preferences_summary"
-        app:isPreferenceVisible="false"
-        app:fragment="com.termux.app.fragments.settings.TermuxTaskerPreferencesFragment"/>
+        <ListPreference
+            app:key="studio_cursor_style"
+            app:title="@string/studio_cursor_style_title"
+            app:entries="@array/studio_cursor_style_entries"
+            app:entryValues="@array/studio_cursor_style_values"
+            app:defaultValue="rounded_block"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
 
-    <Preference
-        app:key="termux_widget"
-        app:title="@string/termux_widget_preferences_title"
-        app:summary="@string/termux_widget_preferences_summary"
-        app:isPreferenceVisible="false"
-        app:fragment="com.termux.app.fragments.settings.TermuxWidgetPreferencesFragment"/>
+        <ListPreference
+            app:key="studio_cursor_blink_rate"
+            app:title="@string/studio_cursor_blink_rate_title"
+            app:entries="@array/studio_cursor_blink_rate_entries"
+            app:entryValues="@array/studio_cursor_blink_rate_values"
+            app:defaultValue="0"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
 
-    <Preference
-        app:key="about"
-        app:title="@string/about_preference_title"
-        app:persistent="false"/>
-    <!-- app:layout="@layout/preference_markdown_text" -->
+        <ListPreference
+            app:key="studio_welcome_hud_mode"
+            app:title="@string/pref_welcome_hud_mode_title"
+            app:entries="@array/pref_welcome_hud_mode_entries"
+            app:entryValues="@array/pref_welcome_hud_mode_values"
+            app:defaultValue="autohide"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
 
-    <Preference
-        app:key="donate"
-        app:title="@string/donate_preference_title"
-        app:persistent="false"
-        app:isPreferenceVisible="false"/>
+        <SwitchPreferenceCompat
+            app:key="studio_show_status_icons"
+            app:title="@string/pref_show_status_icons_title"
+            app:summary="@string/pref_show_status_icons_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_infinite_scrollback"
+            app:title="@string/studio_infinite_scrollback_title"
+            app:summary="@string/studio_infinite_scrollback_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_zero_anim_scale"
+            app:title="Native 0x Window Animation Speed"
+            app:summary="Uses WRITE_SECURE_SETTINGS to set system animation scales to 0.0x"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <!-- Privacy & Security (all privacy-focused & protective settings consolidated here) -->
+    <PreferenceCategory
+        app:key="pref_category_privacy_security"
+        app:title="@string/pref_category_privacy_security"
+        app:iconSpaceReserved="false">
+
+        <SwitchPreferenceCompat
+            app:key="studio_incognito_hardened_mode"
+            app:title="@string/studio_incognito_hardened_mode_title"
+            app:summary="@string/studio_incognito_hardened_mode_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_ai_features_enabled"
+            app:title="AI Features &amp; Live Assistant"
+            app:summary="Toggle off to disable AI predictions, autocorrect, terminal monitoring &amp; command learning while keeping AI chat and icon"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_secret_vault_manage"
+            app:title="Native Secret Safe"
+            app:summary="Hardware AES-256-GCM safe for SSH/API keys &amp; auto-fill passwords"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_app_lock_enabled"
+            app:title="@string/studio_app_lock_title"
+            app:summary="@string/studio_app_lock_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_change_pin"
+            app:title="@string/studio_change_pin_title"
+            app:dependency="studio_app_lock_enabled"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_biometric_lock_elevated"
+            app:title="@string/pref_biometric_lock_elevated_title"
+            app:summary="@string/pref_biometric_lock_elevated_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <ListPreference
+            app:key="studio_private_dns_mode"
+            app:title="Native Encrypted DNS Lock"
+            app:entries="@array/studio_dns_entries"
+            app:entryValues="@array/studio_dns_values"
+            app:defaultValue="off"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_proxy_dashboard"
+            app:title="Proxy Dashboard"
+            app:summary="Inspect live threat blocks, Quad9 DoH, header stripping, Tor chaining &amp; run self-test"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_proxy_tunnel_enabled"
+            app:title="@string/studio_proxy_tunnel_title"
+            app:summary="Active by default: anonymising malware-blocking proxy (Quad9 DoH, threat blocklists, header stripping)"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <EditTextPreference
+            app:key="studio_proxy_endpoint"
+            app:title="@string/studio_proxy_endpoint_title"
+            app:defaultValue="http://127.0.0.1:18118"
+            app:dependency="studio_proxy_tunnel_enabled"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <!-- Power & Terminal UX -->
+    <PreferenceCategory
+        app:key="pref_category_power_privacy_ux"
+        app:title="@string/pref_category_power_terminal_ux"
+        app:iconSpaceReserved="false">
+
+        <SwitchPreferenceCompat
+            app:key="studio_turbo_wakelock"
+            app:title="@string/studio_turbo_wakelock_title"
+            app:summary="@string/studio_turbo_wakelock_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_disable_phantom_killer"
+            app:title="@string/studio_disable_phantom_killer_title"
+            app:summary="@string/studio_disable_phantom_killer_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_smart_clipboard_bridge"
+            app:title="@string/studio_smart_clipboard_bridge_title"
+            app:summary="@string/studio_smart_clipboard_bridge_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_visual_bell_and_haptics"
+            app:title="@string/studio_visual_bell_and_haptics_title"
+            app:summary="@string/studio_visual_bell_and_haptics_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_command_autocorrect"
+            app:title="Command Input Auto-Correct"
+            app:summary="Auto-corrects typos in terminal input against your installed commands &amp; builtins"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_one_tap_copy"
+            app:title="One-Tap Copy"
+            app:summary="Tap a command prompt to copy command &amp; output; tap output to copy output only"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_code_preview_engine"
+            app:title="Native Render Engine"
+            app:summary="Prompts to open HTML, SVG, PDF, PNG, JPEG, GIF, Markdown &amp; JSON in the Render Engine or directly in Terminal"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_double_tap_mapper"
+            app:title="Double-Tap Action"
+            app:summary="Disabled (Off)"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_triple_tap_mapper"
+            app:title="Triple-Tap Action"
+            app:summary="Disabled (Off)"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_event_hooks_enabled"
+            app:title="@string/studio_event_hooks_title"
+            app:summary="@string/studio_event_hooks_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <!-- Environments, AI & Packages -->
+    <PreferenceCategory
+        app:key="pref_category_environments_packages"
+        app:title="@string/pref_category_environments_packages"
+        app:iconSpaceReserved="false">
+
+        <ListPreference
+            app:key="studio_default_distro_env"
+            app:title="@string/pref_default_distro_env_title"
+            app:entries="@array/studio_default_distro_env_entries"
+            app:entryValues="@array/studio_default_distro_env_values"
+            app:defaultValue="native"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_ai_suite_plugin"
+            app:title="AI Suite Plugin"
+            app:summary="Deactivated · Tap to activate Atlas AI module"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_launch_x11_btn"
+            app:title="Launch Native X11 Desktop (XFCE4)"
+            app:summary="Built-in native X11 display server, display preferences &amp; XFCE4 session"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_saf_mount_picker"
+            app:title="@string/studio_saf_mount_title"
+            app:summary="@string/studio_saf_mount_summary"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_install_basics_btn"
+            app:title="Run Toolkit Sync Now"
+            app:summary="Track installed packages &amp; tools, search &amp; install missing dependencies, and sync active repos"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_auto_mass_sync_enabled"
+            app:title="Auto-Sync &amp; Upgrade Background Polling"
+            app:summary="Tracks installed packages/tools &amp; resolves dependencies automatically"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SeekBarPreference
+            app:key="studio_sync_interval_hours"
+            app:title="Auto-Sync Polling Interval (Hours)"
+            app:defaultValue="1"
+            app:min="1"
+            android:max="24"
+            app:showSeekBarValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_enable_alt_repos"
+            app:title="@string/studio_enable_alt_repos_title"
+            app:summary="@string/studio_enable_alt_repos_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <!-- Privileges & System Bridges -->
+    <PreferenceCategory
+        app:key="pref_category_native_upgrades"
+        app:title="@string/pref_category_native_upgrades"
+        app:iconSpaceReserved="false">
+
+        <Preference
+            app:key="studio_grant_all_permissions"
+            app:title="Quickstart Permissions"
+            app:summary="Guides runtime permissions, storage, overlays &amp; battery"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_wireless_adb_pair"
+            app:title="Wireless ADB"
+            app:summary="Toggle on to open Wireless debugging &amp; auto-connect"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_native_authority_dashboard"
+            app:title="Native Authority &amp; Privilege Dashboard"
+            app:summary="Scan missing privileges, self-elevate via ADB/Shizuku &amp; activate Device Admin"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_enable_shizuku_bridge"
+            app:title="@string/pref_enable_shizuku_bridge_title"
+            app:summary="@string/pref_enable_shizuku_bridge_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_enable_native_su"
+            app:title="Inject Native Superuser (su) Binary"
+            app:summary="Bridges standard Linux 'su' calls directly into Android root or Shizuku"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+    </PreferenceCategory>
+
+    <!-- Termux App & System (isolated at the very bottom) -->
+    <PreferenceCategory
+        app:key="pref_category_termux_app"
+        app:title="@string/pref_category_termux_app"
+        app:iconSpaceReserved="false">
+
+        <Preference
+            app:key="termux"
+            app:title="@string/termux_preferences_title"
+            app:summary="@string/termux_preferences_summary"
+            app:fragment="com.termux.app.fragments.settings.TermuxPreferencesFragment"/>
+
+        <Preference
+            app:key="termux_api"
+            app:title="@string/termux_api_preferences_title"
+            app:summary="@string/termux_api_preferences_summary"
+            app:isPreferenceVisible="false"
+            app:fragment="com.termux.app.fragments.settings.TermuxAPIPreferencesFragment"/>
+
+        <Preference
+            app:key="termux_float"
+            app:title="@string/termux_float_preferences_title"
+            app:summary="@string/termux_float_preferences_summary"
+            app:isPreferenceVisible="false"
+            app:fragment="com.termux.app.fragments.settings.TermuxFloatPreferencesFragment"/>
+
+        <Preference
+            app:key="termux_tasker"
+            app:title="@string/termux_tasker_preferences_title"
+            app:summary="@string/termux_tasker_preferences_summary"
+            app:isPreferenceVisible="false"
+            app:fragment="com.termux.app.fragments.settings.TermuxTaskerPreferencesFragment"/>
+
+        <Preference
+            app:key="termux_widget"
+            app:title="@string/termux_widget_preferences_title"
+            app:summary="@string/termux_widget_preferences_summary"
+            app:isPreferenceVisible="false"
+            app:fragment="com.termux.app.fragments.settings.TermuxWidgetPreferencesFragment"/>
+
+        <Preference
+            app:key="about"
+            app:title="@string/about_preference_title"
+            app:persistent="false"/>
+
+    </PreferenceCategory>
 
 </PreferenceScreen>

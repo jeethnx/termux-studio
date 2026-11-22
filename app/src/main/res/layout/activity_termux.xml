@@ -5,6 +5,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
+    android:background="@color/charcoal_bg"
     android:fitsSystemWindows="true">
 
     <RelativeLayout
@@ -20,87 +21,359 @@
             android:id="@+id/drawer_layout"
             android:layout_width="match_parent"
             android:layout_alignParentTop="true"
-            android:layout_above="@+id/terminal_toolbar_view_pager"
+            android:layout_above="@+id/terminal_toolbar_container"
             android:layout_height="match_parent">
 
-            <com.termux.view.TerminalView
-                android:id="@+id/terminal_view"
+            <!-- Terminal container: vertical LinearLayout guarantees the Welcome HUD is physically above the terminal command line -->
+            <LinearLayout
+                android:id="@+id/terminal_view_container"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:defaultFocusHighlightEnabled="false"
-                android:focusableInTouchMode="true"
-                android:scrollbarThumbVertical="@drawable/terminal_scroll_shape"
-                android:scrollbars="vertical"
-                tools:ignore="UnusedAttribute" />
+                android:orientation="vertical"
+                android:background="@color/charcoal_bg">
 
+                <include
+                    android:id="@+id/welcome_hud_container"
+                    layout="@layout/view_welcome_hud"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <FrameLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1">
+
+                    <!-- Horizontal Split: Terminal adjusts dynamically side-by-side next to the AI Sidebar -->
+                    <LinearLayout
+                        android:id="@+id/studio_main_split_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:orientation="horizontal">
+
+                        <FrameLayout
+                            android:id="@+id/studio_terminal_pane"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1">
+
+                            <com.termux.view.TerminalView
+                                android:id="@+id/terminal_view"
+                                android:layout_width="match_parent"
+                                android:layout_height="match_parent"
+                                android:background="@color/charcoal_bg"
+                                android:defaultFocusHighlightEnabled="false"
+                                android:focusableInTouchMode="true"
+                                android:scrollbarThumbVertical="@drawable/terminal_scroll_shape"
+                                android:scrollbars="vertical"
+                                tools:ignore="UnusedAttribute" />
+
+                            <TextView
+                                android:id="@+id/terminal_env_status_overlay"
+                                android:layout_width="match_parent"
+                                android:layout_height="match_parent"
+                                android:background="@color/charcoal_bg"
+                                android:fontFamily="monospace"
+                                android:paddingStart="12dp"
+                                android:paddingTop="12dp"
+                                android:textColor="#FFFFFF"
+                                android:textSize="14sp"
+                                android:visibility="gone" />
+                        </FrameLayout>
+
+                        <View
+                            android:id="@+id/studio_ai_split_divider"
+                            android:layout_width="3.5dp"
+                            android:layout_height="match_parent"
+                            android:visibility="gone" />
+
+                        <FrameLayout
+                            android:id="@+id/studio_ai_sidebar_host"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="0"
+                            android:visibility="gone" />
+                    </LinearLayout>
+
+                    <!-- Full-View AI Suite Host (solidified by default; toggles transparent over terminal) -->
+                    <FrameLayout
+                        android:id="@+id/studio_ai_fullview_host"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:elevation="6dp"
+                        android:visibility="gone" />
+
+                    <!-- Transparent AI HUD Drop-Down (drops directly beneath the Welcome header) -->
+                    <FrameLayout
+                        android:id="@+id/studio_ai_hud_host"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="top"
+                        android:elevation="10dp"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+            </LinearLayout>
+
+            <!-- Material 3 modal navigation drawer -->
             <LinearLayout
                 android:id="@+id/left_drawer"
-                android:layout_width="240dp"
+                android:layout_width="280dp"
                 android:layout_height="match_parent"
                 android:layout_gravity="start"
+                android:background="@drawable/drawer_background"
                 android:choiceMode="singleChoice"
+                android:descendantFocusability="blocksDescendants"
                 android:divider="@android:color/transparent"
                 android:dividerHeight="0dp"
-                android:descendantFocusability="blocksDescendants"
                 android:orientation="vertical"
-                android:background="?attr/termuxActivityDrawerBackground">
+                android:paddingTop="12dp"
+                android:paddingBottom="16dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal">
+                    android:layout_height="56dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="28dp"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:fontFamily="sans-serif-medium"
+                        android:text="@string/drawer_sessions_title"
+                        android:textColor="@color/text_primary_charcoal"
+                        android:textSize="18sp" />
+
                     <ImageButton
                         android:id="@+id/settings_button"
-                        android:layout_width="40dp"
-                        android:layout_height="40dp"
-                        android:src="@drawable/ic_settings"
-                        android:background="@null"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
                         android:contentDescription="@string/action_open_settings"
-                        app:tint="?attr/termuxActivityDrawerImageTint" />
+                        android:padding="12dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_settings"
+                        app:tint="?attr/studioColorPrimary" />
                 </LinearLayout>
 
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginHorizontal="28dp"
+                    android:layout_marginBottom="8dp"
+                    android:background="@color/charcoal_outline" />
+
+                <!-- All legacy ListView artifacts removed: no dividers, no selector rectangle,
+                     no fading edges, no overscroll glow. Pills draw their own background. -->
                 <ListView
                     android:id="@+id/terminal_sessions_list"
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
                     android:layout_gravity="top"
                     android:layout_weight="1"
+                    android:cacheColorHint="@android:color/transparent"
                     android:choiceMode="singleChoice"
-                    android:longClickable="true" />
+                    android:clipToPadding="false"
+                    android:divider="@null"
+                    android:dividerHeight="0dp"
+                    android:drawSelectorOnTop="false"
+                    android:fadingEdge="none"
+                    android:fadingEdgeLength="0dp"
+                    android:listSelector="@android:color/transparent"
+                    android:longClickable="true"
+                    android:overScrollMode="never"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:requiresFadingEdge="none"
+                    android:scrollbarStyle="outsideOverlay"
+                    tools:ignore="Deprecated" />
 
                 <LinearLayout
-                    style="?android:attr/buttonBarStyle"
+                    android:id="@+id/drawer_split_pill_container"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:layout_height="66dp"
+                    android:layout_margin="12dp"
+                    android:gravity="center"
                     android:orientation="horizontal">
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/toggle_keyboard_button"
-                        style="?android:attr/buttonBarButtonStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                    <LinearLayout
+                        android:id="@+id/btn_drawer_toggle_keyboard"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
                         android:layout_weight="1"
-                        android:text="@string/action_toggle_soft_keyboard" />
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="8dp">
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/new_session_button"
-                        style="?android:attr/buttonBarButtonStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
+                        <ImageView
+                            android:id="@+id/iv_drawer_keyboard"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginEnd="6dp"
+                            android:contentDescription="@string/action_toggle_soft_keyboard"
+                            android:src="@drawable/ic_keyboard" />
+
+                        <TextView
+                            android:id="@+id/tv_drawer_keyboard"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-rounded"
+                            android:text="@string/action_toggle_soft_keyboard"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <View
+                        android:id="@+id/drawer_split_pill_divider"
+                        android:layout_width="1dp"
+                        android:layout_height="28dp"
+                        android:layout_gravity="center_vertical" />
+
+                    <LinearLayout
+                        android:id="@+id/btn_drawer_new_session"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
                         android:layout_weight="1"
-                        android:text="@string/action_new_session" />
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="8dp">
+
+                        <ImageView
+                            android:id="@+id/iv_drawer_new_session"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_marginEnd="6dp"
+                            android:contentDescription="@string/action_new_session"
+                            android:src="@drawable/ic_add" />
+
+                        <TextView
+                            android:id="@+id/tv_drawer_new_session"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-rounded"
+                            android:text="@string/action_new_session"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
 
         </androidx.drawerlayout.widget.DrawerLayout>
 
-        <androidx.viewpager.widget.ViewPager
-            android:id="@+id/terminal_toolbar_view_pager"
-            android:visibility="gone"
+        <!-- Bottom toolbar stack: Hint Mode extension row attached directly above Extra Keys -->
+        <LinearLayout
+            android:id="@+id/terminal_toolbar_container"
             android:layout_width="match_parent"
-            android:layout_height="37.5dp"
-            android:background="@color/black"
-            android:layout_alignParentBottom="true" />
+            android:layout_height="wrap_content"
+            android:layout_alignParentBottom="true"
+            android:background="@color/charcoal_surface"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:id="@+id/studio_copilot_bar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/charcoal_surface"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/studio_hint_extension_bar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@color/charcoal_surface"
+                android:orientation="vertical"
+                android:visibility="gone" />
+
+            <!-- Extra keys bar: #1B1E23 surface -->
+            <androidx.viewpager.widget.ViewPager
+                android:id="@+id/terminal_toolbar_view_pager"
+                android:visibility="gone"
+                android:layout_width="match_parent"
+                android:layout_height="37.5dp"
+                android:background="@color/charcoal_surface" />
+        </LinearLayout>
+
+        <!-- Draggable floating pill: visible while 1+ SFTP / FTP servers are connected.
+             Background (palette container fill + primary stroke, 999dp stadium) is set in code. -->
+        <LinearLayout
+            android:id="@+id/floating_server_pill"
+            android:layout_width="wrap_content"
+            android:layout_height="52dp"
+            android:layout_above="@id/terminal_toolbar_container"
+            android:layout_alignParentEnd="true"
+            android:layout_marginBottom="14dp"
+            android:layout_marginEnd="14dp"
+            android:clickable="true"
+            android:contentDescription="@string/remote_floating_pill_description"
+            android:elevation="8dp"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:minWidth="72dp"
+            android:orientation="horizontal"
+            android:paddingStart="16dp"
+            android:paddingEnd="18dp"
+            android:visibility="gone">
+
+            <ImageView
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_status_server"
+                app:tint="#FFFFFF" />
+
+            <TextView
+                android:id="@+id/floating_server_count"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:fontFamily="sans-serif-rounded"
+                android:text="1"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Half-screen vertical (longways) black transparent live Error Log drop-down -->
+        <View
+            android:id="@+id/studio_error_log_scrim"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#55000000"
+            android:clickable="true"
+            android:elevation="12dp"
+            android:focusable="true"
+            android:visibility="gone" />
+
+        <FrameLayout
+            android:id="@+id/studio_error_log_panel_host"
+            android:layout_width="220dp"
+            android:layout_height="match_parent"
+            android:layout_alignParentTop="true"
+            android:layout_alignParentBottom="true"
+            android:layout_alignParentEnd="true"
+            android:elevation="14dp"
+            android:visibility="gone" />
+
+        <!-- Global full-interface grayed-out Loading... overlay (boot, proot, SFTP/SSH, setup) -->
+        <FrameLayout
+            android:id="@+id/studio_loading_overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:elevation="18dp"
+            android:focusable="true"
+            android:visibility="gone" />
 
     </RelativeLayout>
 

@@ -1,7 +1,6 @@
 package com.termux.app;
 
 import android.annotation.SuppressLint;
-import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -10,7 +9,11 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.net.Uri;
+import android.content.res.Configuration;
 import android.os.Bundle;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import android.os.IBinder;
 import android.view.ContextMenu;
 import android.view.ContextMenu.ContextMenuInfo;
@@ -22,11 +25,24 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.RelativeLayout;
 import android.widget.Toast;
 
 import com.termux.R;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.termux.app.custom.EnvironmentLoginDialog;
+import com.termux.app.custom.NativeUpgradeController;
+import com.termux.app.custom.WirelessAdbEngine;
+import com.termux.app.custom.StudioBootstrapProvisioner;
+import com.termux.app.custom.StudioFontHelper;
+import com.termux.app.custom.StudioPhantomKillerManager;
+import com.termux.app.custom.StudioPermissionWizard;
+import com.termux.app.custom.StudioPrefsManager;
+import com.termux.app.custom.StudioSuiteProvisioner;
+import com.termux.app.custom.StudioThemeEngine;
+import com.termux.app.custom.TerminalFactHelper;
 import com.termux.app.api.file.FileReceiverActivity;
 import com.termux.app.terminal.TermuxActivityRootView;
 import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
@@ -129,6 +145,34 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     ExtraKeysView mExtraKeysView;
 
     /**
+     * The native upgrades and telemetry controller.
+     */
+    private NativeUpgradeController mNativeUpgradeController;
+
+    /**
+     * Module 3: Toggleable Hint Mode controller (`hint` command).
+     */
+    private com.termux.app.custom.StudioHintModeController mHintModeController;
+
+    public NativeUpgradeController getNativeUpgradeController() {
+        return mNativeUpgradeController;
+    }
+
+    public com.termux.app.custom.StudioHintModeController getHintModeController() {
+        return mHintModeController;
+    }
+
+    public void onGraphicsPayloadReceived(@NonNull com.termux.terminal.TerminalGraphicsPayload payload) {
+        com.termux.app.custom.StudioGraphicsViewerDialog.showChoiceDialog(this, payload);
+    }
+
+    public void onHintModeCommand(@NonNull String argument) {
+        if (mHintModeController != null) {
+            mHintModeController.handleCommand(argument);
+        }
+    }
+
+    /**
      * The client for the {@link #mExtraKeysView}.
      */
     TermuxTerminalExtraKeys mTermuxTerminalExtraKeys;
@@ -175,6 +219,12 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private float mTerminalToolbarDefaultHeight;
 
+    private String mAppliedAccentPalette;
+    private String mAppliedUiFont;
+    /** Value of {@link StudioPrefsManager#sConfigGeneration} this activity instance was themed with. */
+    private long mAppliedGeneration;
+    private boolean mIsUnlocked = false;
+
 
     private static final int CONTEXT_MENU_SELECT_URL_ID = 0;
     private static final int CONTEXT_MENU_SHARE_TRANSCRIPT_ID = 1;
@@ -199,8 +249,20 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onCreate");
         mIsOnResumeAfterOnCreate = true;
 
+        // Must run before super.onCreate() so every inflated view picks up the accent overlay.
+        StudioThemeEngine.applyThemeOverlay(this);
+        mAppliedGeneration = StudioPrefsManager.sConfigGeneration;
+        mAppliedAccentPalette = StudioPrefsManager.getAccentPalette(this);
+        mAppliedUiFont = StudioPrefsManager.getUiFont(this);
+
         if (savedInstanceState != null)
             mIsActivityRecreated = savedInstanceState.getBoolean(ARG_ACTIVITY_RECREATED, false);
+
+        StudioPhantomKillerManager.applyOnStartupAsync(this);
+        StudioBootstrapProvisioner.ensureProvisionedAsync(this);
+        if (StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_auto_mass_sync_enabled", true)) {
+            com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(this);
+        }
 
         // Delete ReportInfo serialized object files from cache older than 14 days
         ReportActivity.deleteReportInfoFilesOlderThanXDays(this, 14, false);
@@ -214,6 +276,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         super.onCreate(savedInstanceState);
 
         setContentView(R.layout.activity_termux);
+        StudioThemeEngine.applySystemBars(this, StudioThemeEngine.CHARCOAL_BG);
+        // Welcome HUD, fun fact, side drawer and unified split pill all live inside the DrawerLayout.
+        StudioFontHelper.applyGlobalFont(this, getDrawer());
 
         // Load termux shared preferences
         // This will also fail if TermuxConstants.TERMUX_PACKAGE_NAME does not equal applicationId
@@ -242,6 +307,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
 
         setTermuxTerminalViewAndClients();
+
+        mNativeUpgradeController = new NativeUpgradeController(this);
+        mNativeUpgradeController.onCreate();
+        mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
+        // Global boot loading overlay: gray out interface until service, bootstrap, and first shell are ready.
+        mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (!isFinishing() && !isDestroyed() && mNativeUpgradeController != null) {
+                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+            }
+        }, 4500L);
+        
+        applyCursorColor();
 
         setTerminalToolbarView(savedInstanceState);
 
@@ -277,6 +355,121 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // Send the {@link TermuxConstants#BROADCAST_TERMUX_OPENED} broadcast to notify apps that Termux
         // app has been opened.
         TermuxUtils.sendTermuxOpenedBroadcast(this);
+        checkTestDistroIntent(getIntent());
+    }
+
+    private boolean mCancelSentForUpgradeDrag = false;
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (mNativeUpgradeController != null && ev != null) {
+            int action = ev.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                mCancelSentForUpgradeDrag = false;
+            }
+            if (mNativeUpgradeController.onActivityTouchEvent(ev)) {
+                if (!mCancelSentForUpgradeDrag && action == android.view.MotionEvent.ACTION_MOVE) {
+                    mCancelSentForUpgradeDrag = true;
+                    android.view.MotionEvent cancel = android.view.MotionEvent.obtain(ev);
+                    cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    cancel.recycle();
+                }
+                if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                    mCancelSentForUpgradeDrag = false;
+                }
+                return true;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    public void showTerminalStatusOverlay(String text) {
+        runOnUiThread(() -> {
+            if (mNativeUpgradeController != null) {
+                mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+            }
+        });
+    }
+
+    public void hideTerminalStatusOverlay() {
+        runOnUiThread(() -> {
+            android.widget.TextView overlay = findViewById(R.id.terminal_env_status_overlay);
+            if (overlay != null) overlay.setVisibility(View.GONE);
+            if (mNativeUpgradeController != null) {
+                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+            }
+        });
+    }
+
+    public void onEnvironmentSelected(@NonNull String distroId) {
+        android.util.Log.d("EnvironmentLoginDialog", "ENV_SELECTED: " + distroId);
+        if ("native".equalsIgnoreCase(distroId) || "termux".equalsIgnoreCase(distroId)) {
+            hideTerminalStatusOverlay();
+            StudioPrefsManager.getSharedPreferences(this).edit().remove("active_distro_name").apply();
+            if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
+            if (mTermuxTerminalSessionActivityClient != null) {
+                com.termux.terminal.TerminalSession session = mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast();
+                if (session != null) session.mSessionName = "TERMUX";
+            }
+            return;
+        }
+        showTerminalStatusOverlay("Setting up environment...");
+        EnvironmentLoginDialog.show(this, distroId, () -> {});
+    }
+
+    public void onNewSessionClicked() {
+        String distro = StudioPrefsManager.getSharedPreferences(this).getString("active_distro_name", null);
+        if (distro == null || "native".equalsIgnoreCase(distro) || "termux".equalsIgnoreCase(distro)) {
+            hideTerminalStatusOverlay();
+            mTermuxTerminalSessionActivityClient.addNewSession(false, "TERMUX");
+            return;
+        }
+
+        showTerminalStatusOverlay("Setting up environment...");
+        java.util.concurrent.Executors.newSingleThreadExecutor().execute(() -> {
+            long currentMs = android.os.SystemClock.elapsedRealtime();
+            if (currentMs - StudioPrefsManager.sLastDistroLaunchMs < 5000L) {
+                runOnUiThread(() -> {
+                    hideTerminalStatusOverlay();
+                    mTermuxTerminalSessionActivityClient.addNewSession(false, "TERMUX");
+                });
+                return;
+            }
+            StudioPrefsManager.sLastDistroLaunchMs = currentMs;
+
+            boolean installed = EnvironmentLoginDialog.isInstalled(distro);
+            runOnUiThread(() -> {
+                if (installed) {
+                    showTerminalStatusOverlay("Ready.");
+                    String user = StudioPrefsManager.getSharedPreferences(this).getString("studio_proot_user_" + distro, "root");
+                    EnvironmentLoginDialog.launchUserSessionDirect(this, distro, user);
+                } else {
+                    EnvironmentLoginDialog.show(this, distro, () -> {});
+                }
+            });
+        });
+    }
+
+    private void checkTestDistroIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(com.termux.app.custom.StudioMassSyncEngine.EXTRA_SHOW_SYNC_REPORT, false)) {
+            intent.removeExtra(com.termux.app.custom.StudioMassSyncEngine.EXTRA_SHOW_SYNC_REPORT);
+            com.termux.app.custom.StudioMassSyncEngine.showLatestAuditDialog(this);
+        }
+        if (com.termux.BuildConfig.DEBUG && intent != null && intent.hasExtra("test_select_distro")) {
+            String testDistro = intent.getStringExtra("test_select_distro");
+            intent.removeExtra("test_select_distro");
+            if (testDistro != null && !testDistro.isEmpty()) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> onEnvironmentSelected(testDistro), 400);
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        checkTestDistroIntent(intent);
     }
 
     @Override
@@ -288,6 +481,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = true;
+        
+        applyCursorColor();
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStart();
@@ -309,17 +504,78 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mIsInvalidState) return;
 
+        // Any setting committed while we were paused (theme, font, distro, ...) bumps the generation:
+        // recreate so setTheme() runs before super.onCreate() and no stale colors / fonts survive.
+        if (mAppliedGeneration != StudioPrefsManager.sConfigGeneration
+            || !StudioPrefsManager.getAccentPalette(this).equals(mAppliedAccentPalette)
+            || !StudioPrefsManager.getUiFont(this).equals(mAppliedUiFont)) {
+            mAppliedGeneration = StudioPrefsManager.sConfigGeneration;
+            recreate();
+            return;
+        }
+
+        StudioThemeEngine.tintDynamicViews(this);
+        StudioThemeEngine.tintExtraKeysView(this, mExtraKeysView);
+        StudioThemeEngine.syncTerminalThemeColors(this, mTermuxService != null ? mTermuxService.getTermuxSessions() : null, mTerminalView);
+        StudioFontHelper.applyGlobalFont(this, getDrawer());
+        StudioFontHelper.applyTerminalFont(this, mTerminalView);
+
+        boolean incognito = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_incognito_hardened_mode", false);
+        if (incognito) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+
+        checkAppLock();
+
+        if (mNativeUpgradeController != null)
+            mNativeUpgradeController.onResume();
+
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onResume();
 
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onResume();
 
+        if (mTerminalView != null)
+            mTerminalView.onScreenUpdated();
+
+        // Service already bound (no recreate happened): honour a distro just selected in Settings.
+        // On first launch / recreate this is handled in onServiceConnected() instead.
+        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
+        if (WirelessAdbEngine.isPaired(this) && WirelessAdbEngine.isToggleEnabled(this)) {
+            WirelessAdbEngine.autoConnectIfPossible(this);
+        }
+        StudioThemeEngine.applySystemBars(this, StudioThemeEngine.CHARCOAL_BG);
+        com.termux.app.custom.StudioNativeAuthority.refreshActiveDashboardIfOpen(this);
+        if (StudioPermissionWizard.sWizardActive) {
+            StudioPermissionWizard.onActivityResumed(this);
+        }
+
+        String pendingDistro = StudioPrefsManager.getSharedPreferences(this).getString("pending_env_login_distro", null);
+        if (pendingDistro != null) {
+            StudioPrefsManager.getSharedPreferences(this).edit().remove("pending_env_login_distro").apply();
+            EnvironmentLoginDialog.show(this, pendingDistro, () -> {});
+        }
+        if (StudioPrefsManager.sPendingNativeX11Launch) {
+            StudioPrefsManager.sPendingNativeX11Launch = false;
+            com.termux.app.custom.NativeX11Launcher.launchXfceDesktop(this);
+        }
+        if (mTermuxService != null)
+            launchPendingDistroSession();
+
         // Check if a crash happened on last run of the app or if a plugin crashed and show a
         // notification with the crash details if it did
         TermuxCrashUtils.notifyAppCrashFromCrashLogFile(this, LOG_TAG);
 
         mIsOnResumeAfterOnCreate = false;
+    }
+
+    @Override
+    public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (mTerminalView != null) mTerminalView.onScreenUpdated();
     }
 
     @Override
@@ -331,6 +587,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = false;
+
+        if (mNativeUpgradeController != null)
+            mNativeUpgradeController.onStop();
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStop();
@@ -349,6 +608,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         super.onDestroy();
 
         Logger.logDebug(LOG_TAG, "onDestroy");
+
+        if (mHintModeController != null) {
+            mHintModeController.shutdown();
+        }
+        if (mNativeUpgradeController != null) {
+            mNativeUpgradeController.onDestroy();
+        }
 
         if (mIsInvalidState) return;
 
@@ -395,6 +661,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         setIntent(null);
 
         if (mTermuxService.isTermuxSessionsEmpty()) {
+            // The first session created below already runs the default distro launcher, so a pending
+            // request from Settings is satisfied by it.
+            StudioPrefsManager.consumePendingDistroLaunch(this);
             if (mIsVisible) {
                 TermuxInstaller.setupBootstrapIfNeeded(TermuxActivity.this, () -> {
                     if (mTermuxService == null) return; // Activity might have been destroyed.
@@ -421,12 +690,73 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                 boolean isFailSafe = intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false);
                 mTermuxTerminalSessionActivityClient.addNewSession(isFailSafe, null);
             } else {
-                mTermuxTerminalSessionActivityClient.setCurrentSession(mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast());
+                TerminalSession session = mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast();
+                mTermuxTerminalSessionActivityClient.setCurrentSession(session);
+                if (mNativeUpgradeController != null) {
+                    mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+                }
+                // Note: re-attaching to an existing session must NOT trigger the default distro
+                // launcher, otherwise the login command would be typed into a running shell/program.
+                // A distro freshly selected in Settings instead gets its own brand new session.
+                launchPendingDistroSession();
             }
         }
 
         // Update the {@link TerminalSession} and {@link TerminalEmulator} clients.
         mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
+    }
+
+    private void applyCursorColor() {
+        int accent = com.termux.app.custom.StudioThemeEngine.getActivePalette(this).primary;
+        if (mTermuxService != null) {
+            for (com.termux.shared.termux.shell.command.runner.terminal.TermuxSession ts : mTermuxService.getTermuxSessions()) {
+                if (ts.getTerminalSession() != null && ts.getTerminalSession().getEmulator() != null) {
+                    ts.getTerminalSession().getEmulator().mColors.mCurrentColors[com.termux.terminal.TextStyle.COLOR_INDEX_CURSOR] = accent;
+                    ts.getTerminalSession().getEmulator().mColors.mCurrentColors[254] = accent;
+                }
+            }
+        }
+        if (mTerminalView != null && mTerminalView.mEmulator != null) {
+            mTerminalView.mEmulator.mColors.mCurrentColors[com.termux.terminal.TextStyle.COLOR_INDEX_CURSOR] = accent;
+            mTerminalView.mEmulator.mColors.mCurrentColors[254] = accent;
+            mTerminalView.onScreenUpdated();
+        }
+    }
+
+    /**
+     * If a non-native environment was just selected in Settings, immediately open a new session and
+     * switch to it. {@link NativeUpgradeController#onTerminalSessionCreated} then runs the smart
+     * setup-and-launch script in it (no "Install now? [Y/n]" question).
+     */
+    private void launchPendingDistroSession() {
+        if (mTermuxService == null || mTermuxTerminalSessionActivityClient == null) return;
+        if (StudioPrefsManager.sPendingNativeX11Launch) {
+            StudioPrefsManager.sPendingNativeX11Launch = false;
+            com.termux.app.custom.NativeX11Launcher.launchXfceDesktop(this);
+        }
+        if (StudioPrefsManager.sPendingTerminalCommand != null) {
+            String pendingCmd = StudioPrefsManager.sPendingTerminalCommand;
+            if (pendingCmd.contains("studio-distro-boot") && mNativeUpgradeController != null) {
+                mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                    if (mNativeUpgradeController != null) {
+                        mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+                    }
+                }, 6000L);
+            }
+            String label = "Termux";
+            mTermuxTerminalSessionActivityClient.addNewSession(false, label);
+            StudioPrefsManager.sPendingTerminalCommand = null;
+            return;
+        }
+        String distro = StudioPrefsManager.consumePendingDistroLaunch(this);
+        if (distro != null && !"native".equals(distro) && !"termux".equals(distro)) {
+            boolean isFinishingForEnv = StudioPrefsManager.getSharedPreferences(this).getBoolean("pending_env_launch_trigger", false);
+            StudioPrefsManager.getSharedPreferences(this).edit().remove("pending_env_launch_trigger").apply();
+            if (isFinishingForEnv) {
+                onEnvironmentSelected(distro);
+            }
+        }
     }
 
     @Override
@@ -488,6 +818,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Set termux terminal view
         mTerminalView = findViewById(R.id.terminal_view);
+        if (mTerminalView != null) {
+            mTerminalView.setBackgroundColor(0xFF121417);
+            setupTerminalViewInsets();
+        }
         mTerminalView.setTerminalViewClient(mTermuxTerminalViewClient);
 
         if (mTermuxTerminalViewClient != null)
@@ -495,6 +829,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onCreate();
+    }
+
+    private void setupTerminalViewInsets() {
+        int leftPx = StudioThemeEngine.dpToPx(this, 8);
+        int topPx = StudioThemeEngine.dpToPx(this, 4);
+        mTerminalView.setPadding(leftPx, topPx, leftPx, topPx);
+        ViewCompat.setOnApplyWindowInsetsListener(mTerminalView, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
+            v.setPadding(Math.max(leftPx, sys.left), Math.max(topPx, sys.top), Math.max(leftPx, sys.right), Math.max(topPx, sys.bottom));
+            mTerminalView.post(() -> mTerminalView.onScreenUpdated());
+            return insets;
+        });
+        mTerminalView.getViewTreeObserver().addOnGlobalLayoutListener(() -> mTerminalView.onScreenUpdated());
     }
 
     private void setTermuxSessionsListView() {
@@ -571,26 +918,157 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     private void setNewSessionButtonView() {
-        View newSessionButton = findViewById(R.id.new_session_button);
-        newSessionButton.setOnClickListener(v -> mTermuxTerminalSessionActivityClient.addNewSession(false, null));
-        newSessionButton.setOnLongClickListener(v -> {
-            TextInputDialogUtils.textInput(TermuxActivity.this, R.string.title_create_named_session, null,
-                R.string.action_create_named_session_confirm, text -> mTermuxTerminalSessionActivityClient.addNewSession(false, text),
-                R.string.action_new_session_failsafe, text -> mTermuxTerminalSessionActivityClient.addNewSession(true, text),
-                -1, null, null);
-            return true;
-        });
+        View newSessionButton = findViewById(R.id.btn_drawer_new_session);
+        if (newSessionButton != null) {
+            newSessionButton.setOnClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                onNewSessionClicked();
+            });
+            newSessionButton.setOnLongClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                TextInputDialogUtils.textInput(TermuxActivity.this, R.string.title_create_named_session, null,
+                    R.string.action_create_named_session_confirm, text -> mTermuxTerminalSessionActivityClient.addNewSession(false, text),
+                    R.string.action_new_session_failsafe, text -> mTermuxTerminalSessionActivityClient.addNewSession(true, text),
+                    -1, null, null);
+                return true;
+            });
+        }
     }
 
     private void setToggleKeyboardView() {
-        findViewById(R.id.toggle_keyboard_button).setOnClickListener(v -> {
-            mTermuxTerminalViewClient.onToggleSoftKeyboardRequest();
-            getDrawer().closeDrawers();
-        });
+        View toggleKbBtn = findViewById(R.id.btn_drawer_toggle_keyboard);
+        if (toggleKbBtn != null) {
+            toggleKbBtn.setOnClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                mTermuxTerminalViewClient.onToggleSoftKeyboardRequest();
+                getDrawer().closeDrawers();
+            });
 
-        findViewById(R.id.toggle_keyboard_button).setOnLongClickListener(v -> {
-            toggleTerminalToolbar();
-            return true;
+            toggleKbBtn.setOnLongClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                toggleTerminalToolbar();
+                return true;
+            });
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private void checkAppLock() {
+        if (mIsUnlocked) return;
+        if (!StudioPrefsManager.isAppLockEnabled(this) || !StudioPrefsManager.hasPinSet(this)) {
+            mIsUnlocked = true;
+            return;
+        }
+        
+        applyLockScreenBlur();
+
+        if (StudioPrefsManager.isAppLockUseBiometrics(this)) {
+            final int authenticators = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                ? androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG | androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                : androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK | androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+
+            try {
+                int canAuthenticate = androidx.biometric.BiometricManager.from(this).canAuthenticate(authenticators);
+                if (canAuthenticate == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS) {
+                    androidx.biometric.BiometricPrompt.PromptInfo promptInfo = new androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                        .setTitle("Unlock Termux")
+                        .setSubtitle("Elevated session protection")
+                        .setAllowedAuthenticators(authenticators)
+                        .build();
+        
+                    androidx.biometric.BiometricPrompt prompt = new androidx.biometric.BiometricPrompt(this,
+                        androidx.core.content.ContextCompat.getMainExecutor(this),
+                        new androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(@NonNull androidx.biometric.BiometricPrompt.AuthenticationResult result) {
+                                unlockApp();
+                            }
+        
+                            @Override
+                            public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                                showUnlockDialog();
+                            }
+                            
+                            @Override
+                            public void onAuthenticationFailed() {
+                                // wait for success or error
+                            }
+                        });
+        
+                    prompt.authenticate(promptInfo);
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        showUnlockDialog();
+    }
+    
+    @SuppressLint("NewApi")
+    private void applyLockScreenBlur() {
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            View root = findViewById(R.id.drawer_layout);
+            if (root == null) root = getWindow().getDecorView();
+            root.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(45f, 45f, android.graphics.Shader.TileMode.CLAMP));
+        }
+    }
+    
+    @SuppressLint("NewApi")
+    private void unlockApp() {
+        mIsUnlocked = true;
+        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            View root = findViewById(R.id.drawer_layout);
+            if (root == null) root = getWindow().getDecorView();
+            root.setRenderEffect(null);
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private void showUnlockDialog() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(48, 24, 48, 24);
+
+        EditText pinInput = new EditText(this);
+        pinInput.setHint("Enter Terminal PIN");
+        pinInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        container.addView(pinInput);
+
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this, R.style.TermuxMaterialAlertDialogTheme)
+            .setTitle("Terminal Locked")
+            .setView(container)
+            .setCancelable(false)
+            .setPositiveButton("Unlock", null);
+
+        androidx.appcompat.app.AlertDialog dialog = builder.create();
+        
+        if (dialog.getWindow() != null) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+                dialog.getWindow().setBackgroundBlurRadius(50);
+            } else {
+                dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xE6121417));
+            }
+        }
+        
+        dialog.show();
+        StudioFontHelper.applyToDialog(this, dialog);
+
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String pin = pinInput.getText().toString().trim();
+            if (StudioPrefsManager.verifyPin(this, pin)) {
+                unlockApp();
+                dialog.dismiss();
+            } else {
+                Toast.makeText(this, "Incorrect PIN", Toast.LENGTH_SHORT).show();
+                pinInput.setText("");
+            }
         });
     }
 
@@ -601,7 +1079,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     @SuppressLint("RtlHardcoded")
     @Override
     public void onBackPressed() {
-        if (getDrawer().isDrawerOpen(Gravity.LEFT)) {
+        if (mHintModeController != null && mHintModeController.isActive()) {
+            mHintModeController.exit();
+        } else if (mNativeUpgradeController != null && mNativeUpgradeController.isErrorLogPanelOpen()) {
+            mNativeUpgradeController.hideErrorLogPanel();
+        } else if (mNativeUpgradeController != null && mNativeUpgradeController.handleAiBackPress()) {
+            return;
+        } else if (getDrawer().isDrawerOpen(Gravity.LEFT)) {
             getDrawer().closeDrawers();
         } else {
             finishActivityIfNotFinishing();
@@ -609,9 +1093,12 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     public void finishActivityIfNotFinishing() {
-        // prevent duplicate calls to finish() if called from multiple places
         if (!TermuxActivity.this.isFinishing()) {
-            finish();
+            try {
+                StudioPrefsManager.getSharedPreferences(this).edit().remove("active_distro_name").putString("studio_default_distro_env", "native").apply();
+                StudioPrefsManager.sPendingTerminalCommand = null;
+            } catch (Throwable ignored) {}
+            finishAndRemoveTask();
         }
     }
 
@@ -650,11 +1137,133 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         menu.add(Menu.NONE, CONTEXT_MENU_REPORT_ID, Menu.NONE, R.string.action_report_issue);
     }
 
-    /** Hook system menu to show context menu instead. */
+    /** Hook system menu to show themed context menu instead. */
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        mTerminalView.showContextMenu();
+        showThemedMoreContextMenu();
         return false;
+    }
+
+    /**
+     * Displays a Charcoal / Material 3 / active-accent popup dialog replacing Android's legacy
+     * platform {@code ContextMenuBuilder.showDialog} (which crashes on Samsung One UI due to
+     * {@code sem_alert_dialog_material} CheckBox inflation under MaterialComponents).
+     */
+    public boolean showThemedMoreContextMenu() {
+        final TerminalSession currentSession = getCurrentSession();
+        if (currentSession == null || isFinishing() || isDestroyed()) return true;
+
+        float d = getResources().getDisplayMetrics().density;
+        com.termux.app.custom.StudioThemeEngine.Palette palette =
+            com.termux.app.custom.StudioThemeEngine.getActivePalette(this);
+
+        android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        root.setPadding((int) (18 * d), (int) (16 * d), (int) (18 * d), (int) (14 * d));
+
+        android.graphics.drawable.GradientDrawable rootBg = new android.graphics.drawable.GradientDrawable();
+        rootBg.setColor(0xFF161B22);
+        rootBg.setCornerRadius(22f * d);
+        rootBg.setStroke((int) (1.5f * d), palette.primary);
+        root.setBackground(rootBg);
+
+        android.widget.TextView header = new android.widget.TextView(this);
+        header.setText("Terminal Actions");
+        header.setTextSize(16.5f);
+        header.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        header.setTextColor(palette.primary);
+        header.setPadding((int) (4 * d), 0, (int) (4 * d), (int) (10 * d));
+        root.addView(header);
+
+        android.widget.LinearLayout listContainer = new android.widget.LinearLayout(this);
+        listContainer.setOrientation(android.widget.LinearLayout.VERTICAL);
+
+        final androidx.appcompat.app.AlertDialog[] dialogRef = new androidx.appcompat.app.AlertDialog[1];
+
+        final java.util.List<android.util.Pair<String, Runnable>> actions = new java.util.ArrayList<>();
+        actions.add(new android.util.Pair<>(getString(R.string.action_select_url),
+            () -> mTermuxTerminalViewClient.showUrlSelection()));
+        actions.add(new android.util.Pair<>(getString(R.string.action_share_transcript),
+            () -> mTermuxTerminalViewClient.shareSessionTranscript()));
+        if (!DataUtils.isNullOrEmpty(mTerminalView.getStoredSelectedText())) {
+            actions.add(new android.util.Pair<>(getString(R.string.action_share_selected_text),
+                () -> mTermuxTerminalViewClient.shareSelectedText()));
+        }
+        if (mTerminalView.isAutoFillEnabled()) {
+            actions.add(new android.util.Pair<>(getString(R.string.action_autofill_username),
+                () -> mTerminalView.requestAutoFillUsername()));
+            actions.add(new android.util.Pair<>(getString(R.string.action_autofill_password),
+                () -> mTerminalView.requestAutoFillPassword()));
+        }
+        boolean hintActive = mHintModeController != null && mHintModeController.isActive();
+        actions.add(new android.util.Pair<>(hintActive ? "Hint Mode  ·  ON" : "Hint Mode  (Scan Links / IPs / Paths)",
+            () -> { if (mHintModeController != null) mHintModeController.handleCommand("toggle"); }));
+        actions.add(new android.util.Pair<>(getString(R.string.action_reset_terminal),
+            () -> onResetTerminalSession(currentSession)));
+        if (currentSession.isRunning()) {
+            actions.add(new android.util.Pair<>(getResources().getString(R.string.action_kill_process, currentSession.getPid()),
+                () -> showKillSessionDialog(currentSession)));
+        }
+        actions.add(new android.util.Pair<>(getString(R.string.action_style_terminal),
+            this::showStylingDialog));
+        boolean keepOn = mPreferences.shouldKeepScreenOn();
+        actions.add(new android.util.Pair<>(getString(R.string.action_toggle_keep_screen_on) + (keepOn ? "  ✓" : ""),
+            this::toggleKeepScreenOn));
+        actions.add(new android.util.Pair<>(getString(R.string.action_open_help),
+            () -> ActivityUtils.startActivity(this, new Intent(this, HelpActivity.class))));
+        actions.add(new android.util.Pair<>(getString(R.string.action_open_settings),
+            () -> ActivityUtils.startActivity(this, new Intent(this, SettingsActivity.class))));
+        actions.add(new android.util.Pair<>(getString(R.string.action_report_issue),
+            () -> mTermuxTerminalViewClient.reportIssueFromTranscript()));
+
+        for (int i = 0; i < actions.size(); i++) {
+            final android.util.Pair<String, Runnable> entry = actions.get(i);
+            android.widget.TextView row = new android.widget.TextView(this);
+            row.setText(entry.first);
+            row.setTextSize(14f);
+            row.setTextColor(0xFFECEFF1);
+            row.setPadding((int) (14 * d), (int) (11 * d), (int) (14 * d), (int) (11 * d));
+
+            android.graphics.drawable.GradientDrawable rowBg = new android.graphics.drawable.GradientDrawable();
+            rowBg.setColor(0xFF1D232B);
+            rowBg.setCornerRadius(12f * d);
+            rowBg.setStroke((int) d, 0xFF28303A);
+            row.setBackground(rowBg);
+
+            android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.topMargin = (int) (6 * d);
+            row.setOnClickListener(v -> {
+                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                entry.second.run();
+            });
+            listContainer.addView(row, lp);
+        }
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(listContainer);
+        root.addView(scroll, new android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        StudioFontHelper.applyGlobalFont(this, root);
+
+        MaterialAlertDialogBuilder builder = com.termux.app.custom.StudioDialogHelper.newThemedBuilder(this);
+        builder.setView(root);
+        androidx.appcompat.app.AlertDialog dialog = builder.create();
+        dialogRef[0] = dialog;
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        }
+        dialog.setOnDismissListener(dInterface -> {
+            if (mTerminalView != null) {
+                mTerminalView.onContextMenuClosed(null);
+            }
+        });
+        dialog.show();
+        return true;
     }
 
     @Override
@@ -713,7 +1322,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private void showKillSessionDialog(TerminalSession session) {
         if (session == null) return;
 
-        final AlertDialog.Builder b = new AlertDialog.Builder(this);
+        final MaterialAlertDialogBuilder b = new MaterialAlertDialogBuilder(this);
         b.setIcon(android.R.drawable.ic_dialog_alert);
         b.setMessage(R.string.title_confirm_kill_process);
         b.setPositiveButton(android.R.string.yes, (dialog, id) -> {
@@ -721,7 +1330,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             session.finishIfRunning();
         });
         b.setNegativeButton(android.R.string.no, null);
-        b.show();
+        StudioFontHelper.applyToDialog(this, b.show());
     }
 
     private void onResetTerminalSession(TerminalSession session) {
@@ -742,10 +1351,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         } catch (ActivityNotFoundException | IllegalArgumentException e) {
             // The startActivity() call is not documented to throw IllegalArgumentException.
             // However, crash reporting shows that it sometimes does, so catch it here.
-            new AlertDialog.Builder(this).setMessage(getString(R.string.error_styling_not_installed))
+            StudioFontHelper.applyToDialog(this, new MaterialAlertDialogBuilder(this).setMessage(getString(R.string.error_styling_not_installed))
                 .setPositiveButton(R.string.action_styling_install,
                     (dialog, which) -> ActivityUtils.startActivity(this, new Intent(Intent.ACTION_VIEW, Uri.parse(TermuxConstants.TERMUX_STYLING_FDROID_PACKAGE_URL))))
-                .setNegativeButton(android.R.string.cancel, null).show();
+                .setNegativeButton(android.R.string.cancel, null).show());
         }
     }
     private void toggleKeepScreenOn() {
@@ -793,6 +1402,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         Logger.logVerbose(LOG_TAG, "onActivityResult: requestCode: " + requestCode + ", resultCode: "  + resultCode + ", data: "  + IntentUtils.getIntentString(data));
+        if (mNativeUpgradeController != null && mNativeUpgradeController.handleAiActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         if (requestCode == PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION) {
             requestStoragePermission(true);
         }
@@ -804,6 +1416,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logVerbose(LOG_TAG, "onRequestPermissionsResult: requestCode: " + requestCode + ", permissions: "  + Arrays.toString(permissions) + ", grantResults: "  + Arrays.toString(grantResults));
         if (requestCode == PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION) {
             requestStoragePermission(true);
+        } else if (requestCode == StudioPermissionWizard.REQUEST_CODE_QUICKSTART) {
+            StudioPermissionWizard.onRuntimePermissionsResult(this, requestCode);
         }
     }
 
@@ -831,6 +1445,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     public void setExtraKeysView(ExtraKeysView extraKeysView) {
         mExtraKeysView = extraKeysView;
+        // Material 3 Charcoal & Teal key caps; applied before ExtraKeysView.reload() is called.
+        NativeUpgradeController.applyExtraKeysStyle(this, mExtraKeysView);
     }
 
     public DrawerLayout getDrawer() {
@@ -856,7 +1472,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
 
     public void termuxSessionListNotifyUpdated() {
-        mTermuxSessionListViewController.notifyDataSetChanged();
+        if (mTermuxSessionListViewController != null)
+            mTermuxSessionListViewController.notifyDataSetChanged();
     }
 
     public boolean isVisible() {
@@ -920,6 +1537,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_NOTIFY_APP_CRASH);
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_RELOAD_STYLE);
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_REQUEST_PERMISSIONS);
+        intentFilter.addAction("com.termux.action.CHANGE_REPO");
+        intentFilter.addAction(WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED);
 
         registerReceiver(mTermuxActivityBroadcastReceiver, intentFilter);
     }
@@ -943,10 +1562,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
 
+            if (WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED.equals(intent.getAction())) {
+                if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
+                return;
+            }
+
             if (mIsVisible) {
                 fixTermuxActivityBroadcastReceiverIntent(intent);
 
                 switch (intent.getAction()) {
+                    case "com.termux.action.CHANGE_REPO":
+                        Logger.logDebug(LOG_TAG, "Received intent to open GUI repo changer");
+                        com.termux.app.custom.StudioRepoChanger.show(TermuxActivity.this);
+                        return;
                     case TERMUX_ACTIVITY.ACTION_NOTIFY_APP_CRASH:
                         Logger.logDebug(LOG_TAG, "Received intent to notify app crash");
                         TermuxCrashUtils.notifyAppCrashFromCrashLogFile(context, LOG_TAG);

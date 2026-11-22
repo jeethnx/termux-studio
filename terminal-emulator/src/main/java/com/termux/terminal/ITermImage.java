@@ -297,6 +297,11 @@ public class ITermImage {
                     int imageStartIndex = colonIndex + 1;
 
                     try {
+                        int incomingLen = oscArgs.length() - imageStartIndex;
+                        if (incomingLen > TerminalEmulator.MAX_GRAPHICS_BUFFER_BYTES) {
+                            setStateFailed("iTerm2 payload exceeds 10 MB safety cap");
+                            return false;
+                        }
                         // Appending can cause an increase in capacity and cause an OOM.
                         mEncodedImage.append(oscArgs.substring(imageStartIndex));
                     } catch (Throwable t) {
@@ -323,6 +328,12 @@ public class ITermImage {
 
             if (index < oscArgs.length()) {
                 try {
+                    int incomingLen = oscArgs.length() - index;
+                    if (mEncodedImage.length() + incomingLen > TerminalEmulator.MAX_GRAPHICS_BUFFER_BYTES) {
+                        mEncodedImage.setLength(0);
+                        setStateFailed("iTerm2 multipart payload exceeds 10 MB safety cap");
+                        return false;
+                    }
                     // Appending can cause an increase in capacity and cause an OOM.
                     mEncodedImage.append(oscArgs.substring(index));
                 } catch (Throwable t) {

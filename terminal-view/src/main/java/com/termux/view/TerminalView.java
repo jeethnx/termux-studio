@@ -7,6 +7,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Handler;
@@ -86,6 +88,117 @@ public final class TerminalView extends View {
     /** If non-zero, this is the last unicode code point received if that was a combining character. */
     int mCombiningAccent;
 
+    /** Transient highlight flash state for one-tap bold-command output copying. */
+    private int mCopyFlashStartRow = Integer.MIN_VALUE;
+    private int mCopyFlashEndRow = Integer.MIN_VALUE;
+    private final Paint mOverlayHighlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mOverlayStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF mOverlayRect = new RectF();
+    private final Runnable mClearCopyFlashRunnable = () -> {
+        mCopyFlashStartRow = Integer.MIN_VALUE;
+        mCopyFlashEndRow = Integer.MIN_VALUE;
+        invalidate();
+    };
+
+    /** Immutable highlight span used by Hint Mode (multiple segments share {@link #matchIndex} on wrapped lines). */
+    public static final class HintHighlight {
+        public final int externalRow;
+        public final int startCol;
+        public final int endCol;
+        public final int matchIndex;
+
+        public HintHighlight(int externalRow, int startCol, int endCol) {
+            this(externalRow, startCol, endCol, -1);
+        }
+
+        public HintHighlight(int externalRow, int startCol, int endCol, int matchIndex) {
+            this.externalRow = externalRow;
+            this.startCol = startCol;
+            this.endCol = endCol;
+            this.matchIndex = matchIndex;
+        }
+    }
+
+    /** Multi-tap gesture tracking state (double-tap & triple-tap mapper). */
+    private static final long TRIPLE_TAP_WINDOW_MS = 260L;
+    private long mPendingDoubleTapTime = 0L;
+    private float mPendingDoubleTapX = 0f;
+    private float mPendingDoubleTapY = 0f;
+    private MotionEvent mPendingDoubleTapEvent = null;
+    private boolean mTripleTapArmed = false;
+    private long mSuppressSingleTapUntil = 0L;
+    private final Runnable mDispatchPendingDoubleTapRunnable = new Runnable() {
+        @Override
+        public void run() {
+            MotionEvent ev = mPendingDoubleTapEvent;
+            mPendingDoubleTapEvent = null;
+            mPendingDoubleTapTime = 0L;
+            if (ev != null) {
+                try {
+                    if (mClient != null && !isSelectingText()) {
+                        mClient.onDoubleTap(ev);
+                    }
+                } finally {
+                    ev.recycle();
+                }
+            }
+        }
+    };
+
+    private void cancelPendingMultiTap() {
+        removeCallbacks(mDispatchPendingDoubleTapRunnable);
+        if (mPendingDoubleTapEvent != null) {
+            mPendingDoubleTapEvent.recycle();
+            mPendingDoubleTapEvent = null;
+        }
+        mPendingDoubleTapTime = 0L;
+        mTripleTapArmed = false;
+    }
+
+    /** Callback notified whenever {@link #mTopRow} changes (for Hint Mode scroll tracking). */
+    public interface OnScrollChangedListener {
+        void onTopRowChanged(int newTopRow);
+    }
+
+    private java.util.List<HintHighlight> mHintHighlights = java.util.Collections.emptyList();
+    private int mActiveHintIndex = -1;
+    private int mHintAccentColor = 0xFF80CBC4;
+    private OnScrollChangedListener mOnScrollChangedListener;
+
+    /** Inline ghost text autocomplete / autocorrect suggestion rendered directly after the cursor. */
+    private @Nullable String mGhostText = null;
+    private int mGhostTextColor = 0x7A9BA8B8;
+    private boolean mGhostTextItalic = false;
+    private final Paint mGhostTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** Sets or clears translucent inline ghost text drawn right after the prompt cursor. */
+    public void setGhostText(@Nullable String ghostText, int color, boolean italic) {
+        String normalized = (ghostText != null && !ghostText.isEmpty()) ? ghostText : null;
+        if (TextUtils.equals(mGhostText, normalized) && mGhostTextColor == color && mGhostTextItalic == italic) {
+            return;
+        }
+        mGhostText = normalized;
+        mGhostTextColor = color;
+        mGhostTextItalic = italic;
+        invalidate();
+    }
+
+    public void clearGhostText() {
+        if (mGhostText != null) {
+            mGhostText = null;
+            invalidate();
+        }
+    }
+
+    @Nullable
+    public String getGhostText() {
+        return mGhostText;
+    }
+
+    public boolean hasGhostText() {
+        return mGhostText != null && !mGhostText.isEmpty();
+    }
+
     /**
      * The current AutoFill type returned for {@link View#getAutofillType()} by {@link #getAutofillType()}.
      *
@@ -142,6 +255,14 @@ public final class TerminalView extends View {
             @Override
             public boolean onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
+                if (mTripleTapArmed) {
+                    mTripleTapArmed = false;
+                    if (!scrolledWithFinger && !isSelectingText() && mClient != null) {
+                        scrolledWithFinger = false;
+                        mClient.onTripleTap(event);
+                        return true;
+                    }
+                }
                 if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
                     // Quick event processing when mouse tracking is active - do not wait for check of double tapping
                     // for zooming.
@@ -156,11 +277,43 @@ public final class TerminalView extends View {
             @Override
             public boolean onSingleTapUp(MotionEvent event) {
                 if (mEmulator == null) return true;
+                if (SystemClock.uptimeMillis() < mSuppressSingleTapUntil) {
+                    return true;
+                }
 
                 if (isSelectingText()) {
                     stopTextSelectionMode();
                     return true;
                 }
+
+                // Module 1: One-tap copy (toggleable in Settings):
+                // - Tap on a submitted command/prompt row -> copies BOTH the command AND its output.
+                // - Tap on a regular output row -> copies ONLY the output block.
+                if (mClient.isOneTapCopyEnabled() && mHintHighlights.isEmpty()
+                    && !mEmulator.isAlternateBufferActive() && !mEmulator.isMouseTrackingActive()) {
+                    int tappedRow = (int) (event.getY() / mRenderer.mFontLineSpacing) + mTopRow;
+                    int[] range = mEmulator.getScreen().findCommandAndOutputRange(tappedRow);
+                    if (range == null) {
+                        range = mEmulator.getScreen().findOutputBlockRange(tappedRow);
+                    }
+                    if (range != null) {
+                        String copied = mEmulator.getScreen().getSelectedText(
+                            0, range[0], mEmulator.mColumns, range[1], true).trim();
+                        if (!copied.isEmpty()) {
+                            if (mTermSession != null) {
+                                mTermSession.onCopyTextToClipboard(copied);
+                            }
+                            performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+                            mCopyFlashStartRow = range[0];
+                            mCopyFlashEndRow = range[1];
+                            removeCallbacks(mClearCopyFlashRunnable);
+                            postDelayed(mClearCopyFlashRunnable, 380L);
+                            invalidate();
+                            return true;
+                        }
+                    }
+                }
+
                 requestFocus();
                 mClient.onSingleTapUp(event);
                 return true;
@@ -168,6 +321,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onScroll(MotionEvent e, float distanceX, float distanceY) {
+                cancelPendingMultiTap();
                 if (mEmulator == null) return true;
                 if (mEmulator.isMouseTrackingActive() && e.isFromSource(InputDevice.SOURCE_MOUSE)) {
                     // If moving with mouse pointer while pressing button, report that instead of scroll.
@@ -187,6 +341,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onScale(float focusX, float focusY, float scale) {
+                cancelPendingMultiTap();
                 if (mEmulator == null || isSelectingText()) return true;
                 mScaleFactor *= scale;
                 mScaleFactor = mClient.onScale(mScaleFactor);
@@ -195,6 +350,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onFling(final MotionEvent e2, float velocityX, float velocityY) {
+                cancelPendingMultiTap();
                 if (mEmulator == null) return true;
                 // Do not start scrolling until last fling has been taken care of:
                 if (!mScroller.isFinished()) return true;
@@ -231,23 +387,51 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onDown(float x, float y) {
-                // Why is true not returned here?
-                // https://developer.android.com/training/gestures/detector.html#detect-a-subset-of-supported-gestures
-                // Although setting this to true still does not solve the following errors when long pressing in terminal view text area
-                // ViewDragHelper: Ignoring pointerId=0 because ACTION_DOWN was not received for this pointer before ACTION_MOVE
-                // Commenting out the call to mGestureDetector.onTouchEvent(event) in GestureAndScaleRecognizer#onTouchEvent() removes
-                // the error logging, so issue is related to GestureDetector
+                // Detect 3rd tap arriving shortly after a double-tap when triple-tap is configured.
+                if (mPendingDoubleTapTime > 0L) {
+                    long now = SystemClock.uptimeMillis();
+                    float maxDist = getResources().getDisplayMetrics().density * 72f;
+                    float dx = x - mPendingDoubleTapX;
+                    float dy = y - mPendingDoubleTapY;
+                    if (now - mPendingDoubleTapTime <= TRIPLE_TAP_WINDOW_MS + 40L
+                        && (dx * dx + dy * dy) <= maxDist * maxDist) {
+                        cancelPendingMultiTap();
+                        mTripleTapArmed = true;
+                        mSuppressSingleTapUntil = now + 520L;
+                    } else {
+                        cancelPendingMultiTap();
+                    }
+                }
                 return false;
             }
 
             @Override
             public boolean onDoubleTap(MotionEvent event) {
-                // Do not treat is as a single confirmed tap - it may be followed by zoom.
-                return false;
+                if (mEmulator == null || isSelectingText() || mClient == null) return false;
+                if (mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                    return false;
+                }
+                boolean hasMulti = mClient.hasMultiTapActionConfigured();
+                boolean hasTriple = mClient.hasTripleTapActionConfigured();
+                if (!hasMulti && !hasTriple) {
+                    return false;
+                }
+                if (hasTriple) {
+                    // Hold double-tap briefly so a 3rd tap can promote to triple-tap.
+                    cancelPendingMultiTap();
+                    mPendingDoubleTapTime = SystemClock.uptimeMillis();
+                    mPendingDoubleTapX = event.getX();
+                    mPendingDoubleTapY = event.getY();
+                    mPendingDoubleTapEvent = MotionEvent.obtain(event);
+                    postDelayed(mDispatchPendingDoubleTapRunnable, TRIPLE_TAP_WINDOW_MS);
+                    return true;
+                }
+                return mClient.onDoubleTap(event);
             }
 
             @Override
             public void onLongPress(MotionEvent event) {
+                cancelPendingMultiTap();
                 if (mGestureRecognizer.isInProgress()) return;
                 if (mClient.onLongPress(event)) return;
                 if (!isSelectingText()) {
@@ -339,6 +523,14 @@ public final class TerminalView extends View {
         // Note that IME_ACTION_NONE cannot be used as that makes it impossible to input newlines using the on-screen
         // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                android.content.SharedPreferences sp = getContext().getSharedPreferences("termux_studio_v3_prefs", Context.MODE_PRIVATE);
+                if (sp.getBoolean("studio_incognito_hardened_mode", false)) {
+                    outAttrs.imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                }
+            } catch (Throwable ignored) {}
+        }
 
         return new BaseInputConnection(this, true) {
 
@@ -513,14 +705,36 @@ public final class TerminalView extends View {
      * @param textSize the new font size, in density-independent pixels.
      */
     public void setTextSize(int textSize) {
-        mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface);
+        Typeface typeface = mRenderer != null ? mRenderer.mTypeface
+            : (mPendingTypeface != null ? mPendingTypeface : Typeface.MONOSPACE);
+        mPendingTypeface = null;
+        mRenderer = new TerminalRenderer(textSize, typeface);
         updateSize();
     }
 
+    /** Typeface requested before the first {@link #setTextSize(int)} call (no renderer exists yet). */
+    private Typeface mPendingTypeface;
+
+    /**
+     * Sets the typeface used to paint every session rendered by this view. Rebuilds the renderer
+     * (and therefore the cell metrics / rows / columns) only when the typeface actually changes.
+     */
     public void setTypeface(Typeface newTypeface) {
+        if (newTypeface == null) newTypeface = Typeface.MONOSPACE;
+        if (mRenderer == null) {
+            // Text size not known yet: apply when setTextSize() creates the renderer.
+            mPendingTypeface = newTypeface;
+            return;
+        }
+        if (newTypeface.equals(mRenderer.mTypeface)) return;
         mRenderer = new TerminalRenderer(mRenderer.mTextSize, newTypeface);
         updateSize();
         invalidate();
+    }
+
+    /** The typeface currently used to paint the terminal. */
+    public Typeface getTypeface() {
+        return mRenderer != null ? mRenderer.mTypeface : mPendingTypeface;
     }
 
     @Override
@@ -1019,6 +1233,49 @@ public final class TerminalView extends View {
     }
 
     @Override
+    public boolean showContextMenu() {
+        if (mClient != null && mClient.onShowContextMenu()) return true;
+        return super.showContextMenu();
+    }
+
+    @Override
+    public boolean showContextMenu(float x, float y) {
+        if (mClient != null && mClient.onShowContextMenu()) return true;
+        return super.showContextMenu(x, y);
+    }
+
+    public void setHintHighlights(java.util.List<HintHighlight> highlights, int activeIndex, int accentColor) {
+        mHintHighlights = (highlights != null) ? highlights : java.util.Collections.emptyList();
+        mActiveHintIndex = activeIndex;
+        mHintAccentColor = accentColor;
+        invalidate();
+    }
+
+    public void clearHintHighlights() {
+        mHintHighlights = java.util.Collections.emptyList();
+        mActiveHintIndex = -1;
+        invalidate();
+    }
+
+    public void setOnScrollChangedListener(@Nullable OnScrollChangedListener listener) {
+        mOnScrollChangedListener = listener;
+    }
+
+    public int getVisibleRowCount() {
+        return (mEmulator != null) ? mEmulator.mRows : 0;
+    }
+
+    /** Scrolls so {@code externalRow} sits near the vertical center of the viewport. */
+    public void scrollToCenterRow(int externalRow) {
+        if (mEmulator == null) return;
+        int minTop = -mEmulator.getScreen().getActiveTranscriptRows();
+        int desiredTop = externalRow - (mEmulator.mRows / 2);
+        int clamped = Math.max(minTop, Math.min(0, desiredTop));
+        setTopRow(clamped);
+        invalidate();
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         if (mEmulator == null) {
             canvas.drawColor(0XFF000000);
@@ -1030,6 +1287,69 @@ public final class TerminalView extends View {
             }
 
             mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+
+            // Module 1: Brief translucent highlight flash over copied command output lines.
+            if (mCopyFlashStartRow != Integer.MIN_VALUE && mCopyFlashEndRow >= mCopyFlashStartRow) {
+                int visStart = Math.max(mCopyFlashStartRow, mTopRow);
+                int visEnd = Math.min(mCopyFlashEndRow, mTopRow + mEmulator.mRows - 1);
+                if (visEnd >= visStart) {
+                    float topPx = (visStart - mTopRow) * mRenderer.mFontLineSpacing;
+                    float bottomPx = (visEnd - mTopRow + 1) * mRenderer.mFontLineSpacing;
+                    mOverlayHighlightPaint.setStyle(Paint.Style.FILL);
+                    mOverlayHighlightPaint.setColor((mHintAccentColor & 0x00FFFFFF) | 0x38000000);
+                    canvas.drawRect(0f, topPx, getWidth(), bottomPx, mOverlayHighlightPaint);
+                }
+            }
+
+            // Module 3: Hint Mode match highlights (visible matches + focused match border).
+            if (!mHintHighlights.isEmpty()) {
+                int endRow = mTopRow + mEmulator.mRows;
+                float fontW = mRenderer.mFontWidth;
+                float lineH = mRenderer.mFontLineSpacing;
+                int accentRgb = mHintAccentColor & 0x00FFFFFF;
+                mOverlayHighlightPaint.setStyle(Paint.Style.FILL);
+                mOverlayStrokePaint.setStyle(Paint.Style.STROKE);
+                mOverlayStrokePaint.setStrokeWidth(Math.max(2f, getResources().getDisplayMetrics().density * 1.5f));
+                for (int i = 0; i < mHintHighlights.size(); i++) {
+                    HintHighlight h = mHintHighlights.get(i);
+                    if (h.externalRow < mTopRow || h.externalRow >= endRow) continue;
+                    float left = Math.max(0f, h.startCol * fontW - 2f);
+                    float right = Math.min(getWidth(), h.endCol * fontW + 2f);
+                    float top = (h.externalRow - mTopRow) * lineH + 1f;
+                    float bottom = top + lineH - 1f;
+                    mOverlayRect.set(left, top, right, bottom);
+                    boolean isActive = (h.matchIndex >= 0 ? h.matchIndex == mActiveHintIndex : i == mActiveHintIndex);
+                    mOverlayHighlightPaint.setColor(accentRgb | (isActive ? 0x66000000 : 0x28000000));
+                    canvas.drawRoundRect(mOverlayRect, 6f, 6f, mOverlayHighlightPaint);
+                    if (isActive) {
+                        mOverlayStrokePaint.setColor(accentRgb | 0xFF000000);
+                        canvas.drawRoundRect(mOverlayRect, 6f, 6f, mOverlayStrokePaint);
+                    }
+                }
+            }
+
+            // AI Copilot Inline Ghost Text (renders pixel-aligned right after the prompt cursor).
+            if (mGhostText != null && !mGhostText.isEmpty() && mRenderer != null
+                && mEmulator.isAtShellPrompt() && mEmulator.isCursorAtEndOfPromptLine()) {
+                int cursorRow = mEmulator.getCursorRow();
+                int cursorCol = mEmulator.getCursorCol();
+                if (cursorRow >= mTopRow && cursorRow < mTopRow + mEmulator.mRows && cursorCol < mEmulator.mColumns) {
+                    int maxChars = mEmulator.mColumns - cursorCol;
+                    if (maxChars >= 1) {
+                        String drawStr = mGhostText;
+                        if (drawStr.length() > maxChars) {
+                            drawStr = maxChars > 1 ? (drawStr.substring(0, maxChars - 1) + "…") : drawStr.substring(0, 1);
+                        }
+                        mGhostTextPaint.setTypeface(mRenderer.mTypeface);
+                        mGhostTextPaint.setTextSize(mRenderer.mTextSize);
+                        mGhostTextPaint.setColor(mGhostTextColor);
+                        mGhostTextPaint.setTextSkewX(mGhostTextItalic ? -0.18f : 0f);
+                        float x = cursorCol * mRenderer.mFontWidth;
+                        float y = (cursorRow - mTopRow + 1) * mRenderer.mFontLineSpacing;
+                        canvas.drawText(drawStr, x, y, mGhostTextPaint);
+                    }
+                }
+            }
 
             // render the text selection handles
             renderTextSelection();
@@ -1072,9 +1392,13 @@ public final class TerminalView extends View {
     }
 
     public void setTopRow(int topRow, boolean updateEmulator) {
+        boolean changed = (mTopRow != topRow);
         mTopRow = topRow;
         if (updateEmulator && mEmulator != null) {
             mEmulator.setTopRow(mTopRow);
+        }
+        if (changed && mOnScrollChangedListener != null) {
+            mOnScrollChangedListener.onTopRowChanged(mTopRow);
         }
     }
 

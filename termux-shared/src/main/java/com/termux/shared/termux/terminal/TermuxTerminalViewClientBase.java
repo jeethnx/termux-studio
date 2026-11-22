@@ -21,6 +21,31 @@ public class TermuxTerminalViewClientBase implements TerminalViewClient {
     public void onSingleTapUp(MotionEvent e) {
     }
 
+    @Override
+    public boolean hasMultiTapActionConfigured() {
+        return false;
+    }
+
+    @Override
+    public boolean hasTripleTapActionConfigured() {
+        return false;
+    }
+
+    @Override
+    public boolean onDoubleTap(MotionEvent e) {
+        return false;
+    }
+
+    @Override
+    public boolean onTripleTap(MotionEvent e) {
+        return false;
+    }
+
+    @Override
+    public boolean isOneTapCopyEnabled() {
+        return true;
+    }
+
     public boolean shouldBackButtonBeMappedToEscape() {
         return false;
     }
@@ -54,6 +79,11 @@ public class TermuxTerminalViewClientBase implements TerminalViewClient {
 
     @Override
     public boolean onLongPress(MotionEvent event) {
+        return false;
+    }
+
+    @Override
+    public boolean onShowContextMenu() {
         return false;
     }
 

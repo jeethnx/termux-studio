@@ -28,6 +28,31 @@ public interface TerminalViewClient {
      */
     void onSingleTapUp(MotionEvent e);
 
+    /** Returns true if a double-tap or triple-tap action is mapped. */
+    default boolean hasMultiTapActionConfigured() {
+        return false;
+    }
+
+    /** Returns true if a triple-tap action is mapped (used to decide whether double-tap waits briefly). */
+    default boolean hasTripleTapActionConfigured() {
+        return false;
+    }
+
+    /** Called when a double-tap gesture is confirmed on the terminal canvas. */
+    default boolean onDoubleTap(MotionEvent e) {
+        return false;
+    }
+
+    /** Called when a triple-tap gesture is confirmed on the terminal canvas. */
+    default boolean onTripleTap(MotionEvent e) {
+        return false;
+    }
+
+    /** Returns true if one-tap copy (prompt -> command+output, output -> output only) is enabled. */
+    default boolean isOneTapCopyEnabled() {
+        return true;
+    }
+
     boolean shouldBackButtonBeMappedToEscape();
 
     boolean shouldEnforceCharBasedInput();
@@ -47,6 +72,14 @@ public interface TerminalViewClient {
     boolean onKeyUp(int keyCode, KeyEvent e);
 
     boolean onLongPress(MotionEvent event);
+
+    /**
+     * Optional custom context menu handler (replaces platform ContextMenuDialog).
+     * Return {@code true} if handled.
+     */
+    default boolean onShowContextMenu() {
+        return false;
+    }
 
 
 

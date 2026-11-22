@@ -173,10 +173,86 @@ public final class TerminalSession extends TerminalOutput {
 
     }
 
+    /** Optional observer notified whenever input bytes are written to a terminal session. */
+    public interface InputObserver {
+        void onSessionInput(TerminalSession session, byte[] data, int offset, int count);
+    }
+
+    /**
+     * Optional interceptor notified on the main thread when PTY output bytes arrive from a session.
+     * Return {@code true} to consume/hold the bytes instead of appending them to the emulator immediately;
+     * later call {@link #injectOutputBytes(byte[], int, int)} to flush deferred bytes cleanly.
+     */
+    public interface OutputInterceptor {
+        boolean onSessionOutput(TerminalSession session, byte[] data, int length);
+    }
+
+    private static volatile InputObserver sInputObserver;
+    private static final java.util.concurrent.CopyOnWriteArrayList<InputObserver> sExtraInputObservers =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static volatile OutputInterceptor sOutputInterceptor;
+
+    public static void setInputObserver(InputObserver observer) {
+        sInputObserver = observer;
+    }
+
+    public static void addInputObserver(InputObserver observer) {
+        if (observer != null && !sExtraInputObservers.contains(observer)) {
+            sExtraInputObservers.add(observer);
+        }
+    }
+
+    public static void removeInputObserver(InputObserver observer) {
+        if (observer != null) {
+            sExtraInputObservers.remove(observer);
+        }
+    }
+
+    public static void setOutputInterceptor(OutputInterceptor interceptor) {
+        sOutputInterceptor = interceptor;
+    }
+
+    /**
+     * Appends previously held or synthesized output bytes directly to this session's emulator
+     * on the main thread and refreshes the terminal view.
+     */
+    public void injectOutputBytes(byte[] data, int offset, int length) {
+        if (data == null || length <= 0 || mEmulator == null) return;
+        byte[] slice;
+        if (offset == 0 && length == data.length) {
+            slice = data;
+        } else {
+            slice = new byte[length];
+            System.arraycopy(data, offset, slice, 0, length);
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            if (mEmulator != null) {
+                mEmulator.append(slice, slice.length);
+                notifyScreenUpdate();
+            }
+        } else {
+            mMainThreadHandler.post(() -> {
+                if (mEmulator != null) {
+                    mEmulator.append(slice, slice.length);
+                    notifyScreenUpdate();
+                }
+            });
+        }
+    }
+
     /** Write data to the shell process. */
     @Override
     public void write(byte[] data, int offset, int count) {
-        if (mShellPid > 0) mTerminalToProcessIOQueue.write(data, offset, count);
+        if (mShellPid > 0) {
+            InputObserver observer = sInputObserver;
+            if (observer != null) {
+                try { observer.onSessionInput(this, data, offset, count); } catch (Throwable ignored) {}
+            }
+            for (InputObserver extra : sExtraInputObservers) {
+                try { extra.onSessionInput(this, data, offset, count); } catch (Throwable ignored) {}
+            }
+            mTerminalToProcessIOQueue.write(data, offset, count);
+        }
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
@@ -286,7 +362,32 @@ public final class TerminalSession extends TerminalOutput {
 
     @Override
     public void onColorsChanged() {
-        mClient.onColorsChanged(this);
+        if (mClient != null) mClient.onColorsChanged(this);
+    }
+
+    @Override
+    public void onGraphicsPayloadReceived(TerminalGraphicsPayload payload) {
+        if (mClient != null && payload != null) mClient.onGraphicsPayloadReceived(this, payload);
+    }
+
+    @Override
+    public void onHintModeCommand(String argument) {
+        if (mClient != null && argument != null) mClient.onHintModeCommand(this, argument);
+    }
+
+    @Override
+    public void onShellPromptReady() {
+        if (mClient != null) mClient.onShellPromptReady(this);
+    }
+
+    @Override
+    public void onShellCommandStarted() {
+        if (mClient != null) mClient.onShellCommandStarted(this);
+    }
+
+    @Override
+    public void onShellCommandFinished(int exitCode) {
+        if (mClient != null) mClient.onShellCommandFinished(this, exitCode);
     }
 
     public int getPid() {
@@ -342,8 +443,19 @@ public final class TerminalSession extends TerminalOutput {
         public void handleMessage(Message msg) {
             int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
             if (bytesRead > 0) {
-                mEmulator.append(mReceiveBuffer, bytesRead);
-                notifyScreenUpdate();
+                OutputInterceptor interceptor = sOutputInterceptor;
+                boolean consumed = false;
+                if (interceptor != null) {
+                    try {
+                        consumed = interceptor.onSessionOutput(TerminalSession.this, mReceiveBuffer, bytesRead);
+                    } catch (Throwable ignored) {
+                        consumed = false;
+                    }
+                }
+                if (!consumed) {
+                    mEmulator.append(mReceiveBuffer, bytesRead);
+                    notifyScreenUpdate();
+                }
             }
 
             if (msg.what == MSG_PROCESS_EXITED) {

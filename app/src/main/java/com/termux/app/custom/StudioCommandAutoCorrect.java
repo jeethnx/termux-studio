@@ -1,0 +1,244 @@
+package com.termux.app.custom;
+
+import android.content.Context;
+
+import androidx.annotation.NonNull;
+
+import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Toggleable command-aware input auto-correct module for interactive Termux shells.
+ * <p>
+ * Installs {@code $PREFIX/etc/profile.d/studio_autocorrect.sh} and controls it live via
+ * {@code $PREFIX/etc/.studio_autocorrect_enabled} so toggling in Settings takes effect immediately
+ * across existing and new sessions without restarting Termux.
+ * <p>
+ * When enabled:
+ * <ul>
+ *   <li>Enables {@code shopt -s cdspell} for directory typo correction.</li>
+ *   <li>Intercepts unknown commands in {@code command_not_found_handle}, scans all commands currently
+ *       available in {@code $PATH}, builtins, functions, and aliases ({@code compgen -c}), computes
+ *       Damerau-Levenshtein distance (preferring {@code $PREFIX/bin} tools), prints the correction,
+ *       and executes the corrected command with the user's original arguments.</li>
+ *   <li>Also auto-corrects common {@code pkg}, {@code apt}, and {@code git} subcommand typos
+ *       (e.g. {@code pkg isntall}, {@code git stauts}).</li>
+ * </ul>
+ */
+public final class StudioCommandAutoCorrect {
+
+    private static final String LOG_TAG = "StudioCommandAutoCorrect";
+    public static final String PREF_KEY = "studio_command_autocorrect";
+    private static final String FLAG_FILE = "etc/.studio_autocorrect_enabled";
+    private static final String SCRIPT_REL_PATH = "etc/profile.d/studio_autocorrect.sh";
+
+    private StudioCommandAutoCorrect() {}
+
+    public static boolean isEnabled(@NonNull Context context) {
+        return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_KEY, true);
+    }
+
+    public static void setEnabled(@NonNull Context context, boolean enabled) {
+        StudioPrefsManager.getSharedPreferences(context).edit().putBoolean(PREF_KEY, enabled).apply();
+        syncToPrefix(context);
+    }
+
+    /** Ensures the shell hook script and live toggle flag exist in {@code $PREFIX}. */
+    public static void syncToPrefix(@NonNull Context context) {
+        try {
+            File prefixDir = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+            if (!new File(prefixDir, "bin/bash").exists()) return;
+
+            File flag = new File(prefixDir, FLAG_FILE);
+            File flagParent = flag.getParentFile();
+            if (flagParent != null && !flagParent.exists()) flagParent.mkdirs();
+
+            boolean enabled = isEnabled(context);
+            if (enabled) {
+                if (!flag.exists()) {
+                    try (FileOutputStream fos = new FileOutputStream(flag)) {
+                        fos.write("1\n".getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            } else {
+                if (flag.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    flag.delete();
+                }
+            }
+
+            File scriptFile = new File(prefixDir, SCRIPT_REL_PATH);
+            File scriptParent = scriptFile.getParentFile();
+            if (scriptParent != null && !scriptParent.exists()) scriptParent.mkdirs();
+
+            String script = buildAutoCorrectShellScript();
+            try (FileOutputStream fos = new FileOutputStream(scriptFile, false)) {
+                fos.write(script.getBytes(StandardCharsets.UTF_8));
+            }
+            try {
+                android.system.Os.chmod(scriptFile.getAbsolutePath(), 0644);
+            } catch (Throwable ignored) {}
+            StudioEnvironmentBridge.syncAutoCorrectFlagFile(context);
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "Failed syncing command auto-correct hook: " + t.getMessage());
+        }
+    }
+
+    @NonNull
+    private static String buildAutoCorrectShellScript() {
+        return "# Termux Studio Command-Aware Input Auto-Correct Module\n"
+            + "# Controlled live by Settings -> Command Input Auto-Correct\n"
+            + "_studio_ac_flag=\"${PREFIX:-/data/data/com.termux/files/usr}/etc/.studio_autocorrect_enabled\"\n"
+            + "if [ -f \"$_studio_ac_flag\" ]; then\n"
+            + "    shopt -s cdspell 2>/dev/null || true\n"
+            + "fi\n\n"
+            + "_studio_find_closest_cmd() {\n"
+            + "    local typed=\"$1\"\n"
+            + "    local prefix_bin=\"${PREFIX:-/data/data/com.termux/files/usr}/bin\"\n"
+            + "    compgen -c 2>/dev/null | sort -u | awk -v t=\"$typed\" -v pbin=\"$prefix_bin\" '\n"
+            + "    function dlev(a, b,    la, lb, i, j, cost, d, v1, v2, v3) {\n"
+            + "        la = length(a); lb = length(b)\n"
+            + "        if (la == 0) return lb\n"
+            + "        if (lb == 0) return la\n"
+            + "        if ((la - lb > 2) || (lb - la > 2)) return 99\n"
+            + "        for (i = 0; i <= la; i++) d[i, 0] = i\n"
+            + "        for (j = 0; j <= lb; j++) d[0, j] = j\n"
+            + "        for (i = 1; i <= la; i++) {\n"
+            + "            ca = substr(a, i, 1)\n"
+            + "            for (j = 1; j <= lb; j++) {\n"
+            + "                cb = substr(b, j, 1)\n"
+            + "                cost = (ca == cb) ? 0 : 1\n"
+            + "                v1 = d[i-1, j] + 1\n"
+            + "                v2 = d[i, j-1] + 1\n"
+            + "                v3 = d[i-1, j-1] + cost\n"
+            + "                m = (v1 < v2) ? v1 : v2\n"
+            + "                if (v3 < m) m = v3\n"
+            + "                if (i > 1 && j > 1 && ca == substr(b, j-1, 1) && substr(a, i-1, 1) == cb) {\n"
+            + "                    tr = d[i-2, j-2] + 1\n"
+            + "                    if (tr < m) m = tr\n"
+            + "                }\n"
+            + "                d[i, j] = m\n"
+            + "            }\n"
+            + "        }\n"
+            + "        return d[la, lb]\n"
+            + "    }\n"
+            + "    BEGIN {\n"
+            + "        lt = length(t)\n"
+            + "        maxd = (lt <= 4) ? 1 : 2\n"
+            + "        best = \"\"; bestScore = 999\n"
+            + "    }\n"
+            + "    {\n"
+            + "        cand = $0\n"
+            + "        if (cand == \"\" || cand == t) next\n"
+            + "        lc = length(cand)\n"
+            + "        if (lc < 2) next\n"
+            + "        dist = dlev(t, cand)\n"
+            + "        if (dist <= maxd) {\n"
+            + "            score = dist * 10\n"
+            + "            if (substr(cand, 1, 1) != substr(t, 1, 1)) score += 1\n"
+            + "            if (system(\"[ -x \\\"\" pbin \"/\" cand \"\\\" ]\") == 0) score -= 2\n"
+            + "            if (score < bestScore) {\n"
+            + "                bestScore = score\n"
+            + "                best = cand\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "    END { if (best != \"\") print best }\n"
+            + "    '\n"
+            + "}\n\n"
+            + "_studio_find_closest_word() {\n"
+            + "    local typed=\"$1\"; shift\n"
+            + "    printf '%s\\n' \"$@\" | awk -v t=\"$typed\" '\n"
+            + "    function dlev(a, b,    la, lb, i, j, cost, d, v1, v2, v3) {\n"
+            + "        la = length(a); lb = length(b)\n"
+            + "        if ((la - lb > 2) || (lb - la > 2)) return 99\n"
+            + "        for (i = 0; i <= la; i++) d[i, 0] = i\n"
+            + "        for (j = 0; j <= lb; j++) d[0, j] = j\n"
+            + "        for (i = 1; i <= la; i++) {\n"
+            + "            ca = substr(a, i, 1)\n"
+            + "            for (j = 1; j <= lb; j++) {\n"
+            + "                cb = substr(b, j, 1)\n"
+            + "                cost = (ca == cb) ? 0 : 1\n"
+            + "                v1 = d[i-1, j] + 1; v2 = d[i, j-1] + 1; v3 = d[i-1, j-1] + cost\n"
+            + "                m = (v1 < v2) ? v1 : v2; if (v3 < m) m = v3\n"
+            + "                if (i > 1 && j > 1 && ca == substr(b, j-1, 1) && substr(a, i-1, 1) == cb) {\n"
+            + "                    tr = d[i-2, j-2] + 1; if (tr < m) m = tr\n"
+            + "                }\n"
+            + "                d[i, j] = m\n"
+            + "            }\n"
+            + "        }\n"
+            + "        return d[la, lb]\n"
+            + "    }\n"
+            + "    BEGIN { best = \"\"; bestD = (length(t) <= 4) ? 1 : 2 }\n"
+            + "    {\n"
+            + "        if ($0 == t) { best = t; bestD = 0; exit }\n"
+            + "        dist = dlev(t, $0)\n"
+            + "        if (dist <= bestD) { bestD = dist; best = $0 }\n"
+            + "    }\n"
+            + "    END { if (best != \"\" && best != t) print best }\n"
+            + "    '\n"
+            + "}\n\n"
+            + "pkg() {\n"
+            + "    if [ -f \"$_studio_ac_flag\" ] && [ $# -ge 1 ] && [[ \"$1\" != -* ]]; then\n"
+            + "        case \"$1\" in\n"
+            + "            autoclean|clean|files|install|list-all|list-installed|reinstall|search|show|uninstall|remove|upgrade|update|up|in|un|rm|sh|se|f) ;;\n"
+            + "            *)\n"
+            + "                local fix\n"
+            + "                fix=$(_studio_find_closest_word \"$1\" install uninstall remove upgrade update search show list-installed list-all clean autoclean reinstall files)\n"
+            + "                if [ -n \"$fix\" ]; then\n"
+            + "                    printf '\\033[90m[auto-correct]\\033[0m pkg %s \\xe2\\x86\\x92 pkg %s\\n' \"$1\" \"$fix\" >&2\n"
+            + "                    shift\n"
+            + "                    command pkg \"$fix\" \"$@\"\n"
+            + "                    return $?\n"
+            + "                fi ;;\n"
+            + "        esac\n"
+            + "    fi\n"
+            + "    command pkg \"$@\"\n"
+            + "}\n\n"
+            + "git() {\n"
+            + "    if [ -f \"$_studio_ac_flag\" ] && [ $# -ge 1 ] && [[ \"$1\" != -* ]]; then\n"
+            + "        case \"$1\" in\n"
+            + "            add|bisect|branch|checkout|cherry-pick|clean|clone|commit|config|diff|fetch|grep|init|log|merge|mv|pull|push|rebase|remote|reset|restore|revert|rm|show|stash|status|submodule|switch|tag) ;;\n"
+            + "            *)\n"
+            + "                local fix\n"
+            + "                fix=$(_studio_find_closest_word \"$1\" status commit push pull clone fetch checkout branch merge rebase diff log add reset stash switch restore init remote tag show clean cherry-pick config)\n"
+            + "                if [ -n \"$fix\" ]; then\n"
+            + "                    printf '\\033[90m[auto-correct]\\033[0m git %s \\xe2\\x86\\x92 git %s\\n' \"$1\" \"$fix\" >&2\n"
+            + "                    shift\n"
+            + "                    command git \"$fix\" \"$@\"\n"
+            + "                    return $?\n"
+            + "                fi ;;\n"
+            + "        esac\n"
+            + "    fi\n"
+            + "    command git \"$@\"\n"
+            + "}\n\n"
+            + "command_not_found_handle() {\n"
+            + "    local typed=\"$1\"\n"
+            + "    if [ -f \"$_studio_ac_flag\" ] && [ -n \"$typed\" ] && [[ \"$typed\" != */* ]]; then\n"
+            + "        if [ \"$typed\" = \"cd..\" ]; then\n"
+            + "            printf '\\033[90m[auto-correct]\\033[0m cd.. \\xe2\\x86\\x92 cd ..\\n' >&2\n"
+            + "            cd .. || return 1\n"
+            + "            return 0\n"
+            + "        fi\n"
+            + "        local match\n"
+            + "        match=$(_studio_find_closest_cmd \"$typed\")\n"
+            + "        if [ -n \"$match\" ]; then\n"
+            + "            printf '\\033[90m[auto-correct]\\033[0m %s \\xe2\\x86\\x92 %s\\n' \"$typed\" \"$match\" >&2\n"
+            + "            shift\n"
+            + "            \"$match\" \"$@\"\n"
+            + "            return $?\n"
+            + "        fi\n"
+            + "    fi\n"
+            + "    if [ -x \"${PREFIX:-/data/data/com.termux/files/usr}/libexec/termux/command-not-found\" ]; then\n"
+            + "        \"${PREFIX:-/data/data/com.termux/files/usr}/libexec/termux/command-not-found\" \"$typed\"\n"
+            + "    else\n"
+            + "        printf 'bash: %s: command not found\\n' \"$typed\" >&2\n"
+            + "    fi\n"
+            + "    return 127\n"
+            + "}\n";
+    }
+}

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
-    android:color="@android:color/darker_gray" >
+    android:color="@color/charcoal_outline" >
     <item>
-        <color android:color="@android:color/white" />
+        <color android:color="@color/charcoal_surface" />
     </item>
 </ripple>

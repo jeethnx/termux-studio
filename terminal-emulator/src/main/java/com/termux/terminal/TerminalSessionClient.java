@@ -24,6 +24,16 @@ public interface TerminalSessionClient {
 
     void onColorsChanged(@NonNull TerminalSession session);
 
+    default void onGraphicsPayloadReceived(@NonNull TerminalSession session, @NonNull TerminalGraphicsPayload payload) {}
+
+    default void onHintModeCommand(@NonNull TerminalSession session, @NonNull String argument) {}
+
+    default void onShellPromptReady(@NonNull TerminalSession session) {}
+
+    default void onShellCommandStarted(@NonNull TerminalSession session) {}
+
+    default void onShellCommandFinished(@NonNull TerminalSession session, int exitCode) {}
+
     void onTerminalCursorStateChange(boolean state);
 
     void setTerminalShellPid(@NonNull TerminalSession session, int pid);

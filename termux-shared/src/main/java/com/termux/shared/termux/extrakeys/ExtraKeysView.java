@@ -2,6 +2,9 @@ package com.termux.shared.termux.extrakeys;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -180,6 +183,15 @@ public final class ExtraKeysView extends GridLayout {
     /** Defines whether text for the extra keys button should be all capitalized automatically. */
     protected boolean mButtonTextAllCaps = true;
 
+    /** Corner radius in pixels for rounded key caps. If both this and {@link #mButtonInset} are
+     * {@code <= 0}, the upstream flat {@link View#setBackgroundColor(int)} behaviour is used. */
+    protected float mButtonCornerRadius = 0f;
+    /** Inset in pixels around each rounded key cap so that caps are visually separated. */
+    protected int mButtonInset = 0;
+    /** Background color for {@link SpecialButton}s (CTRL, ALT, SHIFT, FN) while they are toggled
+     * active. {@code 0} disables this and keeps upstream behaviour (only the text color changes). */
+    protected int mButtonSpecialActiveBackgroundColor = 0;
+
 
     /**
      * Defines the duration in milliseconds before a press turns into a long press. The default
@@ -333,6 +345,78 @@ public final class ExtraKeysView extends GridLayout {
     }
 
 
+    /**
+     * Enable rounded key caps. Must be called before {@link #reload(ExtraKeysInfo, float)}.
+     *
+     * @param cornerRadiusPx The value for {@link #mButtonCornerRadius}.
+     * @param insetPx The value for {@link #mButtonInset}.
+     */
+    public void setButtonShape(float cornerRadiusPx, int insetPx) {
+        mButtonCornerRadius = Math.max(0f, cornerRadiusPx);
+        mButtonInset = Math.max(0, insetPx);
+    }
+
+    /** Whether rounded key caps are enabled with {@link #setButtonShape(float, int)}. */
+    public boolean hasRoundedButtonCaps() {
+        return mButtonCornerRadius > 0f || mButtonInset > 0;
+    }
+
+    /** Get {@link #mButtonSpecialActiveBackgroundColor}. */
+    public int getButtonSpecialActiveBackgroundColor() {
+        return mButtonSpecialActiveBackgroundColor;
+    }
+
+    /** Set {@link #mButtonSpecialActiveBackgroundColor}. */
+    public void setButtonSpecialActiveBackgroundColor(int buttonSpecialActiveBackgroundColor) {
+        mButtonSpecialActiveBackgroundColor = buttonSpecialActiveBackgroundColor;
+    }
+
+    /**
+     * Set the background color of a key cap. Uses a rounded, inset {@link GradientDrawable} if
+     * {@link #hasRoundedButtonCaps()}, otherwise falls back to {@link View#setBackgroundColor(int)}.
+     * The drawable is reused across calls so that touch feedback only updates its color.
+     */
+    public void setButtonCapBackgroundColor(@NonNull View view, int color) {
+        if (!hasRoundedButtonCaps()) {
+            view.setBackgroundColor(color);
+            return;
+        }
+
+        Drawable background = view.getBackground();
+        if (background instanceof InsetDrawable) {
+            Drawable inner = ((InsetDrawable) background).getDrawable();
+            if (inner instanceof GradientDrawable) {
+                ((GradientDrawable) inner).setColor(color);
+                return;
+            }
+        }
+
+        GradientDrawable cap = new GradientDrawable();
+        cap.setShape(GradientDrawable.RECTANGLE);
+        cap.setCornerRadius(mButtonCornerRadius);
+        cap.setColor(color);
+        view.setBackground(new InsetDrawable(cap, mButtonInset));
+        // Clear any theme background tint so the cap color is not overridden.
+        view.setBackgroundTintList(null);
+    }
+
+    /** Get the resting (not pressed) background color for a key, taking toggled special keys into account. */
+    public int getButtonRestingBackgroundColor(@NonNull ExtraKeyButton buttonInfo) {
+        if (mButtonSpecialActiveBackgroundColor != 0 && isSpecialButton(buttonInfo)) {
+            SpecialButtonState state = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
+            if (state != null && state.isActive)
+                return mButtonSpecialActiveBackgroundColor;
+        }
+        return mButtonBackgroundColor;
+    }
+
+    /** Called by {@link SpecialButtonState#setIsActive(boolean)} to update the toggled highlight. */
+    void onSpecialButtonActiveStateChanged(@NonNull MaterialButton button, boolean active) {
+        if (mButtonSpecialActiveBackgroundColor == 0) return;
+        setButtonCapBackgroundColor(button, active ? mButtonSpecialActiveBackgroundColor : mButtonBackgroundColor);
+    }
+
+
     /** Get {@link #mLongPressTimeout}. */
     public int getLongPressTimeout() {
         return mLongPressTimeout;
@@ -413,6 +497,13 @@ public final class ExtraKeysView extends GridLayout {
                 button.setTextColor(mButtonTextColor);
                 button.setAllCaps(mButtonTextAllCaps);
                 button.setPadding(0, 0, 0, 0);
+                if (hasRoundedButtonCaps())
+                    setButtonCapBackgroundColor(button, getButtonRestingBackgroundColor(buttonInfo));
+                if (isSpecialButton(buttonInfo)) {
+                    SpecialButtonState specialState = mSpecialButtons.get(SpecialButton.valueOf(buttonInfo.getKey()));
+                    if (specialState != null && specialState.isActive)
+                        button.setTextColor(mButtonActiveTextColor);
+                }
 
                 button.setOnClickListener(view -> {
                     performExtraKeyButtonHapticFeedback(view, buttonInfo, button);
@@ -422,7 +513,7 @@ public final class ExtraKeysView extends GridLayout {
                 button.setOnTouchListener((view, event) -> {
                     switch (event.getAction()) {
                         case MotionEvent.ACTION_DOWN:
-                            view.setBackgroundColor(mButtonActiveBackgroundColor);
+                            setButtonCapBackgroundColor(view, mButtonActiveBackgroundColor);
                             // Start long press scheduled executors which will be stopped in next MotionEvent
                             startScheduledExecutors(view, buttonInfo, button);
                             return true;
@@ -432,23 +523,23 @@ public final class ExtraKeysView extends GridLayout {
                                 // Show popup on swipe up
                                 if (mPopupWindow == null && event.getY() < 0) {
                                     stopScheduledExecutors();
-                                    view.setBackgroundColor(mButtonBackgroundColor);
+                                    setButtonCapBackgroundColor(view, getButtonRestingBackgroundColor(buttonInfo));
                                     showPopup(view, buttonInfo.getPopup());
                                 }
                                 if (mPopupWindow != null && event.getY() > 0) {
-                                    view.setBackgroundColor(mButtonActiveBackgroundColor);
+                                    setButtonCapBackgroundColor(view, mButtonActiveBackgroundColor);
                                     dismissPopup();
                                 }
                             }
                             return true;
 
                         case MotionEvent.ACTION_CANCEL:
-                            view.setBackgroundColor(mButtonBackgroundColor);
+                            setButtonCapBackgroundColor(view, getButtonRestingBackgroundColor(buttonInfo));
                             stopScheduledExecutors();
                             return true;
 
                         case MotionEvent.ACTION_UP:
-                            view.setBackgroundColor(mButtonBackgroundColor);
+                            setButtonCapBackgroundColor(view, getButtonRestingBackgroundColor(buttonInfo));
                             stopScheduledExecutors();
                             // If ACTION_UP up was not from a repetitive key or was with a key with a popup button
                             if (mLongPressCount == 0 || mPopupWindow != null) {
@@ -606,7 +697,7 @@ public final class ExtraKeysView extends GridLayout {
         button.setMinimumHeight(0);
         button.setWidth(width);
         button.setHeight(height);
-        button.setBackgroundColor(mButtonActiveBackgroundColor);
+        setButtonCapBackgroundColor(button, mButtonActiveBackgroundColor);
         mPopupWindow = new PopupWindow(this);
         mPopupWindow.setWidth(LayoutParams.WRAP_CONTENT);
         mPopupWindow.setHeight(LayoutParams.WRAP_CONTENT);

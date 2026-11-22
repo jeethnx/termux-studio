@@ -29,4 +29,19 @@ public abstract class TerminalOutput {
 
     public abstract void onColorsChanged();
 
+    /** Notify the terminal client that a graphics protocol payload (Kitty/iTerm2/Sixel) arrived. */
+    public void onGraphicsPayloadReceived(TerminalGraphicsPayload payload) {}
+
+    /** Notify the terminal client that a Hint Mode OSC command arrived (e.g. from `hint`). */
+    public void onHintModeCommand(String argument) {}
+
+    /** Notify the terminal client that shell integration signaled prompt-ready (OSC 133;B). */
+    public void onShellPromptReady() {}
+
+    /** Notify the terminal client that shell integration signaled command execution start (OSC 133;C). */
+    public void onShellCommandStarted() {}
+
+    /** Notify the terminal client that shell integration signaled command completion (OSC 133;D[;exitCode]). */
+    public void onShellCommandFinished(int exitCode) {}
+
 }
