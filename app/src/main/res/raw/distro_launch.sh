@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/sh
+#!/data/data/com.termux.studio/files/usr/bin/sh
 # Termux Studio: verified proot-distro installer & auto-launcher (POSIX sh).
 # Usage: sh studio-distro-launch.sh <debian|ubuntu|alpine|archlinux|fedora|kali>
 # Auto-generated from res/raw/distro_launch.sh and overwritten on every launch.

@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/sh
+#!/data/data/com.termux.studio/files/usr/bin/sh
 # Termux Studio Native Hint Mode Trigger
 # Usage: hint [all|url|ip|git|path|uuid|off]
 ARG="${1:-toggle}"

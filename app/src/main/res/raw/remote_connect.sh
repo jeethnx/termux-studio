@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/sh
+#!/data/data/com.termux.studio/files/usr/bin/sh
 # Termux Studio: Silent Universal OpenSSH / SFTP / FTP server connector (POSIX sh).
 # Usage: sh studio-remote-connect.sh <action> <id> <host> <port> <user|-> <key|-> <localPort|0> <uiHost|-> <uiPort|0>
 # Actions: connect-sftp | connect-sftp-files | shell-sftp | files-sftp | connect-ftp | files-ftp
@@ -161,11 +161,11 @@ resolve_key_path() {
       fi
       ;;
   esac
-  # Recover common Android typo "/data/com.termux/files/..." (missing second "/data").
+  # Recover common Android typo "/data/com.termux.studio/files/..." (missing second "/data").
   if [ ! -f "$_out" ]; then
     case "$_out" in
-      /data/com.termux/files/*)
-        _alt="/data/data/com.termux/files/${_out#/data/com.termux/files/}"
+      /data/com.termux.studio/files/*|/data/com.termux/files/*)
+        _alt="/data/data/com.termux.studio/files/${_out#/data/com.termux*/files/}"
         [ -f "$_alt" ] && _out="$_alt"
         ;;
     esac

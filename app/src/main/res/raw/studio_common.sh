@@ -2,7 +2,7 @@
 # Sourced by studio-distro-launch.sh and studio-remote-connect.sh. Auto-generated from
 # res/raw/studio_common.sh and overwritten on every launch.
 
-PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
+PREFIX_DIR="${PREFIX:-/data/data/com.termux.studio/files/usr}"
 TMP_DIR="$PREFIX_DIR/tmp"
 : "${TAG:=studio}"
 export DEBIAN_FRONTEND=noninteractive

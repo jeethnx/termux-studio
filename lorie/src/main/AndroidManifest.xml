@@ -83,6 +83,6 @@
         </receiver>
     </application>
     <queries>
-        <package android:name="com.termux" />
+        <package android:name="com.termux.studio" />
     </queries>
 </manifest>

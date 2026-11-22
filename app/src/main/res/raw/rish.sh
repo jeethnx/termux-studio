@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/data/data/com.termux.studio/files/usr/bin/bash
 # rish: Native Termux Studio Shizuku / ADB interactive & command shell (UID 2000 / UID 0)
 #   rish                       interactive privileged shell
 #   rish -c "cmd | grep x"     run command string (supports piped stdin & exact exit code)
@@ -6,11 +6,11 @@
 #   rish --status              show live Shizuku / Wireless ADB bridge status
 # Auto-managed by Termux Studio; no external rish_shizuku.dex required.
 
-export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
-export HOME="${HOME:-/data/data/com.termux/files/home}"
+export PREFIX="${PREFIX:-/data/data/com.termux.studio/files/usr}"
+export HOME="${HOME:-/data/data/com.termux.studio/files/home}"
 export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
 export PATH="$PREFIX/bin:$PATH"
-export RISH_APPLICATION_ID="com.termux"
+export RISH_APPLICATION_ID="com.termux.studio"
 
 PORT_FILE="$TMPDIR/.shizuku_port"
 TOKEN_FILE="$TMPDIR/.studio_bridge_token"
@@ -116,7 +116,7 @@ esac
 if [ "$MODE" = "SHELL" ]; then
   COLS=$(tput cols 2>/dev/null || echo 80)
   ROWS=$(tput lines 2>/dev/null || echo 24)
-  printf 'export COLUMNS=%s LINES=%s TERM=xterm-256color RISH_APPLICATION_ID=com.termux PS1="rish:$PWD \\$ "\n' "$COLS" "$ROWS" >&3
+  printf 'export COLUMNS=%s LINES=%s TERM=xterm-256color RISH_APPLICATION_ID=com.termux.studio PS1="rish:$PWD \\$ "\n' "$COLS" "$ROWS" >&3
   trap 'stty sane 2>/dev/null' EXIT INT TERM
   exec 4<&0
   cat <&3 &

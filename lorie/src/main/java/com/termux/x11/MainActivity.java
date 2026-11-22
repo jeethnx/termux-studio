@@ -1364,7 +1364,9 @@ public class MainActivity extends AppCompatActivity {
     private static native void nativeSetLaunchWindowingModeFreeform(Object activityOptions);
 
     static {
-        System.loadLibrary("Xlorie");
+        try {
+            System.loadLibrary("Xlorie");
+        } catch (Throwable ignored) {}
     }
 
     public static class MainActivityTagged extends MainActivity {
