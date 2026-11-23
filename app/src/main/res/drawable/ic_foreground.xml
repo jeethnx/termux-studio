@@ -4,29 +4,36 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
+    <!-- Outer Squircle Container with White Border and Dark Charcoal Fill -->
+    <path
+        android:fillColor="#222222"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:pathData="M 36,20 H 72 A 16,16 0 0 1 88,36 V 72 A 16,16 0 0 1 72,88 H 36 A 16,16 0 0 1 20,72 V 36 A 16,16 0 0 1 36,20 Z" />
+
     <!-- Terminal Chevron '>' -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="8.5"
+        android:strokeWidth="7"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M28,33 L46,51 L28,69" />
+        android:pathData="M 32,41 L 47,54 L 32,67" />
 
     <!-- Terminal Cursor '_' -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="8.5"
+        android:strokeWidth="7"
         android:strokeLineCap="round"
-        android:pathData="M50,69 L76,69" />
+        android:pathData="M 51,67 L 74,67" />
 
     <!-- Plus '+' Badge -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="8.5"
+        android:strokeWidth="7"
         android:strokeLineCap="round"
-        android:pathData="M59,33 L85,33 M72,20 L72,46" />
+        android:pathData="M 59,38 L 79,38 M 69,28 L 69,48" />
 
 </vector>
