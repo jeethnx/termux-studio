@@ -1198,13 +1198,15 @@ public class NativeUpgradeController {
     private void registerShizukuListeners() {
         try {
             mShizukuPermissionListener = (requestCode, grantResult) -> {
-                if (requestCode == SHIZUKU_REQUEST_CODE) refreshStatusIcons();
+                if (requestCode == SHIZUKU_REQUEST_CODE || requestCode == 2026) {
+                    mMainHandler.post(this::refreshStatusIcons);
+                }
             };
             mShizukuBinderReceivedListener = () -> mMainHandler.post(() -> {
                 checkShizukuBridge();
                 refreshStatusIcons();
             });
-            mShizukuBinderDeadListener = this::refreshStatusIcons;
+            mShizukuBinderDeadListener = () -> mMainHandler.post(this::refreshStatusIcons);
 
             Shizuku.addRequestPermissionResultListener(mShizukuPermissionListener);
             // Sticky: invoked immediately if the binder has already been received.

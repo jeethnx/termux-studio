@@ -49,11 +49,18 @@ public final class StudioProxyDialog {
         return t;
     });
 
+    private static java.lang.ref.WeakReference<AlertDialog> sActiveDialogRef = new java.lang.ref.WeakReference<>(null);
+
     private StudioProxyDialog() {}
 
     public static void show(@NonNull Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        activity.runOnUiThread(() -> showInternal(activity));
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            AlertDialog existing = sActiveDialogRef.get();
+            if (existing != null && existing.isShowing()) return;
+            showInternal(activity);
+        });
     }
 
     private static void showInternal(@NonNull Activity activity) {
@@ -305,6 +312,10 @@ public final class StudioProxyDialog {
         AlertDialog dlg = mb.create();
         if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         closeBtn.setOnClickListener(v -> dlg.dismiss());
+        dlg.setOnDismissListener(d -> {
+            if (sActiveDialogRef.get() == d) sActiveDialogRef.clear();
+        });
+        sActiveDialogRef = new java.lang.ref.WeakReference<>(dlg);
         dlg.show();
     }
 
