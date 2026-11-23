@@ -209,6 +209,19 @@ final class TermuxInstaller {
                         Os.symlink(symlink.first, symlink.second);
                     }
 
+                    File stagedLogin = new File(TERMUX_STAGING_PREFIX_DIR_PATH, "bin/login");
+                    if (stagedLogin.isFile()) {
+                        try (BufferedReader loginReader = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(stagedLogin)))) {
+                            String firstLine = loginReader.readLine();
+                            if (firstLine != null && firstLine.startsWith("#!/data/data/") && !firstLine.startsWith("#!" + TERMUX_PREFIX_DIR_PATH + "/")) {
+                                throw new RuntimeException("Bootstrap package prefix mismatch: bin/login shebang is \"" + firstLine
+                                    + "\", expected prefix \"" + TERMUX_PREFIX_DIR_PATH
+                                    + "\". Bundle custom bootstrap-*.zip archives compiled with TERMUX_APP_PACKAGE="
+                                    + TermuxConstants.TERMUX_PACKAGE_NAME + ".");
+                            }
+                        }
+                    }
+
                     Logger.logInfo(LOG_TAG, "Moving termux prefix staging to prefix directory.");
 
                     if (!TERMUX_STAGING_PREFIX_DIR.renameTo(TERMUX_PREFIX_DIR)) {
@@ -219,6 +232,14 @@ final class TermuxInstaller {
 
                     // Recreate env file since termux prefix was wiped earlier
                     TermuxShellEnvironment.writeEnvironmentToFile(activity);
+
+                    // Prepare clean shell defaults on this background thread before spawning the first session
+                    // so the initial boot opens cleanly with MOTD silenced and studio hooks ready.
+                    com.termux.app.custom.SystemTelemetryHelper.silenceLegacyMotd();
+                    com.termux.app.custom.StudioBootstrapProvisioner.setupBashBashrc();
+                    com.termux.app.custom.StudioCommandAutoCorrect.syncToPrefix(activity);
+                    com.termux.app.custom.StudioSuiteProvisioner.ensureAllScriptsAndHooks(activity);
+                    com.termux.app.custom.StudioBootstrapProvisioner.ensureProvisionedAsync(activity);
 
                     activity.runOnUiThread(whenDone);
 

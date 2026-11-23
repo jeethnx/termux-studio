@@ -101,6 +101,16 @@ public final class StudioProtectiveProxyServer {
         "api.deepseek.com", "hacker-news.firebaseio.com"
     )));
 
+    /** Precomputed dot-prefixed suffixes for zero-allocation subdomain checks during feed loading. */
+    private static final String[] SAFE_ALLOWLIST_DOT_SUFFIXES;
+    static {
+        SAFE_ALLOWLIST_DOT_SUFFIXES = new String[SAFE_ALLOWLIST.size()];
+        int idx = 0;
+        for (String safe : SAFE_ALLOWLIST) {
+            SAFE_ALLOWLIST_DOT_SUFFIXES[idx++] = "." + safe;
+        }
+    }
+
     /** Built-in baseline malware/phishing/cryptojacking/telemetry domains active immediately offline. */
     private static final Set<String> BUILTIN_THREAT_DOMAINS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "malware.testcategory.com", "eicar.org", "testsafebrowsing.appspot.com",
@@ -136,6 +146,12 @@ public final class StudioProtectiveProxyServer {
         }
     }
 
+    private static final ExecutorService sLifecycleExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "StudioProtectiveProxy-Lifecycle");
+        t.setDaemon(true);
+        return t;
+    });
+
     private static volatile StudioProtectiveProxyServer sInstance;
 
     private final Context mAppContext;
@@ -146,6 +162,7 @@ public final class StudioProtectiveProxyServer {
     private final ConcurrentHashMap<String, DnsCacheEntry> mDnsCache = new ConcurrentHashMap<>();
     private final LinkedList<String> mRecentBlocks = new LinkedList<>();
     private final AtomicBoolean mFeedSyncing = new AtomicBoolean(false);
+    private final AtomicBoolean mCacheLoadScheduled = new AtomicBoolean(false);
 
     @Nullable private ServerSocket mServerSocket;
     @Nullable private Thread mAcceptThread;
@@ -154,7 +171,12 @@ public final class StudioProtectiveProxyServer {
 
     private StudioProtectiveProxyServer(@NonNull Context context) {
         this.mAppContext = context.getApplicationContext();
-        loadCachedThreatFeed();
+        scheduleCachedThreatFeedLoad();
+    }
+
+    private void scheduleCachedThreatFeedLoad() {
+        if (!mCacheLoadScheduled.compareAndSet(false, true)) return;
+        sLifecycleExecutor.execute(this::loadCachedThreatFeed);
     }
 
     @NonNull
@@ -224,6 +246,26 @@ public final class StudioProtectiveProxyServer {
         }
         mAcceptThread = null;
         syncTermuxProxyConfig(mAppContext);
+    }
+
+    public static void ensureRunningIfEnabledAsync(@NonNull Context context) {
+        ensureRunningIfEnabledAsync(context, null);
+    }
+
+    public static void ensureRunningIfEnabledAsync(@NonNull Context context, @Nullable Runnable onComplete) {
+        final Context appCtx = context.getApplicationContext();
+        sLifecycleExecutor.execute(() -> {
+            try {
+                getInstance(appCtx).ensureRunningIfEnabled();
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Async protective proxy startup failed: " + t.getMessage());
+            }
+            if (onComplete != null) {
+                try {
+                    onComplete.run();
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     public synchronized void ensureRunningIfEnabled() {
@@ -386,6 +428,21 @@ public final class StudioProtectiveProxyServer {
         }
     }
 
+    /** Non-blocking endpoint resolution safe to call on the UI thread during session creation. */
+    @NonNull
+    public static String resolveEffectiveEndpointFast(@NonNull Context context) {
+        String configured = StudioPrefsManager.getProxyEndpoint(context);
+        if (configured.equals("socks5://127.0.0.1:9050") && !isTorChainEnabled(context)) {
+            StudioProtectiveProxyServer inst = sInstance;
+            return inst != null ? inst.getLocalEndpoint() : DEFAULT_ENDPOINT;
+        }
+        if (configured.isEmpty()) {
+            StudioProtectiveProxyServer inst = sInstance;
+            return inst != null ? inst.getLocalEndpoint() : DEFAULT_ENDPOINT;
+        }
+        return configured;
+    }
+
     @NonNull
     public static String resolveEffectiveEndpoint(@NonNull Context context) {
         String configured = StudioPrefsManager.getProxyEndpoint(context);
@@ -509,8 +566,8 @@ public final class StudioProtectiveProxyServer {
     private static boolean isAllowlisted(@NonNull String host) {
         String h = host.toLowerCase(Locale.ROOT);
         if (SAFE_ALLOWLIST.contains(h)) return true;
-        for (String safe : SAFE_ALLOWLIST) {
-            if (h.endsWith("." + safe)) return true;
+        for (String dotSuffix : SAFE_ALLOWLIST_DOT_SUFFIXES) {
+            if (h.endsWith(dotSuffix)) return true;
         }
         return false;
     }

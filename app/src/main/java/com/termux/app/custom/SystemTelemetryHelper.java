@@ -13,6 +13,7 @@ import android.provider.Settings;
 import androidx.annotation.NonNull;
 
 import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
 
 import java.io.File;
 
@@ -26,9 +27,9 @@ public final class SystemTelemetryHelper {
 
     private static final String LOG_TAG = "SystemTelemetryHelper";
 
-    public static final String TERMUX_HOME_PATH = "/data/data/com.termux/files/home";
-    public static final String PROOT_DISTRO_BIN = "/data/data/com.termux/files/usr/bin/proot-distro";
-    public static final String PROOT_ROOTFS_DIR = "/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs";
+    public static final String TERMUX_HOME_PATH = TermuxConstants.TERMUX_HOME_DIR_PATH;
+    public static final String PROOT_DISTRO_BIN = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot-distro";
+    public static final String PROOT_ROOTFS_DIR = TermuxConstants.TERMUX_VAR_PREFIX_DIR_PATH + "/lib/proot-distro/installed-rootfs";
 
     /** Hidden {@link Settings.Global} key for Android 11+ wireless debugging. */
     public static final String SETTINGS_GLOBAL_ADB_WIFI_ENABLED = "adb_wifi_enabled";

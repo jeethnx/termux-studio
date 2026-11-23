@@ -119,9 +119,8 @@ public final class StudioSessionEnvironment {
 
         try {
             if (StudioPrefsManager.isProxyTunnelEnabled(context)) {
-                StudioProtectiveProxyServer proxy = StudioProtectiveProxyServer.getInstance(context);
-                if (!proxy.isRunning()) proxy.start();
-                String endpoint = StudioProtectiveProxyServer.resolveEffectiveEndpoint(context);
+                StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(context);
+                String endpoint = StudioProtectiveProxyServer.resolveEffectiveEndpointFast(context);
                 if (isValidProxyEndpoint(endpoint)) {
                     env.put("ALL_PROXY", endpoint);
                     env.put("all_proxy", endpoint);

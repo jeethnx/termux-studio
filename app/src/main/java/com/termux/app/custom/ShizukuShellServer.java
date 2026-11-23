@@ -53,7 +53,7 @@ public final class ShizukuShellServer {
         "TERM=xterm-256color",
         "ANDROID_ROOT=/system",
         "ANDROID_DATA=/data",
-        "RISH_APPLICATION_ID=com.termux",
+        "RISH_APPLICATION_ID=" + TermuxConstants.TERMUX_PACKAGE_NAME,
         "USER=shell"
     };
 

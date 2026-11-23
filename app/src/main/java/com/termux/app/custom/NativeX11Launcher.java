@@ -9,6 +9,7 @@ import androidx.annotation.NonNull;
 
 import com.termux.app.TermuxActivity;
 import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -27,8 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class NativeX11Launcher {
 
     private static final String LOG_TAG = "NativeX11Launcher";
-    private static final String PREFIX = "/data/data/com.termux/files/usr";
-    private static final String HOME = "/data/data/com.termux/files/home";
+    private static final String PREFIX = TermuxConstants.TERMUX_PREFIX_DIR_PATH;
+    private static final String HOME = TermuxConstants.TERMUX_HOME_DIR_PATH;
 
     private static final AtomicBoolean sLaunching = new AtomicBoolean(false);
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());

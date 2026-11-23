@@ -53,13 +53,13 @@ public final class EnvironmentLoginDialog {
         StudioLoadingOverlay.showGlobal(activity, StudioLoadingOverlay.REASON_PROOT);
         java.util.concurrent.Executors.newSingleThreadExecutor().execute(() -> {
             try {
-                String setupCmd = "unset LD_PRELOAD; export PREFIX=\"/data/data/com.termux/files/usr\" HOME=\"/data/data/com.termux/files/home\" TMPDIR=\"$PREFIX/tmp\" LD_LIBRARY_PATH=\"$PREFIX/lib\" PATH=\"$PREFIX/bin:$PATH\" PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; " +
+                String setupCmd = "unset LD_PRELOAD; export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\" HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\" TMPDIR=\"$PREFIX/tmp\" LD_LIBRARY_PATH=\"$PREFIX/lib\" PATH=\"$PREFIX/bin:$PATH\" PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; " +
                     "DEBIAN_FRONTEND=noninteractive dpkg --configure -a 2>/dev/null || true; " +
                     "if [ ! -f \"$PREFIX/var/lib/proot-distro/installed-rootfs/" + distro + "/etc/os-release\" ]; then " +
                     "chmod -R u+rwx \"$PREFIX/var/lib/proot-distro/installed-rootfs/" + distro + "\" 2>/dev/null || true; " +
                     "rm -rf \"$PREFIX/var/lib/proot-distro/installed-rootfs/" + distro + "\"; " +
                     "apt-get update -y --allow-releaseinfo-change && apt-get install -y proot proot-distro tar xz-utils gzip curl ca-certificates && \"$PREFIX/bin/proot-distro\" install " + distro + "; fi";
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", setupCmd);
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", setupCmd);
                 pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
                 pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
                 pb.environment().put("TMPDIR", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/tmp");
@@ -199,7 +199,7 @@ public final class EnvironmentLoginDialog {
                     cmd += " && echo '" + user + ":" + pass + "' | proot-distro login " + distro + " -- chpasswd";
                 }
 
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", cmd);
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
                 pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
                 pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
                 pb.environment().put("PATH", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/bin:" + System.getenv("PATH"));
@@ -241,9 +241,9 @@ public final class EnvironmentLoginDialog {
                         session.mSessionName = label;
                         String[] cmd;
                         if ("root".equals(user)) {
-                            cmd = new String[]{"/data/data/com.termux/files/usr/bin/env", "-u", "LD_PRELOAD", "PREFIX=/data/data/com.termux/files/usr", "HOME=/data/data/com.termux/files/home", "TMPDIR=/data/data/com.termux/files/usr/tmp", "PATH=/data/data/com.termux/files/usr/bin", "PROOT_NO_SECCOMP=1", "PROOT_TMP_DIR=/data/data/com.termux/files/usr/tmp", "/data/data/com.termux/files/usr/bin/proot-distro", "login", distro, "--shared-tmp", "--bind", bridgeBind};
+                            cmd = new String[]{TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/env", "-u", "LD_PRELOAD", "PREFIX=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH, "HOME=" + TermuxConstants.TERMUX_HOME_DIR_PATH, "TMPDIR=" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, "PATH=" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "PROOT_NO_SECCOMP=1", "PROOT_TMP_DIR=" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot-distro", "login", distro, "--shared-tmp", "--bind", bridgeBind};
                         } else {
-                            cmd = new String[]{"/data/data/com.termux/files/usr/bin/env", "-u", "LD_PRELOAD", "PREFIX=/data/data/com.termux/files/usr", "HOME=/data/data/com.termux/files/home", "TMPDIR=/data/data/com.termux/files/usr/tmp", "PATH=/data/data/com.termux/files/usr/bin", "PROOT_NO_SECCOMP=1", "PROOT_TMP_DIR=/data/data/com.termux/files/usr/tmp", "/data/data/com.termux/files/usr/bin/proot-distro", "login", distro, "--shared-tmp", "--bind", bridgeBind, "--user", user};
+                            cmd = new String[]{TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/env", "-u", "LD_PRELOAD", "PREFIX=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH, "HOME=" + TermuxConstants.TERMUX_HOME_DIR_PATH, "TMPDIR=" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, "PATH=" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "PROOT_NO_SECCOMP=1", "PROOT_TMP_DIR=" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot-distro", "login", distro, "--shared-tmp", "--bind", bridgeBind, "--user", user};
                         }
 
                         com.termux.shared.shell.command.ExecutionCommand execCmd = new com.termux.shared.shell.command.ExecutionCommand();

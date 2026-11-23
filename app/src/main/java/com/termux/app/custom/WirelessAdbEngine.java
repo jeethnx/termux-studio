@@ -191,8 +191,8 @@ public final class WirelessAdbEngine {
         if (prevTarget != null && !prevTarget.isEmpty()) {
             sExecutor.execute(() -> {
                 try {
-                    String cmd = "unset LD_PRELOAD; /data/data/com.termux/files/usr/bin/adb disconnect " + prevTarget;
-                    ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", cmd);
+                    String cmd = "unset LD_PRELOAD; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" disconnect " + prevTarget;
+                    ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
                     pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
                     pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
                     pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib");
@@ -571,13 +571,13 @@ public final class WirelessAdbEngine {
         sExecutor.execute(() -> {
             try {
                 android.util.Log.d(LOG_TAG, "PAIR_START: " + host + ":" + port);
-                String cmd = "[ -x /data/data/com.termux/files/usr/bin/adb ] || (DEBIAN_FRONTEND=noninteractive /data/data/com.termux/files/usr/bin/apt-get update -y && DEBIAN_FRONTEND=noninteractive /data/data/com.termux/files/usr/bin/apt-get install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"/data/data/com.termux/files/usr/tmp\"; /data/data/com.termux/files/usr/bin/adb pair " + host + ":" + port + " " + code.trim();
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", cmd);
-                pb.environment().put("PREFIX", "/data/data/com.termux/files/usr");
-                pb.environment().put("HOME", "/data/data/com.termux/files/home");
-                pb.environment().put("TMPDIR", "/data/data/com.termux/files/usr/tmp");
-                pb.environment().put("LD_LIBRARY_PATH", "/data/data/com.termux/files/usr/lib");
-                pb.environment().put("PATH", "/data/data/com.termux/files/usr/bin:" + System.getenv("PATH"));
+                String cmd = "[ -x \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" ] || (DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" update -y && DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" pair " + host + ":" + port + " " + code.trim();
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
+                pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+                pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
+                pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+                pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
+                pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
                 try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
@@ -617,13 +617,13 @@ public final class WirelessAdbEngine {
         sExecutor.execute(() -> {
             try {
                 android.util.Log.d(LOG_TAG, "CONNECT_START: " + host + ":" + port);
-                String cmd = "[ -x /data/data/com.termux/files/usr/bin/adb ] || (DEBIAN_FRONTEND=noninteractive /data/data/com.termux/files/usr/bin/apt-get update -y && DEBIAN_FRONTEND=noninteractive /data/data/com.termux/files/usr/bin/apt-get install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"/data/data/com.termux/files/usr/tmp\"; /data/data/com.termux/files/usr/bin/adb connect " + host + ":" + port;
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", cmd);
-                pb.environment().put("PREFIX", "/data/data/com.termux/files/usr");
-                pb.environment().put("HOME", "/data/data/com.termux/files/home");
-                pb.environment().put("TMPDIR", "/data/data/com.termux/files/usr/tmp");
-                pb.environment().put("LD_LIBRARY_PATH", "/data/data/com.termux/files/usr/lib");
-                pb.environment().put("PATH", "/data/data/com.termux/files/usr/bin:" + System.getenv("PATH"));
+                String cmd = "[ -x \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" ] || (DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" update -y && DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" connect " + host + ":" + port;
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
+                pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+                pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
+                pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+                pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
+                pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
                 try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
@@ -652,12 +652,12 @@ public final class WirelessAdbEngine {
 
                     // Auto-grant WRITE_SECURE_SETTINGS on connect
                     try {
-                        ProcessBuilder grantPb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"/data/data/com.termux/files/usr/tmp\"; /data/data/com.termux/files/usr/bin/adb -s " + target + " shell pm grant " + context.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
-                        grantPb.environment().put("PREFIX", "/data/data/com.termux/files/usr");
-                        grantPb.environment().put("HOME", "/data/data/com.termux/files/home");
-                        grantPb.environment().put("TMPDIR", "/data/data/com.termux/files/usr/tmp");
-                        grantPb.environment().put("LD_LIBRARY_PATH", "/data/data/com.termux/files/usr/lib");
-                        grantPb.environment().put("PATH", "/data/data/com.termux/files/usr/bin:" + System.getenv("PATH"));
+                        ProcessBuilder grantPb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -s " + target + " shell pm grant " + context.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
+                        grantPb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+                        grantPb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
+                        grantPb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+                        grantPb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
+                        grantPb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
                         Process grantProc = grantPb.start();
                         try { grantProc.getOutputStream().close(); } catch (Throwable ignored) {}
                         waitForTimeout(grantProc, 10);

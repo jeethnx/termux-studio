@@ -8,15 +8,52 @@ import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class StudioSuiteProvisioner {
 
     private static final String LOG_TAG = "StudioSuiteProvisioner";
+    private static final long ASYNC_COALESCE_WINDOW_MS = 2_000L;
+
+    private static final ExecutorService sProvisionExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "StudioSuiteProvisioner");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final AtomicBoolean sProvisionQueued = new AtomicBoolean(false);
+    private static volatile long sLastProvisionCompletedMs = 0L;
 
     private StudioSuiteProvisioner() {}
+
+    /**
+     * Runs {@link #ensureAllScriptsAndHooks(Context)} off the UI thread, coalescing rapid bursts
+     * during app/service startup so boot opens cleanly without redundant disk writes.
+     */
+    public static void ensureAllScriptsAndHooksAsync(@NonNull Context context) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (sLastProvisionCompletedMs > 0L && (now - sLastProvisionCompletedMs) < ASYNC_COALESCE_WINDOW_MS) {
+            return;
+        }
+        if (!sProvisionQueued.compareAndSet(false, true)) {
+            return;
+        }
+        final Context appContext = context.getApplicationContext();
+        sProvisionExecutor.execute(() -> {
+            try {
+                ensureAllScriptsAndHooks(appContext);
+                sLastProvisionCompletedMs = android.os.SystemClock.elapsedRealtime();
+            } finally {
+                sProvisionQueued.set(false);
+            }
+        });
+    }
 
     public static void ensureAllScriptsAndHooks(@NonNull Context context) {
         try {
@@ -46,13 +83,34 @@ public final class StudioSuiteProvisioner {
     }
 
     private static void writeScript(File scriptFile, String content) throws Exception {
-        String cleanContent = content.replace("\r\n", "\n").replace("\r", "\n");
+        byte[] desired = content.replace("\r\n", "\n").replace("\r", "\n").getBytes(StandardCharsets.UTF_8);
+        if (scriptFile.isFile() && scriptFile.length() == desired.length && sameContent(scriptFile, desired)) {
+            if (!scriptFile.canExecute()) {
+                scriptFile.setExecutable(true, false);
+            }
+            return;
+        }
         try (OutputStream out = new FileOutputStream(scriptFile, false)) {
-            out.write(cleanContent.getBytes(StandardCharsets.UTF_8));
+            out.write(desired);
         }
         scriptFile.setExecutable(true, false);
         scriptFile.setReadable(true, false);
         scriptFile.setWritable(true, false);
+    }
+
+    private static boolean sameContent(File file, byte[] expected) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] actual = new byte[expected.length];
+            int off = 0;
+            while (off < actual.length) {
+                int n = in.read(actual, off, actual.length - off);
+                if (n == -1) return false;
+                off += n;
+            }
+            return Arrays.equals(actual, expected);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void setupBashrcHook() {
@@ -68,8 +126,8 @@ public final class StudioSuiteProvisioner {
                 if (context.getApplicationInfo().nativeLibraryDir != null) nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
             }
         } catch (Throwable ignored) {}
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
-            "export PREFIX=\"${PREFIX:-/data/data/com.termux/files/usr}\"\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+            "export PREFIX=\"${PREFIX:-" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "}\"\n" +
             "export TMPDIR=\"${TMPDIR:-$PREFIX/tmp}\"\n" +
             "mkdir -p \"$TMPDIR\"\n" +
             "if [ -z \"$XKB_CONFIG_ROOT\" ]; then\n" +
@@ -83,7 +141,7 @@ public final class StudioSuiteProvisioner {
             "fi\n" +
             "APK_PATH=\"" + apkPath + "\"\n" +
             "if [ ! -f \"$APK_PATH\" ]; then\n" +
-            "  APK_PATH=\"$(pm path com.termux 2>/dev/null | head -n1 | cut -d: -f2)\"\n" +
+            "  APK_PATH=\"$(pm path " + TermuxConstants.TERMUX_PACKAGE_NAME + " 2>/dev/null | head -n1 | cut -d: -f2)\"\n" +
             "fi\n" +
             "NATIVE_DIR=\"" + nativeLibDir + "\"\n" +
             "if [ -n \"$NATIVE_DIR\" ] && [ -f \"$NATIVE_DIR/libXlorie.so\" ]; then\n" +
@@ -101,10 +159,10 @@ public final class StudioSuiteProvisioner {
                 apkPath = context.getApplicationInfo().sourceDir;
             }
         } catch (Throwable ignored) {}
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
             "APK_PATH=\"" + apkPath + "\"\n" +
             "if [ ! -f \"$APK_PATH\" ]; then\n" +
-            "  APK_PATH=\"$(pm path com.termux 2>/dev/null | head -n1 | cut -d: -f2)\"\n" +
+            "  APK_PATH=\"$(pm path " + TermuxConstants.TERMUX_PACKAGE_NAME + " 2>/dev/null | head -n1 | cut -d: -f2)\"\n" +
             "fi\n" +
             "unset LD_PRELOAD\n" +
             "export CLASSPATH=\"$APK_PATH\"\n" +
@@ -112,9 +170,9 @@ public final class StudioSuiteProvisioner {
     }
 
     private static String getInstallBasicsScript() {
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
-            "export PREFIX=\"/data/data/com.termux/files/usr\"\n" +
-            "export HOME=\"/data/data/com.termux/files/home\"\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+            "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
+            "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
             "export PATH=\"$PREFIX/bin:$PATH\"\n" +
             "\n" +
             "MARKER=\"$HOME/.studio_suite_installed\"\n" +
@@ -156,7 +214,7 @@ public final class StudioSuiteProvisioner {
             "STARTER_SCRIPT=\"$BOOT_DIR/00-studio-startup.sh\"\n" +
             "if [ ! -f \"$STARTER_SCRIPT\" ]; then\n" +
             "  cat << 'EOF' > \"$STARTER_SCRIPT\"\n" +
-            "#!/data/data/com.termux/files/usr/bin/bash\n" +
+            "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
             "# Termux Studio Boot Script — Runs automatically when device boots\n" +
             "# Example: uncomment below to start sshd automatically\n" +
             "# sshd\n" +
@@ -171,9 +229,9 @@ public final class StudioSuiteProvisioner {
     }
 
     private static String getStartGuiScript() {
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
-            "export PREFIX=\"/data/data/com.termux/files/usr\"\n" +
-            "export HOME=\"/data/data/com.termux/files/home\"\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+            "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
+            "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
             "export PATH=\"$PREFIX/bin:$PATH\"\n" +
             "\n" +
             "if ! command -v xfce4-session >/dev/null 2>&1 || [ ! -d \"$PREFIX/share/X11/xkb\" ]; then\n" +
@@ -198,12 +256,12 @@ public final class StudioSuiteProvisioner {
             "pkill -f '[c]om\\.termux\\.x11\\.CmdEntryPoint' >/dev/null 2>&1 || true\n" +
             "termux-x11 :0 -xstartup \"dbus-launch --exit-with-session xfce4-session\" &\n" +
             "sleep 1\n" +
-            "am start --user 0 -n com.termux/com.termux.x11.MainActivity >/dev/null 2>&1 || true\n" +
+            "am start --user 0 -n " + TermuxConstants.TERMUX_PACKAGE_NAME + "/com.termux.x11.MainActivity >/dev/null 2>&1 || true\n" +
             "echo \"[Studio GUI] Native XFCE4 & X11 started on DISPLAY=:0\"\n";
     }
 
     private static String getStopGuiScript() {
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
             "pkill -f '[x]fce4-session' >/dev/null 2>&1 || true\n" +
             "pkill -f '[c]om\\.termux\\.x11\\.CmdEntryPoint' >/dev/null 2>&1 || true\n" +
             "pkill -f '[t]ermux-x11' >/dev/null 2>&1 || true\n" +
@@ -212,9 +270,9 @@ public final class StudioSuiteProvisioner {
     }
 
     private static String getTsuScript() {
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
-            "export PREFIX=\"${PREFIX:-/data/data/com.termux/files/usr}\"\n" +
-            "export HOME=\"${HOME:-/data/data/com.termux/files/home}\"\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+            "export PREFIX=\"${PREFIX:-" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "}\"\n" +
+            "export HOME=\"${HOME:-" + TermuxConstants.TERMUX_HOME_DIR_PATH + "}\"\n" +
             "export PATH=\"$PREFIX/bin:$PATH\"\n" +
             "\n" +
             "ADB_MODE=0\n" +
@@ -267,9 +325,9 @@ public final class StudioSuiteProvisioner {
     }
 
     private static String getSudoScript() {
-        return "#!/data/data/com.termux/files/usr/bin/bash\n" +
-            "export PREFIX=\"${PREFIX:-/data/data/com.termux/files/usr}\"\n" +
-            "export HOME=\"${HOME:-/data/data/com.termux/files/home}\"\n" +
+        return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+            "export PREFIX=\"${PREFIX:-" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "}\"\n" +
+            "export HOME=\"${HOME:-" + TermuxConstants.TERMUX_HOME_DIR_PATH + "}\"\n" +
             "export PATH=\"$PREFIX/bin:$PATH\"\n" +
             "\n" +
             "if [ $# -eq 0 ]; then\n" +

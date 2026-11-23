@@ -260,9 +260,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         StudioPhantomKillerManager.applyOnStartupAsync(this);
         StudioBootstrapProvisioner.ensureProvisionedAsync(this);
-        if (StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_auto_mass_sync_enabled", true)) {
-            com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(this);
-        }
 
         // Delete ReportInfo serialized object files from cache older than 14 days
         ReportActivity.deleteReportInfoFilesOlderThanXDays(this, 14, false);
@@ -311,13 +308,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mNativeUpgradeController = new NativeUpgradeController(this);
         mNativeUpgradeController.onCreate();
         mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
-        // Global boot loading overlay: gray out interface until service, bootstrap, and first shell are ready.
-        mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            if (!isFinishing() && !isDestroyed() && mNativeUpgradeController != null) {
-                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
-            }
-        }, 4500L);
         
         applyCursorColor();
 
@@ -543,7 +533,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Service already bound (no recreate happened): honour a distro just selected in Settings.
         // On first launch / recreate this is handled in onServiceConnected() instead.
-        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
+        StudioSuiteProvisioner.ensureAllScriptsAndHooksAsync(this);
         if (WirelessAdbEngine.isPaired(this) && WirelessAdbEngine.isToggleEnabled(this)) {
             WirelessAdbEngine.autoConnectIfPossible(this);
         }

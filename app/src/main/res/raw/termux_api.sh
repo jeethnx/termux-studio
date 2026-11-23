@@ -1,9 +1,9 @@
-#!/data/data/com.termux.studio/files/usr/bin/bash
+#!/data/data/com.termux/files/usr/bin/bash
 # Native built-in Termux:API bridge client ($PREFIX/libexec/termux-api)
-# Connects directly to com.termux.studio's in-app StudioTermuxApiServer over authenticated loopback TCP.
+# Connects directly to com.termux's in-app StudioTermuxApiServer over authenticated loopback TCP.
 # Works seamlessly with all official termux-* CLI scripts — no separate Termux:API APK needed.
 
-export PREFIX="${PREFIX:-/data/data/com.termux.studio/files/usr}"
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
 
 PORT_FILE="$TMPDIR/.termux_api_port"

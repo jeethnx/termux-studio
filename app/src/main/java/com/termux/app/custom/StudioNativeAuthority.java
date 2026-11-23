@@ -216,9 +216,9 @@ public final class StudioNativeAuthority {
                     if (c == null || c.trim().isEmpty()) continue;
                     joined.append(c).append(" >/dev/null 2>&1 || true; ");
                 }
-                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"/data/data/com.termux/files/usr/tmp\"; "
-                    + "/data/data/com.termux/files/usr/bin/adb shell \"" + joined.toString().replace("\"", "\\\"") + "\"";
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", cmd);
+                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; "
+                    + "\"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" shell \"" + joined.toString().replace("\"", "\\\"") + "\"";
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
                 pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
                 pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
                 pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib");
@@ -332,10 +332,10 @@ public final class StudioNativeAuthority {
                 return;
             }
 
-            String content = """
-                #!/data/data/com.termux/files/usr/bin/bash
-                export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
-                export HOME="${HOME:-/data/data/com.termux/files/home}"
+            String content = "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n"
+                + "export PREFIX=\"${PREFIX:-" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "}\"\n"
+                + "export HOME=\"${HOME:-" + TermuxConstants.TERMUX_HOME_DIR_PATH + "}\"\n"
+                + """
                 export PATH="$PREFIX/bin:/sbin:/system/sbin:/system/bin:/system/xbin:$PATH"
                 unset LD_PRELOAD
                 

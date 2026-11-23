@@ -61,9 +61,16 @@ public final class StudioMassSyncEngine {
     public static final String CHANNEL_ID_MINOR = "studio_mass_sync_minor";
     public static final int NOTIF_ID_MINOR = 20261115;
     public static final String EXTRA_SHOW_SYNC_REPORT = "extra_show_sync_report";
+    private static final String PREF_LAST_AUTO_SYNC_MS = "studio_last_auto_sync_ms";
+    private static final long STARTUP_AUDIT_DELAY_MS = 15_000L;
 
-    private static final ExecutorService sExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService sExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "StudioMassSyncEngine");
+        t.setDaemon(true);
+        return t;
+    });
     private static final AtomicBoolean sIsRunning = new AtomicBoolean(false);
+    private static final AtomicBoolean sStartupAuditScheduled = new AtomicBoolean(false);
 
     /** Verified active Termux main mirrors (tested live HTTP 200 OK). */
     public static final String[][] VERIFIED_MAIN_MIRRORS = new String[][]{
@@ -119,6 +126,35 @@ public final class StudioMassSyncEngine {
                 if (am != null) am.cancel(pi);
             }
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Quietly schedules a background audit &amp; sync after boot settles, ONLY if the configured
+     * sync interval has elapsed since the last completed sync. Prevents heavy APT/dpkg work and
+     * lock contention during initial app launch.
+     */
+    public static void scheduleStartupAuditIfDue(@NonNull Context context) {
+        final Context appContext = context.getApplicationContext();
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(appContext);
+        if (!sp.getBoolean("studio_auto_mass_sync_enabled", true)) return;
+        int hours = sp.getInt("studio_sync_interval_hours", 1);
+        if (hours < 1) hours = 1;
+        long intervalMs = hours * AlarmManager.INTERVAL_HOUR;
+        long lastRunMs = sp.getLong(PREF_LAST_AUTO_SYNC_MS, 0L);
+        if (lastRunMs > 0L && (System.currentTimeMillis() - lastRunMs) < intervalMs) {
+            return;
+        }
+        if (!sStartupAuditScheduled.compareAndSet(false, true)) return;
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            sStartupAuditScheduled.set(false);
+            if (!StudioPrefsManager.getSharedPreferences(appContext).getBoolean("studio_auto_mass_sync_enabled", true)) {
+                return;
+            }
+            if (!new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg").exists()) {
+                return;
+            }
+            runFullAuditAndSync(appContext, false);
+        }, STARTUP_AUDIT_DELAY_MS);
     }
 
     public static void runFullAuditAndSync(@NonNull Context context, boolean showDialogWhenDone) {
@@ -234,6 +270,9 @@ public final class StudioMassSyncEngine {
                             + depSummary.size() + " deps fetched, " + upgraded.size() + " upgraded");
                 }
 
+                StudioPrefsManager.getSharedPreferences(appContext).edit()
+                    .putLong(PREF_LAST_AUTO_SYNC_MS, System.currentTimeMillis())
+                    .apply();
                 postFinishedNotification(appContext, newlyInstalled.size(), upgraded.size(), depSummary.size());
             } catch (Throwable t) {
                 Logger.logWarn(LOG_TAG, "Mass sync audit failed: " + t.getMessage());
@@ -345,8 +384,8 @@ public final class StudioMassSyncEngine {
     private static void runCommandAsync(String cmd) {
         sExecutor.execute(() -> {
             try {
-                String fullCmd = "unset LD_PRELOAD; export PREFIX=\"/data/data/com.termux/files/usr\" HOME=\"/data/data/com.termux/files/home\" TMPDIR=\"$PREFIX/tmp\" LD_LIBRARY_PATH=\"$PREFIX/lib\" PATH=\"$PREFIX/bin:$PATH\"; " + cmd;
-                ProcessBuilder pb = new ProcessBuilder("/data/data/com.termux/files/usr/bin/bash", "-c", fullCmd);
+                String fullCmd = "unset LD_PRELOAD; export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\" HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\" TMPDIR=\"$PREFIX/tmp\" LD_LIBRARY_PATH=\"$PREFIX/lib\" PATH=\"$PREFIX/bin:$PATH\"; " + cmd;
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", fullCmd);
                 pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
                 pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
                 pb.environment().put("TMPDIR", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/tmp");

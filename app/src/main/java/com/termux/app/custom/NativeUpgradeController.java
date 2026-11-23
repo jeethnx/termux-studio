@@ -150,11 +150,8 @@ public class NativeUpgradeController {
 
     /** Called from {@code TermuxActivity.onCreate()}, after the terminal view and clients are set. */
     public void onCreate() {
-        // Touch ~/.hushlogin so the legacy plain-text MOTD never prints.
-        SystemTelemetryHelper.silenceLegacyMotd();
-
-        // Ensure the built-in Protective Anonymising Proxy is running whenever enabled (default ON).
-        StudioProtectiveProxyServer.getInstance(mActivity).ensureRunningIfEnabled();
+        // Ensure ~/.hushlogin and the built-in Protective Anonymising Proxy start off the UI thread.
+        StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
 
         initHudViews();
         initRemoteServers();
@@ -192,7 +189,7 @@ public class NativeUpgradeController {
 
     /** Called from {@code TermuxActivity.onResume()}: re-apply every customization. */
     public void onResume() {
-        StudioProtectiveProxyServer.getInstance(mActivity).ensureRunningIfEnabled();
+        StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
         applyAllPreferences();
         applyTurboWakeLock();
         refreshStatusIcons();
@@ -284,8 +281,7 @@ public class NativeUpgradeController {
                 break;
             case StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED:
             case StudioPrefsManager.KEY_STUDIO_PROXY_ENDPOINT:
-                StudioProtectiveProxyServer.getInstance(mActivity).ensureRunningIfEnabled();
-                StudioProtectiveProxyServer.syncTermuxProxyConfig(mActivity);
+                StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
                 refreshStatusIcons();
                 break;
             case StudioAiConfig.PREF_AI_FEATURES_ENABLED:
@@ -372,10 +368,7 @@ public class NativeUpgradeController {
                 boolean enabled = !StudioPrefsManager.isProxyTunnelEnabled(mActivity);
                 StudioPrefsManager.getSharedPreferences(mActivity).edit()
                     .putBoolean(StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED, enabled).apply();
-                StudioProtectiveProxyServer proxy = StudioProtectiveProxyServer.getInstance(mActivity);
-                if (enabled) proxy.start();
-                else proxy.stop();
-                StudioProtectiveProxyServer.syncTermuxProxyConfig(mActivity);
+                StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
                 mActivity.showToast("Protective Anonymising Proxy " + (enabled ? "enabled" : "disabled"), false);
                 refreshStatusIcons();
                 return true;

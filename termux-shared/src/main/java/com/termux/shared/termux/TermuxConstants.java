@@ -349,7 +349,7 @@ public final class TermuxConstants {
     /** Termux app name */
     public static final String TERMUX_APP_NAME = "Termux Studio"; // Default: "Termux Studio"
     /** Termux package name */
-    public static final String TERMUX_PACKAGE_NAME = "com.termux.studio"; // Default: "com.termux.studio"
+    public static final String TERMUX_PACKAGE_NAME = "com.termux"; // Default: "com.termux"
     /** Termux GitHub repo name */
     public static final String TERMUX_GITHUB_REPO_NAME = "termux-studio"; // Default: "termux-studio"
     /** Termux GitHub repo url */

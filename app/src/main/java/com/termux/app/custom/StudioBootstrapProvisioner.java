@@ -58,22 +58,24 @@ public final class StudioBootstrapProvisioner {
 
     /** Runs non-blocking provisioning checks on app / session startup. */
     public static void ensureProvisionedAsync(@NonNull Context context) {
-        setupBashBashrc();
-
-        // Remove stale overriding script since we use an alias now.
-        File oldOverride = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/termux-change-repo");
-        if (oldOverride.exists() && oldOverride.length() < 500) {
-            //noinspection ResultOfMethodCallIgnored
-            oldOverride.delete();
-        }
-
+        final Context appContext = context.getApplicationContext();
         sProvisionExecutor.execute(() -> {
             try {
-                StudioCommandAutoCorrect.syncToPrefix(context);
-                StudioProtectiveProxyServer.syncTermuxProxyConfig(context);
-                if (StudioPrefsManager.getSharedPreferences(context).getBoolean(KEY_ENABLE_ALT_REPOS, true)) {
+                SystemTelemetryHelper.silenceLegacyMotd();
+                setupBashBashrc();
+
+                // Remove stale overriding script since we use an alias now.
+                File oldOverride = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/termux-change-repo");
+                if (oldOverride.exists() && oldOverride.length() < 500) {
+                    //noinspection ResultOfMethodCallIgnored
+                    oldOverride.delete();
+                }
+
+                StudioCommandAutoCorrect.syncToPrefix(appContext);
+                StudioProtectiveProxyServer.syncTermuxProxyConfig(appContext);
+                if (StudioPrefsManager.getSharedPreferences(appContext).getBoolean(KEY_ENABLE_ALT_REPOS, true)) {
                     setupPipConfig();
-                    ensureAltReposInitialized(context);
+                    ensureAltReposInitialized(appContext);
                 }
                 setupStudioAliases();
             } catch (Throwable t) {
@@ -185,14 +187,14 @@ public final class StudioBootstrapProvisioner {
             File bashrcFile = new File(etcDir, "bash.bashrc");
 
             String block = "\n# >>> TERMUX STUDIO CANONICAL HOME >>>\n" +
-                "export HOME=\"/data/data/com.termux/files/home\"\n" +
-                "export PREFIX=\"/data/data/com.termux/files/usr\"\n" +
-                "case \"$PWD\" in /data/user/0/com.termux/files/home*|/data/data/com.termux/files/home) cd \"$HOME\" 2>/dev/null ;; esac\n" +
+                "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
+                "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
+                "case \"$PWD\" in /data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home*|" + TermuxConstants.TERMUX_HOME_DIR_PATH + ") cd \"$HOME\" 2>/dev/null ;; esac\n" +
                 "__studio_precmd() { local rc=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$rc\"; }\n" +
                 "case \";${PROMPT_COMMAND:-};\" in *\";__studio_precmd;\"*) ;; *) PROMPT_COMMAND=\"__studio_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac\n" +
                 "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n" +
                 "export PS0=$'\\033]133;C\\007'\n" +
-                "alias termux-change-repo=\"am broadcast -a com.termux.action.CHANGE_REPO -p com.termux >/dev/null 2>&1 || true\"\n" +
+                "alias termux-change-repo=\"am broadcast -a com.termux.action.CHANGE_REPO -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\"\n" +
                 "if [ -f \"$PREFIX/etc/profile.d/studio_autocorrect.sh\" ]; then source \"$PREFIX/etc/profile.d/studio_autocorrect.sh\"; fi\n" +
                 "# <<< TERMUX STUDIO CANONICAL HOME <<<\n";
 
@@ -205,6 +207,7 @@ public final class StudioBootstrapProvisioner {
                 }
             }
 
+            String originalContent = existingContent;
             if (existingContent.contains("# >>> TERMUX STUDIO CANONICAL HOME >>>")) {
                 int start = existingContent.indexOf("# >>> TERMUX STUDIO CANONICAL HOME >>>");
                 int end = existingContent.indexOf("# <<< TERMUX STUDIO CANONICAL HOME <<<");
@@ -226,12 +229,14 @@ public final class StudioBootstrapProvisioner {
             }
 
             String newContent = existingContent.trim() + "\n\n" + block;
-            try (FileOutputStream out = new FileOutputStream(bashrcFile, false)) {
-                out.write(newContent.getBytes(StandardCharsets.UTF_8));
+            if (!newContent.equals(originalContent)) {
+                try (FileOutputStream out = new FileOutputStream(bashrcFile, false)) {
+                    out.write(newContent.getBytes(StandardCharsets.UTF_8));
+                }
+                try {
+                    android.system.Os.chmod(bashrcFile.getAbsolutePath(), 0644);
+                } catch (Throwable ignored) {}
             }
-            try {
-                android.system.Os.chmod(bashrcFile.getAbsolutePath(), 0644);
-            } catch (Throwable ignored) {}
 
             // Also add lightweight Zsh preexec/precmd OSC 133 hooks if zsh is installed.
             setupZshOsc133Hooks(etcDir);
@@ -285,7 +290,7 @@ public final class StudioBootstrapProvisioner {
             String script = "# Termux Studio Modern Aliases\n" +
                 "alias ll='eza -la' 2>/dev/null || alias ll='ls -la'\n" +
                 "alias cat='bat --paging=never' 2>/dev/null || true\n" +
-                "if [ \"$PWD\" = \"/data/user/0/com.termux/files/home\" ]; then cd /data/data/com.termux/files/home; fi\n" +
+                "if [ \"$PWD\" = \"/data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home\" ]; then cd \"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"; fi\n" +
                 "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ '\n";
             try (FileOutputStream out = new FileOutputStream(aliasesFile)) {
                 out.write(script.getBytes(StandardCharsets.UTF_8));

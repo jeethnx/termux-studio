@@ -299,9 +299,9 @@ public final class StudioUserPackagePlugin {
             if (!binDir.isDirectory()) return;
 
             File cliScript = new File(binDir, "studio-checklist");
-            String content = "#!/data/data/com.termux/files/usr/bin/bash\n" +
-                "export PREFIX=\"/data/data/com.termux/files/usr\"\n" +
-                "export HOME=\"/data/data/com.termux/files/home\"\n" +
+            String content = "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+                "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
+                "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
                 "export PATH=\"$PREFIX/bin:$PATH\"\n" +
                 "JSON_FILE=\"$HOME/.studio_user_checklist.json\"\n" +
                 "\n" +
@@ -320,14 +320,14 @@ public final class StudioUserPackagePlugin {
                 "    shift\n" +
                 "    for p in \"$@\"; do\n" +
                 "      echo \"Adding '$p' to checklist...\"\n" +
-                "      am broadcast -a com.termux.action.ADD_CHECKLIST_PKG --es pkg \"$p\" -p com.termux >/dev/null 2>&1 || true\n" +
+                "      am broadcast -a com.termux.action.ADD_CHECKLIST_PKG --es pkg \"$p\" -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\n" +
                 "    done\n" +
                 "    ;;\n" +
                 "  remove)\n" +
                 "    shift\n" +
                 "    for p in \"$@\"; do\n" +
                 "      echo \"Removing '$p' from checklist...\"\n" +
-                "      am broadcast -a com.termux.action.REMOVE_CHECKLIST_PKG --es pkg \"$p\" -p com.termux >/dev/null 2>&1 || true\n" +
+                "      am broadcast -a com.termux.action.REMOVE_CHECKLIST_PKG --es pkg \"$p\" -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\n" +
                 "    done\n" +
                 "    ;;\n" +
                 "  repos)\n" +
@@ -336,7 +336,7 @@ public final class StudioUserPackagePlugin {
                 "    ;;\n" +
                 "  harvest)\n" +
                 "    echo \"[Studio Checklist] Harvesting user-installed packages...\"\n" +
-                "    am broadcast -a com.termux.action.HARVEST_CHECKLIST_PKGS -p com.termux >/dev/null 2>&1 || true\n" +
+                "    am broadcast -a com.termux.action.HARVEST_CHECKLIST_PKGS -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\n" +
                 "    ;;\n" +
                 "  *)\n" +
                 "    echo \"Usage: studio-checklist [list|add <pkg...>|remove <pkg>|repos|harvest]\"\n" +

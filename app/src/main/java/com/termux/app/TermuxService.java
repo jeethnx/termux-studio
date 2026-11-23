@@ -19,9 +19,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.termux.R;
-import com.termux.app.custom.DistroLaunchScript;
 import com.termux.app.custom.NativeEventHookManager;
-import com.termux.app.custom.StudioBootstrapProvisioner;
 import com.termux.app.custom.StudioNativeServices;
 import com.termux.app.custom.StudioPrefsManager;
 import com.termux.app.custom.StudioSuiteProvisioner;
@@ -135,14 +133,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         // Native upgrades: Shizuku shell bridge (adb-su), SAF bridge (saf-bridge) and event hooks.
         com.termux.app.custom.StudioNativeAuthority.maximizeProcessAuthority(this);
         StudioNativeServices.ensureStarted(this);
-        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
-        DistroLaunchScript.write(this);
-        StudioBootstrapProvisioner.setupBashBashrc();
+        StudioSuiteProvisioner.ensureAllScriptsAndHooksAsync(this);
         WirelessAdbEngine.autoConnectIfPossible(this);
-        if (StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_auto_mass_sync_enabled", true)
-                && new java.io.File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg").exists()) {
+        if (StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_auto_mass_sync_enabled", true)) {
             com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(this);
-            com.termux.app.custom.StudioMassSyncEngine.runFullAuditAndSync(this, false);
+            com.termux.app.custom.StudioMassSyncEngine.scheduleStartupAuditIfDue(this);
         }
         mNativeEventHookManager = new NativeEventHookManager(this);
         mNativeEventHookManager.register();
@@ -627,20 +622,16 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (Logger.getLogLevel() >= Logger.LOG_LEVEL_VERBOSE)
             Logger.logVerboseExtended(LOG_TAG, executionCommand.toString());
 
-        // If the execution command was started for a plugin, only then will the stdout be set
-        // Otherwise if command was manually started by the user like by adding a new terminal session,
-        // then no need to set stdout
+        // Ensure native bridges and studio scripts/hooks in the background without blocking shell launch.
         StudioNativeServices.ensureStarted(this);
-        StudioSuiteProvisioner.ensureAllScriptsAndHooks(this);
-        StudioBootstrapProvisioner.setupBashBashrc();
-        DistroLaunchScript.write(this);
+        StudioSuiteProvisioner.ensureAllScriptsAndHooksAsync(this);
 
         if (!executionCommand.isFailsafe && executionCommand.executable == null) {
             if (StudioPrefsManager.sPendingTerminalCommand != null) {
                 String cmd = StudioPrefsManager.sPendingTerminalCommand;
                 StudioPrefsManager.sPendingTerminalCommand = null;
-                executionCommand.executable = "/data/data/com.termux/files/usr/bin/bash";
-                executionCommand.arguments = new String[]{"-c", cmd + "; echo ''; echo 'Press Enter to return to shell...'; read -r _; exec /data/data/com.termux/files/usr/bin/bash -l"};
+                executionCommand.executable = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash";
+                executionCommand.arguments = new String[]{"-c", cmd + "; echo ''; echo 'Press Enter to return to shell...'; read -r _; exec \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\" -l"};
                 executionCommand.workingDirectory = TermuxConstants.TERMUX_HOME_DIR_PATH;
             }
         }

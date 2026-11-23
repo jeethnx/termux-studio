@@ -267,7 +267,7 @@ public class SettingsActivity extends AppCompatActivity {
                     context.getApplicationContext().getSharedPreferences("termux_studio_v3_prefs", Context.MODE_PRIVATE)
                         .edit().putString("studio_default_distro_env", env).commit();
                     try {
-                        java.io.File envFile = new java.io.File("/data/data/com.termux/files/home/.studio_target_env");
+                        java.io.File envFile = new java.io.File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".studio_target_env");
                         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(envFile)) {
                             fos.write((env + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
                         }
@@ -748,7 +748,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (hooksPref != null) {
                 hooksPref.setOnPreferenceChangeListener((preference, newValue) -> {
                     boolean on = Boolean.TRUE.equals(newValue);
-                    if (on) com.termux.app.custom.StudioSuiteProvisioner.ensureAllScriptsAndHooks(context);
+                    if (on) com.termux.app.custom.StudioSuiteProvisioner.ensureAllScriptsAndHooksAsync(context);
                     Toast.makeText(context,
                         on ? "Termux event hooks enabled" : "Termux event hooks disabled",
                         Toast.LENGTH_SHORT).show();

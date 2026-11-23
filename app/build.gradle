@@ -40,7 +40,7 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.termux.studio"
+        applicationId "com.termux"
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
         versionCode 119
@@ -55,7 +55,7 @@ android {
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
         }
 
-        manifestPlaceholders.TERMUX_PACKAGE_NAME = "com.termux.studio"
+        manifestPlaceholders.TERMUX_PACKAGE_NAME = "com.termux"
         manifestPlaceholders.TERMUX_APP_NAME = "Termux Studio"
         manifestPlaceholders.TERMUX_API_APP_NAME = "Termux:API"
         manifestPlaceholders.TERMUX_BOOT_APP_NAME = "Termux:Boot"
@@ -174,30 +174,70 @@ def validateVersionName(String versionName) {
         throw new GradleException("The versionName '"  + versionName + "' is not a valid version as per semantic version '2.0.0' spec in the format 'major.minor.patch(-prerelease)(+buildmetadata)'. https://semver.org/spec/v2.0.0.html.")
 }
 
-def downloadBootstrap(String arch, String expectedChecksum, String version) {
-    def digest = java.security.MessageDigest.getInstance("SHA-256")
+def isTruthyFlag(Object value) {
+    if (value == null) return false
+    def s = value.toString().trim().toLowerCase(java.util.Locale.ROOT)
+    return s == "1" || s == "true" || s == "yes"
+}
 
+def useLocalBootstraps() {
+    def prop = project.findProperty("TERMUX_USE_LOCAL_BOOTSTRAPS") ?: System.getenv("TERMUX_USE_LOCAL_BOOTSTRAPS")
+    return isTruthyFlag(prop)
+}
+
+def customBootstrapBaseUrl() {
+    def prop = project.findProperty("TERMUX_BOOTSTRAP_BASE_URL") ?: System.getenv("TERMUX_BOOTSTRAP_BASE_URL")
+    return prop ? prop.toString().trim().replaceAll('/+$', '') : ""
+}
+
+def downloadBootstrap(String arch, String expectedChecksum, String version) {
     def localUrl = "src/main/cpp/bootstrap-" + arch + ".zip"
     def file = new File(projectDir, localUrl)
+
+    if (useLocalBootstraps()) {
+        if (!file.exists() || file.length() == 0) {
+            throw new GradleException("TERMUX_USE_LOCAL_BOOTSTRAPS is enabled, but missing local bootstrap archive: " + file.absolutePath)
+        }
+        logger.quiet("Using local custom bootstrap archive: " + localUrl)
+        return
+    }
+
+    def customBaseUrl = customBootstrapBaseUrl()
+    def customChecksumProp = project.findProperty("TERMUX_BOOTSTRAP_SHA256_" + arch.toUpperCase(java.util.Locale.ROOT))
+        ?: System.getenv("TERMUX_BOOTSTRAP_SHA256_" + arch.toUpperCase(java.util.Locale.ROOT))
+    def effectiveChecksum = customBaseUrl ? (customChecksumProp ? customChecksumProp.toString().trim() : "") : expectedChecksum
+
+    def digest = java.security.MessageDigest.getInstance("SHA-256")
+
     if (file.exists()) {
+        if (customBaseUrl && !effectiveChecksum) {
+            logger.quiet("Using cached custom bootstrap archive: " + localUrl)
+            return
+        }
         def buffer = new byte[8192]
         def input = new FileInputStream(file)
-        while (true) {
-            def readBytes = input.read(buffer)
-            if (readBytes < 0) break
-            digest.update(buffer, 0, readBytes)
+        try {
+            while (true) {
+                def readBytes = input.read(buffer)
+                if (readBytes < 0) break
+                digest.update(buffer, 0, readBytes)
+            }
+        } finally {
+            input.close()
         }
         def checksum = new BigInteger(1, digest.digest()).toString(16)
         while (checksum.length() < 64) { checksum = "0" + checksum }
-        if (checksum == expectedChecksum) {
+        if (checksum == effectiveChecksum) {
             return
         } else {
-            logger.quiet("Deleting old local file with wrong hash: " + localUrl + ": expected: " + expectedChecksum + ", actual: " + checksum)
+            logger.quiet("Deleting old local file with wrong hash: " + localUrl + ": expected: " + effectiveChecksum + ", actual: " + checksum)
             file.delete()
         }
     }
 
-    def remoteUrl = "https://github.com/termux/termux-packages/releases/download/bootstrap-" + version + "/bootstrap-" + arch + ".zip"
+    def remoteUrl = customBaseUrl
+        ? (customBaseUrl + "/bootstrap-" + arch + ".zip")
+        : ("https://github.com/termux/termux-packages/releases/download/bootstrap-" + version + "/bootstrap-" + arch + ".zip")
     logger.quiet("Downloading " + remoteUrl + " ...")
 
     file.parentFile.mkdirs()
@@ -209,24 +249,34 @@ def downloadBootstrap(String arch, String expectedChecksum, String version) {
     out << digestStream
     out.close()
 
-    def checksum = new BigInteger(1, digest.digest()).toString(16)
-    while (checksum.length() < 64) { checksum = "0" + checksum }
-    if (checksum != expectedChecksum) {
-        file.delete()
-        throw new GradleException("Wrong checksum for " + remoteUrl + ": expected: " + expectedChecksum + ", actual: " + checksum)
+    if (effectiveChecksum) {
+        def checksum = new BigInteger(1, digest.digest()).toString(16)
+        while (checksum.length() < 64) { checksum = "0" + checksum }
+        if (checksum != effectiveChecksum) {
+            file.delete()
+            throw new GradleException("Wrong checksum for " + remoteUrl + ": expected: " + effectiveChecksum + ", actual: " + checksum)
+        }
     }
 }
 
 clean {
     doLast {
-        def tree = fileTree(new File(projectDir, 'src/main/cpp'))
-        tree.include 'bootstrap-*.zip'
-        tree.each { it.delete() }
+        if (!useLocalBootstraps()) {
+            def tree = fileTree(new File(projectDir, 'src/main/cpp'))
+            tree.include 'bootstrap-*.zip'
+            tree.each { it.delete() }
+        }
     }
 }
 
 task downloadBootstraps() {
     doLast {
+        if (android.defaultConfig.applicationId != "com.termux" && !useLocalBootstraps() && !customBootstrapBaseUrl()) {
+            logger.warn("WARNING: applicationId is '" + android.defaultConfig.applicationId + "' but official com.termux bootstraps are configured. "
+                + "Binaries compiled for com.termux will fail at runtime with Permission denied. "
+                + "Place custom bootstraps compiled with TERMUX_APP_PACKAGE=" + android.defaultConfig.applicationId
+                + " in app/src/main/cpp/ and build with -PTERMUX_USE_LOCAL_BOOTSTRAPS=true, or set -PTERMUX_BOOTSTRAP_BASE_URL=<url>.")
+        }
         def packageVariant = project.ext.packageVariant
         if (packageVariant == "apt-android-7") {
             def version = "2026.02.12-r1" + "%2B" + "apt.android-7"

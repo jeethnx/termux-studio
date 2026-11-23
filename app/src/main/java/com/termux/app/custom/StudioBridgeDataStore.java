@@ -8,6 +8,8 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.preference.PreferenceDataStore;
 
+import com.termux.shared.termux.TermuxConstants;
+
 import java.io.File;
 import java.io.FileOutputStream;
 
@@ -49,7 +51,7 @@ public class StudioBridgeDataStore extends PreferenceDataStore {
             mStudioSp.edit().putString("studio_default_distro_env", env).commit();
             writeTargetEnv(env);
             if ("debian".equals(env) || "ubuntu".equals(env) || "alpine".equals(env)) {
-                StudioPrefsManager.sPendingTerminalCommand = "/data/data/com.termux/files/usr/bin/studio-distro-boot " + env;
+                StudioPrefsManager.sPendingTerminalCommand = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/studio-distro-boot " + env;
             } else {
                 StudioPrefsManager.sPendingTerminalCommand = null;
             }
@@ -68,8 +70,8 @@ public class StudioBridgeDataStore extends PreferenceDataStore {
     
     private void writeTargetEnv(String env) {
         try {
-            new File("/data/data/com.termux/files/home").mkdirs();
-            File targetEnvFile = new File("/data/data/com.termux/files/home/.studio_target_env");
+            new File(TermuxConstants.TERMUX_HOME_DIR_PATH).mkdirs();
+            File targetEnvFile = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".studio_target_env");
             try (FileOutputStream fos = new FileOutputStream(targetEnvFile)) {
                 String val = (env != null && !env.isEmpty() ? env : "native") + "\n";
                 fos.write(val.getBytes(java.nio.charset.StandardCharsets.UTF_8));

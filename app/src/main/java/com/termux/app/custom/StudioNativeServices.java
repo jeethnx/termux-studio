@@ -219,7 +219,7 @@ public final class StudioNativeServices {
         for (String[] entry : shims) {
             File target = new File(binDir, entry[0]);
             if (target.exists()) continue;
-            String script = "#!/data/data/com.termux/files/usr/bin/bash\n"
+            String script = "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n"
                 + "exec \"$PREFIX/libexec/termux-api\" " + entry[1] + " \"$@\"\n";
             StudioBridgeSupport.writeFile(target, script.getBytes(StandardCharsets.UTF_8), MODE_PRIVATE_EXEC);
         }

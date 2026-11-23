@@ -162,8 +162,8 @@ public final class StudioEnvironmentBridge {
                 String script = "#!/bin/sh\n"
                     + "if [ -x /opt/termux-studio/bin/termux-api ]; then\n"
                     + "  exec /opt/termux-studio/bin/termux-api " + entry[1] + " \"$@\"\n"
-                    + "elif [ -x /data/data/com.termux/files/usr/libexec/termux-api ]; then\n"
-                    + "  exec /data/data/com.termux/files/usr/libexec/termux-api " + entry[1] + " \"$@\"\n"
+                    + "elif [ -x \"" + TermuxConstants.TERMUX_LIBEXEC_PREFIX_DIR_PATH + "/termux-api\" ]; then\n"
+                    + "  exec \"" + TermuxConstants.TERMUX_LIBEXEC_PREFIX_DIR_PATH + "/termux-api\" " + entry[1] + " \"$@\"\n"
                     + "fi\n"
                     + "echo 'termux-api bridge unavailable' >&2; exit 1\n";
                 writeExec(new File(binDir, entry[0]), script);
@@ -237,7 +237,7 @@ public final class StudioEnvironmentBridge {
     @NonNull
     private static String buildDistroNativeEnvScript(@NonNull String distro) {
         return "# Termux Studio Native Cross-Environment Integration (" + distro + ")\n"
-            + "# Auto-managed by com.termux StudioEnvironmentBridge\n"
+            + "# Auto-managed by " + TermuxConstants.TERMUX_PACKAGE_NAME + " StudioEnvironmentBridge\n"
             + "export STUDIO_ENV='" + distro + "'\n"
             + "export TMPDIR='/tmp'\n"
             + "if [ -d '/opt/termux-studio/bin' ]; then\n"
@@ -322,8 +322,14 @@ public final class StudioEnvironmentBridge {
             .replace("\r\n", "\n")
             .replace("\r", "\n");
         // Make shebang and TMPDIR portable across Termux, Debian, Ubuntu, and Alpine
-        if (text.startsWith("#!/data/data/com.termux/files/usr/bin/bash")) {
+        String bashShebang = "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash";
+        String shShebang = "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/sh";
+        if (text.startsWith(bashShebang)) {
+            text = "#!/usr/bin/env bash" + text.substring(bashShebang.length());
+        } else if (text.startsWith("#!/data/data/com.termux/files/usr/bin/bash")) {
             text = "#!/usr/bin/env bash" + text.substring("#!/data/data/com.termux/files/usr/bin/bash".length());
+        } else if (text.startsWith(shShebang)) {
+            text = "#!/bin/sh" + text.substring(shShebang.length());
         } else if (text.startsWith("#!/data/data/com.termux/files/usr/bin/sh")) {
             text = "#!/bin/sh" + text.substring("#!/data/data/com.termux/files/usr/bin/sh".length());
         }

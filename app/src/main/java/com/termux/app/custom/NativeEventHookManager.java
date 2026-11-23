@@ -115,7 +115,7 @@ public final class NativeEventHookManager {
             return t;
         });
 
-        installSampleHooks();
+        mExecutor.execute(this::installSampleHooks);
 
         try {
             IntentFilter filter = new IntentFilter();

@@ -1,6 +1,6 @@
 # Termux Studio 🚀
 
-**Termux Studio** (`com.termux.studio`) is an advanced, modern adaptation of the open-source **[Termux](https://github.com/termux/termux-app)** Android terminal emulator and Linux environment.
+**Termux Studio** (`com.termux`) is an advanced, modern adaptation of the open-source **[Termux](https://github.com/termux/termux-app)** Android terminal emulator and Linux environment.
 
 ---
 
@@ -20,7 +20,7 @@ This repository has been **vibecoded** — architected, enhanced, and refactored
 
 ## ✨ Features & Enhancements
 
-* 🔄 **Side-by-Side Co-existence (`com.termux.studio`):** Re-packaged under the package ID `com.termux.studio` so it installs cleanly alongside official Termux without signature or installation conflicts.
+* 📦 **Official Termux Bootstrap & Repo Compatibility (`com.termux`):** Uses the standard `com.termux` package ID for full compatibility with official Termux bootstraps and APT repositories (`pkg`, `tur-repo`, `x11-repo`, `root-repo`, `glibc-repo`).
 * 🖥️ **Built-in Termux:X11 / Lorie Engine:** Includes embedded X11 GUI rendering support (`:lorie`), enabling Linux desktop environments (XFCE, LXDE, etc.) directly within the app.
 * ⚡ **Native Shizuku & Wireless ADB (`rish`):** Embedded privileged shell support via Shizuku auto-bootstrapping and Wireless ADB pairing without requiring root access.
 * 🎨 **Enhanced Studio UI & Custom Themes:** Redesigned drawer navigation, charcoal dark theme, live status badges (ADB, Shizuku, VPN, WiFi), and customizable extra keys.
@@ -36,7 +36,7 @@ This repository has been **vibecoded** — architected, enhanced, and refactored
 Download the latest release binary from the [GitHub Releases](https://github.com/jeethnx/termux-studio/releases) page:
 
 * **File:** `termux-studio-v0.119.0-universal-debug.apk`
-* **Package ID:** `com.termux.studio`
+* **Package ID:** `com.termux`
 
 Simply download and install the APK on your Android device (Android 7.0+).
 
@@ -55,8 +55,8 @@ cd termux-studio
 ./gradlew app:assembleDebug
 ```
 
-The compiled APK will be output to:
-`app/build/outputs/apk/debug/termux-studio-v0.119.0-universal-debug.apk`
+The compiled universal APK will be output to:
+`app/build/outputs/apk/debug/termux-app_apt-android-7-debug_universal.apk`
 
 ---
 

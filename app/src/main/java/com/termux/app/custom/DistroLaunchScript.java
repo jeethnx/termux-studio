@@ -41,9 +41,9 @@ public final class DistroLaunchScript {
             File script = new File(binDir, SCRIPT_NAME);
 
             String bootScript =
-                "#!/data/data/com.termux/files/usr/bin/bash\n" +
-                "export PREFIX=\"/data/data/com.termux/files/usr\"\n" +
-                "export HOME=\"/data/data/com.termux/files/home\"\n" +
+                "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
+                "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
+                "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
                 "export PATH=\"$PREFIX/bin:$PATH\"\n" +
                 "export LD_LIBRARY_PATH=\"$PREFIX/lib\"\n" +
                 "export DEBIAN_FRONTEND=noninteractive\n" +
