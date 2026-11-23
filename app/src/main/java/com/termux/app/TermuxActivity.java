@@ -388,6 +388,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             if (overlay != null) overlay.setVisibility(View.GONE);
             if (mNativeUpgradeController != null) {
                 mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT_SETUP);
             }
         });
     }
@@ -409,12 +410,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     /**
      * Opens a single new terminal session registered with {@link TermuxService} that runs
-     * {@code studio-distro-boot DISTRO USER login|create}: it installs the distro on first use (with live
-     * progress) and then drops straight into the distro shell.
+     * {@code studio-distro-boot DISTRO USER login|create} and drops straight into the distro shell.
+     * Keeps {@link com.termux.app.custom.StudioLoadingOverlay#REASON_PROOT} visible until the new
+     * session renders its first prompt (with a 4s safety fallback).
      */
     public boolean startDistroSession(@NonNull String distro, @NonNull String user, boolean createUser) {
-        hideTerminalStatusOverlay();
         if (mTermuxService == null || mTermuxTerminalSessionActivityClient == null) {
+            hideTerminalStatusOverlay();
             showToast("Terminal service is not ready yet, please try again.", false);
             return false;
         }
@@ -426,12 +428,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             mTermuxService.createTermuxSession(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", args, null,
                 TermuxConstants.TERMUX_HOME_DIR_PATH, false, distro.toUpperCase(java.util.Locale.ROOT));
         if (termuxSession == null) {
+            hideTerminalStatusOverlay();
             showToast("Failed to start the " + distro + " session.", true);
             return false;
         }
         StudioPrefsManager.sLastDistroLaunchMs = android.os.SystemClock.elapsedRealtime();
         mTermuxTerminalSessionActivityClient.setCurrentSession(termuxSession.getTerminalSession());
         if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
+        // Safety fallback so REASON_PROOT can never get stuck even if the shell starts silently.
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (mNativeUpgradeController != null) {
+                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+            }
+        }, 4000L);
         return true;
     }
 

@@ -42,6 +42,7 @@ public final class StudioLoadingOverlay {
     public static final String REASON_BOOT = "boot";
     public static final String REASON_BOOTSTRAP = "bootstrap";
     public static final String REASON_PROOT = "proot";
+    public static final String REASON_PROOT_SETUP = "proot_setup";
     public static final String REASON_REMOTE = "remote";
     public static final String REASON_X11 = "x11";
     public static final String REASON_PERMISSIONS = "permissions";

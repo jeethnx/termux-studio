@@ -97,9 +97,14 @@ public final class StudioAiPanelController {
     private boolean mRequestInFlight = false;
     private @Nullable String mLastHudResponse = null;
 
-    // Interactive drawer-style drag/animation state for side-by-side split sidebar (0f = closed, 1f = open)
+    // Interactive drawer-style drag/animation state for side-by-side / full-screen AI panel
+    // (0f = closed, 1f = half-screen split sidebar, 2f = full screen)
+    private static final float PROGRESS_CLOSED = 0f;
+    private static final float PROGRESS_HALF = 1f;
+    private static final float PROGRESS_FULL = 2f;
     private float mSidebarProgress = 0f;
     private float mDragStartProgress = 0f;
+    private int mDragStartWidthPx = 0;
     @Nullable private ValueAnimator mSidebarAnimator;
 
     // Split & overlay host containers from activity_termux.xml
@@ -246,17 +251,41 @@ public final class StudioAiPanelController {
     }
 
     /* ------------------------------------------------------------------------------------ */
-    /* Drawer-Like Interactive Finger-Tracking Slide for Side-by-Side Split Sidebar         */
+    /* Drawer-Like Interactive Finger-Tracking Slide (Closed <-> Half Screen <-> Full)      */
     /* ------------------------------------------------------------------------------------ */
 
-    private int getSidebarTargetWidth() {
-        int containerW = (mSplitContainer != null && mSplitContainer.getWidth() > 0)
+    private int getContainerWidth() {
+        return (mSplitContainer != null && mSplitContainer.getWidth() > 0)
             ? mSplitContainer.getWidth()
             : mActivity.getResources().getDisplayMetrics().widthPixels;
+    }
+
+    private int getSidebarTargetWidth() {
+        int containerW = getContainerWidth();
         int proportional = Math.round(containerW * 0.48f);
         int minW = dp(248);
         int maxW = Math.max(minW, Math.min(dp(340), Math.round(containerW * 0.68f)));
         return Math.max(minW, Math.min(maxW, proportional));
+    }
+
+    private int widthForProgress(float p) {
+        int halfW = getSidebarTargetWidth();
+        int fullW = Math.max(halfW, getContainerWidth());
+        if (p <= PROGRESS_HALF) {
+            return Math.round(halfW * Math.max(PROGRESS_CLOSED, p));
+        }
+        float t = Math.min(1f, p - PROGRESS_HALF);
+        return Math.round(halfW + (fullW - halfW) * t);
+    }
+
+    private float progressForWidth(int widthPx) {
+        int halfW = Math.max(1, getSidebarTargetWidth());
+        int fullW = Math.max(halfW + 1, getContainerWidth());
+        int clamped = Math.max(0, Math.min(fullW, widthPx));
+        if (clamped <= halfW) {
+            return clamped / (float) halfW;
+        }
+        return PROGRESS_HALF + (clamped - halfW) / (float) (fullW - halfW);
     }
 
     private void cancelSidebarAnimator() {
@@ -266,57 +295,101 @@ public final class StudioAiPanelController {
         }
     }
 
-    /** Returns true if the given raw screen coordinate lies within the open AI sidebar pane. */
+    /**
+     * Returns true if the given raw screen coordinate lies within the open AI sidebar (including
+     * the split divider grab zone) or full-screen AI panel, excluding the text input field so
+     * horizontal text scrolling inside the input box is preserved.
+     */
     public boolean isPointInsideSidebar(float rawX, float rawY) {
-        if (mMode != Mode.SIDEBAR || mSidebarHost == null || mSidebarHost.getVisibility() != View.VISIBLE) {
+        View activeHost;
+        int leftGrabSlopPx;
+        if (mMode == Mode.SIDEBAR && mSidebarHost != null && mSidebarHost.getVisibility() == View.VISIBLE) {
+            activeHost = mSidebarHost;
+            leftGrabSlopPx = dp(24);
+        } else if (mMode == Mode.FULLVIEW && mFullViewHost != null && mFullViewHost.getVisibility() == View.VISIBLE) {
+            activeHost = mFullViewHost;
+            leftGrabSlopPx = 0;
+        } else {
             return false;
         }
+
+        if (mChatInput != null && mChatInput.getVisibility() == View.VISIBLE && mChatInput.getWidth() > 0) {
+            int[] inLoc = new int[2];
+            mChatInput.getLocationOnScreen(inLoc);
+            if (rawX >= inLoc[0] && rawX <= inLoc[0] + mChatInput.getWidth()
+                && rawY >= inLoc[1] && rawY <= inLoc[1] + mChatInput.getHeight()) {
+                return false;
+            }
+        }
+
         int[] loc = new int[2];
-        mSidebarHost.getLocationOnScreen(loc);
-        return rawX >= loc[0] - dp(12) && rawX <= loc[0] + mSidebarHost.getWidth()
-            && rawY >= loc[1] && rawY <= loc[1] + mSidebarHost.getHeight();
+        activeHost.getLocationOnScreen(loc);
+        return rawX >= loc[0] - leftGrabSlopPx && rawX <= loc[0] + activeHost.getWidth()
+            && rawY >= loc[1] && rawY <= loc[1] + activeHost.getHeight();
     }
 
-    /** Begins an interactive finger-tracking open or close drag on the side-by-side AI sidebar. */
+    /** Begins an interactive finger-tracking drag across Closed <-> Half Screen <-> Full Screen. */
     public void beginInteractiveSidebarDrag() {
         if (!StudioAiConfig.isAiUiAvailable(mActivity) || mSidebarHost == null) return;
         cancelSidebarAnimator();
+        if (mMode == Mode.FULLVIEW) {
+            mSidebarProgress = PROGRESS_FULL;
+        }
         mDragStartProgress = mSidebarProgress;
-        if (mFullViewHost != null) mFullViewHost.setVisibility(View.GONE);
+        mDragStartWidthPx = widthForProgress(mSidebarProgress);
         if (mHudHost != null) mHudHost.setVisibility(View.GONE);
         mMode = Mode.SIDEBAR;
         attachChatPanelToSidebarHost();
         refreshHeaderLabels();
-        if (mSplitDivider != null) mSplitDivider.setVisibility(View.VISIBLE);
         mSidebarHost.setVisibility(View.VISIBLE);
         applySidebarProgress(Math.max(mSidebarProgress, 0.01f));
+        if (mFullViewHost != null) mFullViewHost.setVisibility(View.GONE);
     }
 
-    /** Updates the side-by-side AI sidebar width live as the user drags left (open) or right (close). */
+    /** Updates the AI panel width 1:1 with the user's finger from 0px up to full screen width. */
     public void updateInteractiveSidebarDrag(float deltaX) {
         if (mSidebarHost == null) return;
-        int targetW = Math.max(1, getSidebarTargetWidth());
-        float nextProgress = mDragStartProgress + (-deltaX / (float) targetW);
-        applySidebarProgress(nextProgress);
+        int nextW = mDragStartWidthPx + Math.round(-deltaX);
+        applySidebarProgress(progressForWidth(nextW));
     }
 
-    /** Settles the side-by-side AI sidebar open or closed based on drag progress & fling velocity. */
+    /** Settles the AI panel to Closed, Half Screen, or Full Screen based on progress & fling velocity. */
     public void finishInteractiveSidebarDrag(float velocityX) {
-        boolean shouldOpen;
-        if (Math.abs(velocityX) >= 320f) {
-            shouldOpen = velocityX < 0f;
+        float target;
+        if (velocityX <= -350f) {
+            // Fling left (open / expand)
+            if (mDragStartProgress < 0.5f) {
+                target = (mSidebarProgress >= 1.25f || (mSidebarProgress >= 0.85f && velocityX <= -2200f))
+                    ? PROGRESS_FULL : PROGRESS_HALF;
+            } else {
+                target = PROGRESS_FULL;
+            }
+        } else if (velocityX >= 350f) {
+            // Fling right (shrink / close)
+            if (mDragStartProgress > 1.5f) {
+                target = (mSidebarProgress <= 0.75f || (mSidebarProgress <= 1.15f && velocityX >= 2200f))
+                    ? PROGRESS_CLOSED : PROGRESS_HALF;
+            } else {
+                target = PROGRESS_CLOSED;
+            }
         } else {
-            shouldOpen = mSidebarProgress >= 0.30f;
+            // Slow release: snap to nearest of Closed / Half Screen / Full Screen
+            if (mSidebarProgress >= 1.45f) {
+                target = PROGRESS_FULL;
+            } else if (mSidebarProgress >= 0.35f) {
+                target = PROGRESS_HALF;
+            } else {
+                target = PROGRESS_CLOSED;
+            }
         }
-        animateSidebarTo(shouldOpen);
+        animateSidebarToProgress(target);
     }
 
     private void applySidebarProgress(float rawProgress) {
         if (mSidebarHost == null) return;
-        float p = Math.max(0f, Math.min(1f, rawProgress));
+        float p = Math.max(PROGRESS_CLOSED, Math.min(PROGRESS_FULL, rawProgress));
         mSidebarProgress = p;
-        int targetW = getSidebarTargetWidth();
-        int curW = Math.round(targetW * p);
+        int curW = widthForProgress(p);
 
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) mSidebarHost.getLayoutParams();
         if (lp == null) {
@@ -326,32 +399,54 @@ public final class StudioAiPanelController {
             lp.weight = 0f;
         }
         mSidebarHost.setLayoutParams(lp);
-        mSidebarHost.setAlpha(0.25f + 0.75f * p);
-        if (mChatPanelRoot != null) {
-            mChatPanelRoot.setTranslationX((1f - p) * dp(24));
-        }
-        if (mSplitDivider != null) {
-            mSplitDivider.setAlpha(p);
+
+        if (p <= PROGRESS_HALF) {
+            mSidebarHost.setAlpha(0.25f + 0.75f * p);
+            if (mChatPanelRoot != null) {
+                mChatPanelRoot.setTranslationX((1f - p) * dp(24));
+                mChatPanelRoot.setBackgroundColor(mSidebarTransparent ? 0x99121417 : 0xFF121417);
+            }
+            if (mSplitDivider != null) {
+                mSplitDivider.setVisibility(p > 0.01f ? View.VISIBLE : View.GONE);
+                mSplitDivider.setAlpha(p);
+            }
+        } else {
+            float t = p - PROGRESS_HALF;
+            mSidebarHost.setAlpha(1f);
+            if (mChatPanelRoot != null) {
+                mChatPanelRoot.setTranslationX(0f);
+                int sideAlpha = mSidebarTransparent ? 0x99 : 0xFF;
+                int fullAlpha = mFullViewTransparent ? 0xCC : 0xFF;
+                int blendedAlpha = Math.round(sideAlpha + (fullAlpha - sideAlpha) * t);
+                mChatPanelRoot.setBackgroundColor((blendedAlpha << 24) | 0x00121417);
+            }
+            if (mSplitDivider != null) {
+                if (p >= 1.98f) {
+                    mSplitDivider.setVisibility(View.GONE);
+                } else {
+                    mSplitDivider.setVisibility(View.VISIBLE);
+                    mSplitDivider.setAlpha(1f - t);
+                }
+            }
         }
     }
 
-    private void animateSidebarTo(boolean open) {
+    private void animateSidebarToProgress(float targetProgress) {
         if (mSidebarHost == null) return;
         cancelSidebarAnimator();
         float start = mSidebarProgress;
-        float end = open ? 1f : 0f;
+        float end = Math.max(PROGRESS_CLOSED, Math.min(PROGRESS_FULL, targetProgress));
 
-        if (open) {
-            mMode = Mode.SIDEBAR;
+        if (end > PROGRESS_CLOSED) {
             if (mFullViewHost != null) mFullViewHost.setVisibility(View.GONE);
             if (mHudHost != null) mHudHost.setVisibility(View.GONE);
+            mMode = Mode.SIDEBAR;
             attachChatPanelToSidebarHost();
             refreshHeaderLabels();
-            if (mSplitDivider != null) mSplitDivider.setVisibility(View.VISIBLE);
             mSidebarHost.setVisibility(View.VISIBLE);
         }
 
-        long duration = (long) Math.max(130f, Math.min(240f, Math.abs(end - start) * 240f));
+        long duration = (long) Math.max(130f, Math.min(260f, Math.abs(end - start) * 230f));
         mSidebarAnimator = ValueAnimator.ofFloat(start, end);
         mSidebarAnimator.setDuration(duration);
         mSidebarAnimator.setInterpolator(new DecelerateInterpolator(1.6f));
@@ -368,12 +463,16 @@ public final class StudioAiPanelController {
             public void onAnimationEnd(Animator animation) {
                 mSidebarAnimator = null;
                 if (cancelled) return;
-                if (open) {
-                    applySidebarProgress(1f);
+                if (end >= 1.99f) {
+                    enterFullViewImmediate();
+                } else if (end >= 0.5f) {
+                    applySidebarProgress(PROGRESS_HALF);
                     mMode = Mode.SIDEBAR;
+                    applyChatSurfaceStyle();
+                    refreshHeaderLabels();
                     scrollChatToBottom();
                 } else {
-                    applySidebarProgress(0f);
+                    applySidebarProgress(PROGRESS_CLOSED);
                     if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
                     mSidebarHost.setVisibility(View.GONE);
                     if (mMode == Mode.SIDEBAR) {
@@ -386,6 +485,27 @@ public final class StudioAiPanelController {
             }
         });
         mSidebarAnimator.start();
+    }
+
+    private void enterFullViewImmediate() {
+        if (mFullViewHost == null || mSidebarHost == null) return;
+        mSidebarProgress = PROGRESS_FULL;
+        if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
+        mSidebarHost.setVisibility(View.GONE);
+        if (mHudHost != null) mHudHost.setVisibility(View.GONE);
+        mMode = Mode.FULLVIEW;
+        if (mChatPanelRoot != null && mChatPanelRoot.getParent() instanceof ViewGroup) {
+            ((ViewGroup) mChatPanelRoot.getParent()).removeView(mChatPanelRoot);
+        }
+        mFullViewHost.setVisibility(View.VISIBLE);
+        if (mChatPanelRoot != null) {
+            mChatPanelRoot.setTranslationX(0f);
+            mFullViewHost.addView(mChatPanelRoot, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        applyChatSurfaceStyle();
+        refreshHeaderLabels();
+        scrollChatToBottom();
     }
 
     /* ------------------------------------------------------------------------------------ */
@@ -554,12 +674,24 @@ public final class StudioAiPanelController {
 
         switch (newMode) {
             case CLOSED:
-                mFullViewHost.setVisibility(View.GONE);
                 mHudHost.setVisibility(View.GONE);
-                if (mSidebarProgress > 0.01f || mSidebarHost.getVisibility() == View.VISIBLE) {
-                    animateSidebarTo(false);
+                if (mMode == Mode.FULLVIEW) {
+                    cancelSidebarAnimator();
+                    mFullViewHost.setVisibility(View.GONE);
+                    mSidebarProgress = PROGRESS_CLOSED;
+                    mMode = Mode.CLOSED;
+                    if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
+                    mSidebarHost.setVisibility(View.GONE);
+                    hideKeyboard();
+                    if (mActivity.getTerminalView() != null) mActivity.getTerminalView().requestFocus();
+                    if (mOnStateChanged != null) mOnStateChanged.run();
+                } else if (mSidebarProgress > 0.01f || mSidebarHost.getVisibility() == View.VISIBLE) {
+                    mFullViewHost.setVisibility(View.GONE);
+                    animateSidebarToProgress(PROGRESS_CLOSED);
                 } else {
                     cancelSidebarAnimator();
+                    mFullViewHost.setVisibility(View.GONE);
+                    mSidebarProgress = PROGRESS_CLOSED;
                     mMode = Mode.CLOSED;
                     if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
                     mSidebarHost.setVisibility(View.GONE);
@@ -570,38 +702,32 @@ public final class StudioAiPanelController {
                 return;
 
             case SIDEBAR:
-                // Slides in smoothly side-by-side so the terminal dynamically adapts & stays live
-                mFullViewHost.setVisibility(View.GONE);
+                // Slides smoothly to half screen from either Closed or Full-View
+                if (mMode == Mode.FULLVIEW) {
+                    mSidebarProgress = PROGRESS_FULL;
+                    attachChatPanelToSidebarHost();
+                    mSidebarHost.setVisibility(View.VISIBLE);
+                    applySidebarProgress(PROGRESS_FULL);
+                    mFullViewHost.setVisibility(View.GONE);
+                }
                 mHudHost.setVisibility(View.GONE);
-                animateSidebarTo(true);
+                animateSidebarToProgress(PROGRESS_HALF);
                 return;
 
             case FULLVIEW:
-                // Full-View blends into a solidified interface by default (user can click transparency symbol anytime!)
-                cancelSidebarAnimator();
-                applySidebarProgress(0f);
-                if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
-                mSidebarHost.setVisibility(View.GONE);
+                // Smoothly expands to full screen if already open in SIDEBAR, otherwise opens directly
                 mFullViewTransparent = false;
-                mMode = Mode.FULLVIEW;
-                if (mChatPanelRoot != null && mChatPanelRoot.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) mChatPanelRoot.getParent()).removeView(mChatPanelRoot);
+                if (mMode == Mode.SIDEBAR && mSidebarProgress > 0.01f) {
+                    animateSidebarToProgress(PROGRESS_FULL);
+                    return;
                 }
-                mHudHost.setVisibility(View.GONE);
-                mFullViewHost.setVisibility(View.VISIBLE);
-                if (mChatPanelRoot != null) {
-                    mChatPanelRoot.setTranslationX(0f);
-                    mFullViewHost.addView(mChatPanelRoot, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                }
-                applyChatSurfaceStyle();
-                refreshHeaderLabels();
-                scrollChatToBottom();
+                cancelSidebarAnimator();
+                enterFullViewImmediate();
                 break;
 
             case HUD:
                 cancelSidebarAnimator();
-                applySidebarProgress(0f);
+                applySidebarProgress(PROGRESS_CLOSED);
                 if (mSplitDivider != null) mSplitDivider.setVisibility(View.GONE);
                 mSidebarHost.setVisibility(View.GONE);
                 mFullViewHost.setVisibility(View.GONE);
@@ -1571,7 +1697,7 @@ public final class StudioAiPanelController {
         activity.runOnUiThread(() -> StudioDialogs.show(activity, StudioDialogs.builder(activity)
             .setTitle("Activate " + aiName + " AI Module?")
             .setMessage("Activate the built-in " + aiName + " AI suite (no installation required):\n\n"
-                + "• Swipe in from the right side to summon the " + aiName + " drawer, swipe right or tap outside to dismiss\n"
+                + "• Swipe in from the right side to drag the " + aiName + " panel to half screen or full screen; swipe right to resize or dismiss\n"
                 + "• Swipe down from the bottom of the header for the transparent HUD\n"
                 + "• Connect Cloud AI modules or load local LLama GGUF models\n"
                 + "• Customize your AI assistant name & system prompt")

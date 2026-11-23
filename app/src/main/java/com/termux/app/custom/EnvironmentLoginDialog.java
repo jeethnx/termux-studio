@@ -24,6 +24,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -31,20 +32,23 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Environment (PRoot distro) login chooser.
  *
- * <p>The chooser is shown immediately (only cheap file checks run, off the UI thread). The selected
- * login is then started as a single, properly registered terminal session running
- * {@code studio-distro-boot DISTRO USER login|create}, which installs the distro on first use with
- * live progress in the terminal and then drops straight into the distro shell.</p>
+ * <p>The chooser appears immediately (only cheap file checks run off the UI thread). Once the user
+ * picks a login or creates a user, the themed {@link StudioLoadingOverlay} covers the terminal while
+ * any needed package/distro installation and user creation run silently in the background (nothing
+ * is dumped into the terminal). When setup finishes, a single {@code TermuxService}-registered
+ * session opens and drops cleanly into the chosen distro environment.</p>
  */
 public final class EnvironmentLoginDialog {
 
     private static final String LOG_TAG = "EnvironmentLoginDialog";
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean sSetupInProgress = new AtomicBoolean(false);
 
     @Nullable private static WeakReference<Dialog> sShowingDialog;
 
@@ -53,11 +57,15 @@ public final class EnvironmentLoginDialog {
     public static void show(@NonNull Activity activity, @NonNull String distro, @NonNull Runnable onLoginSelected) {
         if (isGone(activity)) return;
         final String id = distro.trim().toLowerCase(Locale.ROOT);
-        hideOverlay(activity);
         if (!StudioPrefsManager.isSupportedDistro(id)) {
             Logger.logWarn(LOG_TAG, "Unsupported environment: " + distro);
             return;
         }
+        if (sSetupInProgress.get()) {
+            StudioLoadingOverlay.showGlobal(activity, StudioLoadingOverlay.REASON_PROOT_SETUP);
+            return;
+        }
+        hideOverlay(activity);
         Dialog existing = sShowingDialog != null ? sShowingDialog.get() : null;
         if (existing != null && existing.isShowing()) return;
 
@@ -91,7 +99,7 @@ public final class EnvironmentLoginDialog {
 
         if (!installed) {
             TextView note = new TextView(activity);
-            note.setText(prettyName(distro) + " is not installed yet. It will be downloaded and set up in a new session (progress is shown in the terminal).");
+            note.setText(prettyName(distro) + " is not installed yet. It will be downloaded and set up in the background before opening your session.");
             note.setPadding(0, 0, 0, 16);
             layout.addView(note);
         }
@@ -180,30 +188,68 @@ public final class EnvironmentLoginDialog {
     }
 
     /**
-     * Opens ONE new terminal session (registered with TermuxService) that runs the launcher script and
-     * ends up inside the distro shell as {@code user}.
+     * Runs any required distro download/install and user creation silently behind the global loading
+     * overlay (never dumping output to the terminal), then opens ONE TermuxService-registered session
+     * that drops directly into the chosen distro shell.
      */
     private static void launchUserSession(@NonNull Activity activity, @NonNull String distro, @NonNull String user,
                                           boolean createUser, @Nullable String password) {
         if (isGone(activity)) return;
         if (!(activity instanceof TermuxActivity)) return;
         final TermuxActivity ta = (TermuxActivity) activity;
-        StudioPrefsManager.getSharedPreferences(activity).edit().putString("active_distro_name", distro).apply();
-        final Context appContext = activity.getApplicationContext();
+        if (!sSetupInProgress.compareAndSet(false, true)) {
+            StudioLoadingOverlay.showGlobal(ta, StudioLoadingOverlay.REASON_PROOT_SETUP);
+            return;
+        }
+
+        StudioPrefsManager.getSharedPreferences(ta).edit().putString("active_distro_name", distro).apply();
+        StudioLoadingOverlay.showGlobal(ta, StudioLoadingOverlay.REASON_PROOT_SETUP);
+        final Context appContext = ta.getApplicationContext();
 
         EXECUTOR.execute(() -> {
-            boolean scriptReady = DistroLaunchScript.write(appContext) != null;
-            // OSC 133, Protective Proxy, Command Auto-Correct, and Termux:API/rish/hint shims inside the distro.
-            StudioEnvironmentBridge.prepareDistroEnvironment(appContext, distro);
-            if (createUser && password != null) writePasswordFile(distro, user, password);
+            String errorMsg = null;
+            try {
+                File dpkgBin = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg");
+                if (!dpkgBin.exists()) {
+                    errorMsg = "Termux environment is still being set up. Try again shortly.";
+                } else {
+                    if (!isInstalled(distro)) {
+                        errorMsg = installDistroSilently(distro);
+                    }
+                    if (errorMsg == null) {
+                        // Prepare OSC 133, Protective Proxy, Auto-Correct, and bridge shims now that rootfs exists.
+                        StudioEnvironmentBridge.prepareDistroEnvironment(appContext, distro);
+                    }
+                    if (errorMsg == null && createUser && !"root".equals(user)) {
+                        errorMsg = createUserSilently(distro, user, password);
+                    }
+                    if (errorMsg == null && DistroLaunchScript.write(appContext) == null) {
+                        errorMsg = "Failed to prepare distro launch script.";
+                    }
+                }
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Background distro setup error: " + t.getMessage());
+                errorMsg = "Setup failed: " + t.getMessage();
+            } finally {
+                sSetupInProgress.set(false);
+            }
+
+            final String finalError = errorMsg;
             MAIN.post(() -> {
                 if (isGone(ta)) return;
-                if (!scriptReady) {
-                    ta.hideTerminalStatusOverlay();
-                    Toast.makeText(ta, "Termux environment is still being set up, try again shortly.", Toast.LENGTH_LONG).show();
+                if (finalError != null) {
+                    StudioLoadingOverlay.hideGlobal(ta, StudioLoadingOverlay.REASON_PROOT_SETUP);
+                    StudioLoadingOverlay.hideGlobal(ta, StudioLoadingOverlay.REASON_PROOT);
+                    showSetupErrorDialog(ta, distro, finalError);
                     return;
                 }
-                ta.startDistroSession(distro, user, createUser);
+                // Hand off cleanly from REASON_PROOT_SETUP to REASON_PROOT with zero flicker so the
+                // loading overlay stays up until the new distro shell renders its prompt.
+                StudioLoadingOverlay.showGlobal(ta, StudioLoadingOverlay.REASON_PROOT);
+                StudioLoadingOverlay.hideGlobal(ta, StudioLoadingOverlay.REASON_PROOT_SETUP);
+                if (!ta.startDistroSession(distro, user, false)) {
+                    StudioLoadingOverlay.hideGlobal(ta, StudioLoadingOverlay.REASON_PROOT);
+                }
             });
         });
     }
@@ -212,19 +258,152 @@ public final class EnvironmentLoginDialog {
         launchUserSession(activity, distro.toLowerCase(Locale.ROOT), user, false, null);
     }
 
-    private static void writePasswordFile(@NonNull String distro, @NonNull String user, @NonNull String password) {
-        File file = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, DistroLaunchScript.NEW_PASSWORD_FILE_PREFIX + distro);
-        try {
-            File dir = file.getParentFile();
-            if (dir != null && !dir.isDirectory()) //noinspection ResultOfMethodCallIgnored
-                dir.mkdirs();
-            try (FileOutputStream fos = new FileOutputStream(file, false)) {
-                fos.write((user + ":" + password + "\n").getBytes(StandardCharsets.UTF_8));
+    @Nullable
+    private static String installDistroSilently(@NonNull String distro) {
+        File logFile = getSetupLogFile();
+        String setupCmd =
+            "unset LD_PRELOAD; "
+            + "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\" "
+            + "HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\" "
+            + "TMPDIR=\"$PREFIX/tmp\" "
+            + "PATH=\"$PREFIX/bin:/system/bin:$PATH\" "
+            + "DEBIAN_FRONTEND=noninteractive "
+            + "PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
+            + "mkdir -p \"$PROOT_TMP_DIR\"; "
+            + "PD=\"$PREFIX/bin/proot-distro\"; "
+            + "PD_DIR=\"$PREFIX/var/lib/proot-distro\"; "
+            + "dpkg --configure -a >/dev/null 2>&1 || true; "
+            + "if [ ! -x \"$PD\" ] || [ ! -x \"$PREFIX/bin/proot\" ]; then "
+            + "  apt-get update -y --allow-releaseinfo-change || true; "
+            + "  apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold proot proot-distro || exit 1; "
+            + "fi; "
+            + "if [ -d \"$PD_DIR/containers/" + distro + "\" ] || [ -d \"$PD_DIR/installed-rootfs/" + distro + "\" ]; then "
+            + "  \"$PD\" remove \"" + distro + "\" >/dev/null 2>&1 || true; "
+            + "  chmod -R u+rwx \"$PD_DIR/containers/" + distro + "\" \"$PD_DIR/installed-rootfs/" + distro + "\" 2>/dev/null || true; "
+            + "  rm -rf \"$PD_DIR/containers/" + distro + "\" \"$PD_DIR/installed-rootfs/" + distro + "\"; "
+            + "fi; "
+            + "\"$PD\" install \"" + distro + "\"";
+
+        int rc = runBashCommand(setupCmd, logFile, null);
+        if (isInstalled(distro)) return null;
+        String tail = readLogTail(logFile, 8);
+        return "Could not install " + prettyName(distro) + " (exit code " + rc + ")."
+            + (tail.isEmpty() ? "" : "\n\n" + tail);
+    }
+
+    @Nullable
+    private static String createUserSilently(@NonNull String distro, @NonNull String user, @Nullable String password) {
+        File logFile = getSetupLogFile();
+        if (!userExistsInRootfs(distro, user)) {
+            String createCmd;
+            if ("alpine".equals(distro)) {
+                createCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
+                    + "\"$PREFIX/bin/proot-distro\" login alpine -- adduser -D -s /bin/sh " + user
+                    + " && \"$PREFIX/bin/proot-distro\" login alpine -- addgroup " + user + " wheel";
+            } else {
+                createCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
+                    + "\"$PREFIX/bin/proot-distro\" login " + distro + " -- useradd -m -s /bin/bash " + user
+                    + " && (\"$PREFIX/bin/proot-distro\" login " + distro + " -- usermod -aG sudo " + user + " || true)";
             }
-            try { android.system.Os.chmod(file.getAbsolutePath(), 0600); } catch (Throwable ignored) {}
-        } catch (Throwable t) {
-            Logger.logWarn(LOG_TAG, "Failed writing password file: " + t.getMessage());
+            int rc = runBashCommand(createCmd, logFile, null);
+            if (rc != 0 && !userExistsInRootfs(distro, user)) {
+                String tail = readLogTail(logFile, 8);
+                return "Could not create user '" + user + "' in " + prettyName(distro) + " (exit code " + rc + ")."
+                    + (tail.isEmpty() ? "" : "\n\n" + tail);
+            }
         }
+        if (password != null && !password.isEmpty()) {
+            String passCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
+                + "\"$PREFIX/bin/proot-distro\" login " + distro + " -- chpasswd";
+            runBashCommand(passCmd, logFile, user + ":" + password + "\n");
+        }
+        return null;
+    }
+
+    private static int runBashCommand(@NonNull String script, @NonNull File logFile, @Nullable String stdinText) {
+        try {
+            File logDir = logFile.getParentFile();
+            if (logDir != null && !logDir.exists()) //noinspection ResultOfMethodCallIgnored
+                logDir.mkdirs();
+
+            ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", script);
+            pb.environment().remove("LD_PRELOAD");
+            pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
+            pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+            pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+            pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":/system/bin:/system/xbin");
+            pb.environment().put("PROOT_NO_SECCOMP", "1");
+            pb.environment().put("PROOT_TMP_DIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+            pb.redirectErrorStream(true);
+
+            Process p = pb.start();
+            try (OutputStream os = p.getOutputStream()) {
+                if (stdinText != null) {
+                    os.write(stdinText.getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                }
+            } catch (Throwable ignored) {}
+            try (java.io.InputStream is = p.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(logFile, false)) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+            } catch (Throwable ignored) {}
+            return p.waitFor();
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "runBashCommand failed: " + t.getMessage());
+            return -1;
+        }
+    }
+
+    private static boolean userExistsInRootfs(@NonNull String distro, @NonNull String user) {
+        File rootfs = StudioEnvironmentBridge.findDistroRootfs(distro);
+        if (rootfs == null) return false;
+        File passwd = new File(rootfs, "etc/passwd");
+        if (!passwd.isFile()) return false;
+        String prefix = user + ":";
+        try (BufferedReader br = new BufferedReader(new FileReader(passwd))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith(prefix)) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    @NonNull
+    private static File getSetupLogFile() {
+        return new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, "env_setup.log");
+    }
+
+    @NonNull
+    private static String readLogTail(@NonNull File file, int maxLines) {
+        if (!file.isFile()) return "";
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String trimmed = line.trim();
+                if (!trimmed.isEmpty()) lines.add(trimmed);
+            }
+        } catch (Throwable ignored) {}
+        int start = Math.max(0, lines.size() - maxLines);
+        StringBuilder sb = new StringBuilder();
+        for (int i = start; i < lines.size(); i++) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(lines.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static void showSetupErrorDialog(@NonNull Activity activity, @NonNull String distro, @NonNull String message) {
+        MaterialAlertDialogBuilder builder = StudioDialogHelper.newThemedBuilder(activity);
+        builder.setTitle(prettyName(distro) + " Setup Failed")
+            .setMessage(message)
+            .setPositiveButton("OK", null);
+        StudioDialogHelper.showThemedDialog(builder);
     }
 
     private static void saveUserPref(@NonNull Context context, String distro, String user) {

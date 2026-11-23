@@ -572,9 +572,11 @@ public class NativeUpgradeController {
                 if (y >= tbLoc[1]) aboveToolbar = false;
             }
             if (aiActivated && aboveToolbar && mAiPanelController != null) {
+                StudioAiPanelController.Mode aiMode = mAiPanelController.getMode();
                 if (!mAiPanelController.isOpen() && x >= screenW - rightEdgeSlopPx) {
                     mTrackingRightEdgeSwipe = true;
-                } else if (mAiPanelController.getMode() == StudioAiPanelController.Mode.SIDEBAR
+                } else if ((aiMode == StudioAiPanelController.Mode.SIDEBAR
+                    || aiMode == StudioAiPanelController.Mode.FULLVIEW)
                     && mAiPanelController.isPointInsideSidebar(x, y)) {
                     mTrackingSidebarCloseSwipe = true;
                 }
@@ -644,16 +646,25 @@ public class NativeUpgradeController {
                 return true;
             }
 
-            // Engage interactive AI sidebar close drag by swiping right on the open sidebar
-            if (mTrackingSidebarCloseSwipe && dx >= touchSlop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
-                mTrackingSidebarCloseSwipe = false;
-                mDraggingAiSidebar = true;
-                mSwipeStartX = x;
-                if (mAiPanelController != null) {
+            // Engage interactive AI panel resize/close drag:
+            // - From SIDEBAR (half screen): drag left to expand to full screen, or drag right to close
+            // - From FULLVIEW (full screen): drag right to shrink to half screen or close
+            if (mTrackingSidebarCloseSwipe && mAiPanelController != null
+                && Math.abs(dx) >= touchSlop && Math.abs(dx) > Math.abs(dy) * 1.15f) {
+                StudioAiPanelController.Mode aiMode = mAiPanelController.getMode();
+                boolean canDrag = (aiMode == StudioAiPanelController.Mode.SIDEBAR)
+                    || (aiMode == StudioAiPanelController.Mode.FULLVIEW && dx > 0f);
+                if (canDrag) {
+                    mTrackingSidebarCloseSwipe = false;
+                    mTrackingTopEdgeSwipe = false;
+                    mTrackingHudDismissSwipe = false;
+                    mTrackingHeaderBottomSwipe = false;
+                    mDraggingAiSidebar = true;
+                    mSwipeStartX = x;
                     mAiPanelController.beginInteractiveSidebarDrag();
                     mAiPanelController.updateInteractiveSidebarDrag(0f);
+                    return true;
                 }
-                return true;
             }
 
             // Engage interactive Transparent AI HUD swipe-up dismiss
@@ -727,15 +738,20 @@ public class NativeUpgradeController {
             StudioErrorLogManager.getInstance(mActivity).inspectSessionOutput(session);
             NativeSecretSafeMonitor.getInstance().onTerminalOutput(session);
             if (mAiCopilotEngine != null) mAiCopilotEngine.onTerminalOutput(session);
-            // Dismiss boot / proot global loading overlay as soon as the session renders visible shell output.
-            if (mLoadingOverlay != null && (mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_BOOT)
-                || mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_PROOT))) {
+            // Dismiss boot / proot global loading overlay as soon as the active session renders visible shell output.
+            // Never dismiss REASON_PROOT while background distro installation (REASON_PROOT_SETUP) is still running.
+            if (mLoadingOverlay != null && session == mActivity.getCurrentSession()
+                && (mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_BOOT)
+                || (mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_PROOT)
+                    && !mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_PROOT_SETUP)))) {
                 TerminalEmulator em = session.getEmulator();
                 if (em != null && em.getScreen() != null) {
                     String text = em.getScreen().getTranscriptTextWithoutJoinedLines();
                     if (text != null && !text.trim().isEmpty()) {
                         mLoadingOverlay.hide(StudioLoadingOverlay.REASON_BOOT);
-                        mLoadingOverlay.hide(StudioLoadingOverlay.REASON_PROOT);
+                        if (!mLoadingOverlay.hasReason(StudioLoadingOverlay.REASON_PROOT_SETUP)) {
+                            mLoadingOverlay.hide(StudioLoadingOverlay.REASON_PROOT);
+                        }
                     }
                 }
             }

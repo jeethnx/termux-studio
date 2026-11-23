@@ -239,7 +239,7 @@ public final class DistroLaunchScript {
             "set --",
             "[ -d \"$PREFIX/opt/termux-studio/bin\" ] && set -- --bind \"$PREFIX/opt/termux-studio/bin:/opt/termux-studio/bin\"",
             "[ \"$LOGIN_USER\" != \"root\" ] && set -- \"$@\" --user \"$LOGIN_USER\"",
-            "clear",
+            "[ -z \"$REQ_USER\" ] && clear",
             "unset LD_PRELOAD",
             "START_TS=$(date +%s)",
             "\"$PD\" login \"$DISTRO\" --shared-tmp \"$@\"",
