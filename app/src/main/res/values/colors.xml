@@ -2,6 +2,7 @@
 <resources>
     <!-- Material 3 Charcoal Palette -->
     <color name="charcoal_bg">#121417</color>
+    <color name="ic_launcher_bg">#222222</color>
     <color name="charcoal_surface">#1B1E23</color>
     <color name="charcoal_surface_high">#252A30</color>
     <color name="charcoal_outline">#2F3640</color>
