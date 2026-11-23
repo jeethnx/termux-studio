@@ -308,6 +308,14 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mNativeUpgradeController = new NativeUpgradeController(this);
         mNativeUpgradeController.onCreate();
         mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
+
+        // Global boot loading overlay: show loading screen on boot, then drop into shell prompt once ready.
+        mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (!isFinishing() && !isDestroyed() && mNativeUpgradeController != null) {
+                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+            }
+        }, 3500L);
         
         applyCursorColor();
 

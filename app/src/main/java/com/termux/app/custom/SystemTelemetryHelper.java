@@ -51,12 +51,29 @@ public final class SystemTelemetryHelper {
             File homeDir = new File(TERMUX_HOME_PATH);
             if (!homeDir.exists() && !homeDir.mkdirs()) {
                 Logger.logWarn(LOG_TAG, "Failed to create home directory for .hushlogin");
-                return;
+            } else {
+                File hushlogin = new File(homeDir, ".hushlogin");
+                if (!hushlogin.exists()) {
+                    boolean created = hushlogin.createNewFile();
+                    Logger.logDebug(LOG_TAG, "Created .hushlogin: " + created);
+                }
             }
-            File hushlogin = new File(homeDir, ".hushlogin");
-            if (!hushlogin.exists()) {
-                boolean created = hushlogin.createNewFile();
-                Logger.logDebug(LOG_TAG, "Created .hushlogin: " + created);
+
+            // Also truncate /etc/motd and /etc/motd-playstore so nothing is ever dumped on boot
+            File etcDir = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc");
+            if (etcDir.exists()) {
+                File motd = new File(etcDir, "motd");
+                if (motd.exists() && motd.length() > 0) {
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(motd)) {
+                        // truncated to 0 bytes
+                    }
+                }
+                File motdPlaystore = new File(etcDir, "motd-playstore");
+                if (motdPlaystore.exists() && motdPlaystore.length() > 0) {
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(motdPlaystore)) {
+                        // truncated to 0 bytes
+                    }
+                }
             }
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed to silence legacy MOTD: " + t.getMessage());
