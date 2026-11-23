@@ -29,7 +29,6 @@ public final class SystemTelemetryHelper {
 
     public static final String TERMUX_HOME_PATH = TermuxConstants.TERMUX_HOME_DIR_PATH;
     public static final String PROOT_DISTRO_BIN = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot-distro";
-    public static final String PROOT_ROOTFS_DIR = TermuxConstants.TERMUX_VAR_PREFIX_DIR_PATH + "/lib/proot-distro/installed-rootfs";
 
     /** Hidden {@link Settings.Global} key for Android 11+ wireless debugging. */
     public static final String SETTINGS_GLOBAL_ADB_WIFI_ENABLED = "adb_wifi_enabled";
@@ -214,8 +213,7 @@ public final class SystemTelemetryHelper {
     public static boolean isDistroInstalled(String distro) {
         if (distro == null || CharcoalPreferences.DISTRO_NATIVE.equalsIgnoreCase(distro)) return true;
         try {
-            File rootfs = new File(PROOT_ROOTFS_DIR, distro.toLowerCase());
-            return isProotDistroInstalled() && rootfs.isDirectory();
+            return isProotDistroInstalled() && StudioEnvironmentBridge.isDistroInstalled(distro);
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Error checking distro installation: " + t.getMessage());
             return false;

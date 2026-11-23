@@ -134,7 +134,7 @@ public final class StudioSuiteProvisioner {
             "  if [ -d \"$PREFIX/share/X11/xkb\" ]; then\n" +
             "    export XKB_CONFIG_ROOT=\"$PREFIX/share/X11/xkb\"\n" +
             "  else\n" +
-            "    for xkb_cand in \"$PREFIX\"/var/lib/proot-distro/installed-rootfs/*/usr/share/X11/xkb; do\n" +
+            "    for xkb_cand in \"$PREFIX\"/var/lib/proot-distro/containers/*/rootfs/usr/share/X11/xkb \"$PREFIX\"/var/lib/proot-distro/installed-rootfs/*/usr/share/X11/xkb; do\n" +
             "      if [ -d \"$xkb_cand\" ]; then export XKB_CONFIG_ROOT=\"$xkb_cand\"; break; fi\n" +
             "    done\n" +
             "  fi\n" +

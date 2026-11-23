@@ -211,8 +211,8 @@ public final class StudioSystemInventory {
             // Installed dpkg packages
             parseDpkgStatus(new File(prefix, "var/lib/dpkg/status"), packages);
         } else {
-            File rootfs = new File(prefix, "var/lib/proot-distro/installed-rootfs/" + envName.toLowerCase(Locale.ROOT));
-            if (rootfs.isDirectory()) {
+            File rootfs = StudioEnvironmentBridge.findDistroRootfs(envName.toLowerCase(Locale.ROOT));
+            if (rootfs != null && rootfs.isDirectory()) {
                 scanBinDir(new File(rootfs, "usr/bin"), commands);
                 scanBinDir(new File(rootfs, "bin"), commands);
                 scanBinDir(new File(rootfs, "usr/local/bin"), commands);

@@ -16,6 +16,18 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
+/**
+ * Writes {@code $PREFIX/bin/studio-distro-boot}, the single entrypoint used to enter a PRoot distro.
+ *
+ * <pre>
+ *   studio-distro-boot DISTRO USER login    # non-interactive: install if needed, then log in as USER
+ *   studio-distro-boot DISTRO USER create   # non-interactive: install if needed, create USER, log in
+ *   studio-distro-boot [DISTRO]             # interactive menu (DISTRO defaults to ~/.studio_target_env)
+ * </pre>
+ *
+ * Supports both the proot-distro 5.x container layout ({@code containers/NAME/rootfs}) and the legacy
+ * {@code installed-rootfs/NAME} layout. Installation progress is shown live in the terminal session.
+ */
 public final class DistroLaunchScript {
 
     private static final String LOG_TAG = "DistroLaunchScript";
@@ -24,7 +36,15 @@ public final class DistroLaunchScript {
     public static final String COMMON_SCRIPT_NAME = "studio-common.sh";
     public static final String REMOTE_SCRIPT_NAME = "studio-remote-connect.sh";
 
+    /** File (0600, deleted after use) through which a new user's password is passed to the script. */
+    public static final String NEW_PASSWORD_FILE_PREFIX = ".studio_newpass_";
+
     private DistroLaunchScript() {}
+
+    @NonNull
+    public static File getScriptFile() {
+        return new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, SCRIPT_NAME);
+    }
 
     @Nullable
     public static File write(@NonNull Context context) {
@@ -40,147 +60,198 @@ public final class DistroLaunchScript {
             }
             File script = new File(binDir, SCRIPT_NAME);
 
-            String bootScript =
-                "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
-                "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
-                "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
-                "export PATH=\"$PREFIX/bin:$PATH\"\n" +
-                "export LD_LIBRARY_PATH=\"$PREFIX/lib\"\n" +
-                "export DEBIAN_FRONTEND=noninteractive\n" +
-                "export TERM=xterm-256color\n" +
-                "export PROOT_NO_SECCOMP=1\n" +
-                "export PROOT_TMP_DIR=\"$PREFIX/tmp\"\n" +
-                "mkdir -p \"$PROOT_TMP_DIR\"\n" +
-                "\n" +
-                "RAW_ARG=\"$1\"\n" +
-                "case \"$RAW_ARG\" in\n" +
-                "  \"\"|/*)\n" +
-                "    DISTRO=$(tr -d '[:space:]' < \"$HOME/.studio_target_env\" 2>/dev/null)\n" +
-                "    ;;\n" +
-                "  *)\n" +
-                "    DISTRO=$(printf '%s' \"$RAW_ARG\" | tr -d '[:space:]')\n" +
-                "    ;;\n" +
-                "esac\n" +
-                "\n" +
-                "case \"$DISTRO\" in\n" +
-                "  debian|ubuntu|alpine)\n" +
-                "    echo \"[Studio Env] Initializing $DISTRO...\"\n" +
-                "    ;;\n" +
-                "  *)\n" +
-                "    exec \"$PREFIX/bin/login\"\n" +
-                "    ;;\n" +
-                "esac\n" +
-                "\n" +
-                "is_installed() {\n" +
-                "  if [ \"$DISTRO\" = \"alpine\" ]; then\n" +
-                "    { [ -x \"$PREFIX/var/lib/proot-distro/installed-rootfs/alpine/bin/busybox\" ] || [ -x \"$PREFIX/var/lib/proot-distro/installed-rootfs/alpine/bin/sh\" ]; } && [ -f \"$PREFIX/var/lib/proot-distro/installed-rootfs/alpine/lib/ld-musl-aarch64.so.1\" ]\n" +
-                "  else\n" +
-                "    [ -x \"$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO/bin/bash\" ] && [ -f \"$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO/etc/os-release\" ]\n" +
-                "  fi\n" +
-                "}\n" +
-                "\n" +
-                "LOCK_DIR=\"$PREFIX/tmp/.studio_boot_${DISTRO}.lock\"\n" +
-                "if ! mkdir \"$LOCK_DIR\" 2>/dev/null; then\n" +
-                "  exit 0\n" +
-                "fi\n" +
-                "trap 'rmdir \"$LOCK_DIR\" 2>/dev/null || true' EXIT INT TERM\n" +
-                "\n" +
-                "if ! is_installed; then\n" +
-                "  clear\n" +
-                "  echo \"==========================================\"\n" +
-                "  echo \" Installing $DISTRO PRoot Environment...\"\n" +
-                "  echo \"==========================================\"\n" +
-                "  MISSING=\"\"\n" +
-                "  for pkg_name in proot proot-distro tar libarchive xz-utils curl wget ca-certificates; do\n" +
-                "    dpkg -s \"$pkg_name\" >/dev/null 2>&1 || MISSING=\"$MISSING $pkg_name\"\n" +
-                "  done\n" +
-                "  if [ -n \"$MISSING\" ]; then\n" +
-                "    echo \"[1/2] Installing required packages:$MISSING\"\n" +
-                "    DEBIAN_FRONTEND=noninteractive apt-get update -y --allow-releaseinfo-change || true\n" +
-                "    DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" $MISSING\n" +
-                "  fi\n" +
-                "  echo \"[2/2] Downloading & extracting $DISTRO rootfs...\"\n" +
-                "  chmod -R u+rwx \"$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO\" 2>/dev/null || true\n" +
-                "  rm -rf \"$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO\"\n" +
-                "  INSTALL_OUT=$(unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; \"$PREFIX/bin/proot-distro\" install \"$DISTRO\" 2>&1)\n" +
-                "  INSTALL_RC=$?\n" +
-                "  echo \"$INSTALL_OUT\"\n" +
-                "  if [ $INSTALL_RC -ne 0 ] && ! echo \"$INSTALL_OUT\" | grep -qi \"already installed\"; then\n" +
-                "    echo \"\"\n" +
-                "    echo \"[!] Installation failed above. Press Enter to open Termux shell...\"\n" +
-                "    read -r _\n" +
-                "    exec \"$PREFIX/bin/login\"\n" +
-                "  fi\n" +
-                "fi\n" +
-                "\n" +
-                "USER_CFG=\"$HOME/.studio_proot_user_$DISTRO\"\n" +
-                "clear\n" +
-                "echo \"==========================================\"\n" +
-                "echo \" $DISTRO PRoot — Login & Setup\"\n" +
-                "echo \"==========================================\"\n" +
-                "if [ -f \"$USER_CFG\" ]; then\n" +
-                "  SAVED_USER=$(tr -d '[:space:]' < \"$USER_CFG\")\n" +
-                "  echo \"Saved user: ${SAVED_USER:-root}\"\n" +
-                "  echo \"1) Login as ${SAVED_USER:-root} (default)\"\n" +
-                "  echo \"2) Login as root\"\n" +
-                "  echo \"3) Create / switch to a new Linux user\"\n" +
-                "  printf \"Select [1/2/3] (Enter for 1): \"\n" +
-                "  read -r CHOICE\n" +
-                "else\n" +
-                "  echo \"1) Login as root (default)\"\n" +
-                "  echo \"2) Create a new Linux user account\"\n" +
-                "  printf \"Select [1/2] (Enter for 1): \"\n" +
-                "  read -r CHOICE\n" +
-                "  [ \"$CHOICE\" = \"2\" ] && CHOICE=\"3\"\n" +
-                "fi\n" +
-                "\n" +
-                "if [ \"$CHOICE\" = \"2\" ]; then\n" +
-                "  echo \"root\" > \"$USER_CFG\"\n" +
-                "elif [ \"$CHOICE\" = \"3\" ]; then\n" +
-                "  printf \"Enter username (lowercase letters/numbers): \"\n" +
-                "  read -r NEW_USER\n" +
-                "  NEW_USER=$(printf '%s' \"$NEW_USER\" | tr -cd 'a-z0-9_-')\n" +
-                "  if [ -n \"$NEW_USER\" ] && [ \"$NEW_USER\" != \"root\" ]; then\n" +
-                "    if [ \"$DISTRO\" = \"alpine\" ]; then\n" +
-                "      proot-distro login \"$DISTRO\" -- adduser -D \"$NEW_USER\"\n" +
-                "      proot-distro login \"$DISTRO\" -- passwd \"$NEW_USER\"\n" +
-                "    else\n" +
-                "      proot-distro login \"$DISTRO\" -- useradd -m -s /bin/bash \"$NEW_USER\"\n" +
-                "      proot-distro login \"$DISTRO\" -- passwd \"$NEW_USER\"\n" +
-                "    fi\n" +
-                "    echo \"$NEW_USER\" > \"$USER_CFG\"\n" +
-                "  else\n" +
-                "    echo \"root\" > \"$USER_CFG\"\n" +
-                "  fi\n" +
-                "elif [ ! -f \"$USER_CFG\" ]; then\n" +
-                "  echo \"root\" > \"$USER_CFG\"\n" +
-                "fi\n" +
-                "\n" +
-                "LOGIN_USER=$(cat \"$USER_CFG\" 2>/dev/null | tr -d '[:space:]')\n" +
-                "BRIDGE_BIND=\"\"\n" +
-                "if [ -d \"$PREFIX/opt/termux-studio/bin\" ]; then\n" +
-                "  BRIDGE_BIND=\"--bind $PREFIX/opt/termux-studio/bin:/opt/termux-studio/bin\"\n" +
-                "fi\n" +
-                "clear\n" +
-                "if [ -n \"$LOGIN_USER\" ] && [ \"$LOGIN_USER\" != \"root\" ]; then\n" +
-                "  unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; exec \"$PREFIX/bin/proot-distro\" login \"$DISTRO\" --shared-tmp $BRIDGE_BIND --user \"$LOGIN_USER\"\n" +
-                "else\n" +
-                "  unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; exec \"$PREFIX/bin/proot-distro\" login \"$DISTRO\" --shared-tmp $BRIDGE_BIND\n" +
-                "fi\n";
-
-            bootScript = bootScript.replace("\r", "");
+            String bootScript = buildBootScript();
             try (OutputStream out = new FileOutputStream(script, false)) {
                 out.write(bootScript.getBytes(StandardCharsets.UTF_8));
             }
-            try { android.system.Os.chmod(script.getAbsolutePath(), 0755); } catch (Throwable ignored) {}
-            script.setExecutable(true, false);
-            script.setReadable(true, false);
-            script.setWritable(true, false);
+            try { android.system.Os.chmod(script.getAbsolutePath(), 0700); } catch (Throwable ignored) {}
+            //noinspection ResultOfMethodCallIgnored
+            script.setExecutable(true, true);
             return script;
         } catch (Throwable t) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Failed to write distro launch script", t);
             return null;
         }
+    }
+
+    @NonNull
+    private static String buildBootScript() {
+        String[] lines = {
+            "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash",
+            "# Termux Studio PRoot environment launcher (auto-generated, do not edit)",
+            "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"",
+            "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"",
+            "export PATH=\"$PREFIX/bin:$PATH\"",
+            "export TMPDIR=\"$PREFIX/tmp\"",
+            "export TERM=\"${TERM:-xterm-256color}\"",
+            "export DEBIAN_FRONTEND=noninteractive",
+            "export PROOT_NO_SECCOMP=1",
+            "export PROOT_TMP_DIR=\"$PREFIX/tmp\"",
+            "mkdir -p \"$PROOT_TMP_DIR\"",
+            "PD=\"$PREFIX/bin/proot-distro\"",
+            "PD_DIR=\"$PREFIX/var/lib/proot-distro\"",
+            "",
+            "RAW_ARG=\"$1\"",
+            "REQ_USER=\"$2\"",
+            "REQ_ACTION=\"$3\"",
+            "case \"$RAW_ARG\" in",
+            "  \"\"|/*) DISTRO=$(tr -d '[:space:]' < \"$HOME/.studio_target_env\" 2>/dev/null) ;;",
+            "  *) DISTRO=$(printf '%s' \"$RAW_ARG\" | tr -d '[:space:]' | tr 'A-Z' 'a-z') ;;",
+            "esac",
+            "case \"$DISTRO\" in",
+            "  debian|ubuntu|alpine) ;;",
+            "  *) exec \"$PREFIX/bin/login\" ;;",
+            "esac",
+            "",
+            "pd() { ( unset LD_PRELOAD; \"$PD\" \"$@\" ); }",
+            "rootfs_dir() {",
+            "  if [ -d \"$PD_DIR/containers/$DISTRO/rootfs\" ]; then echo \"$PD_DIR/containers/$DISTRO/rootfs\"",
+            "  else echo \"$PD_DIR/installed-rootfs/$DISTRO\"; fi",
+            "}",
+            "is_installed() {",
+            "  R=$(rootfs_dir)",
+            "  [ -f \"$R/etc/os-release\" ] && [ -e \"$R/bin\" ] && [ -d \"$R/usr\" ]",
+            "}",
+            "user_exists() { grep -q \"^$1:\" \"$(rootfs_dir)/etc/passwd\" 2>/dev/null; }",
+            "page_hint() {",
+            "  PAGE_SZ=$(getconf PAGESIZE 2>/dev/null || /system/bin/getconf PAGESIZE 2>/dev/null)",
+            "  if [ \"$(uname -m)\" = \"x86_64\" ] && [ \"${PAGE_SZ:-4096}\" -gt 4096 ]; then",
+            "    echo \"\"",
+            "    echo \"[!] This device uses ${PAGE_SZ}-byte memory pages. x86_64 Linux distro images are built for\"",
+            "    echo \"    4 KB pages and cannot run under PRoot here. Use a 4 KB page-size emulator image or an\"",
+            "    echo \"    arm64 device instead.\"",
+            "  fi",
+            "}",
+            "fail() {",
+            "  echo \"\"",
+            "  echo \"[!] $1\"",
+            "  echo \"    Press Enter to return to the Termux shell...\"",
+            "  read -r _",
+            "  [ \"$(cat \"$LOCK_DIR/pid\" 2>/dev/null)\" = \"$$\" ] && rm -rf \"$LOCK_DIR\"",
+            "  exec \"$PREFIX/bin/login\"",
+            "}",
+            "",
+            "LOCK_DIR=\"$PREFIX/tmp/.studio_boot_${DISTRO}.lock\"",
+            "acquire_lock() {",
+            "  if mkdir \"$LOCK_DIR\" 2>/dev/null; then echo $$ > \"$LOCK_DIR/pid\"; return 0; fi",
+            "  OTHER=$(cat \"$LOCK_DIR/pid\" 2>/dev/null)",
+            "  if [ -z \"$OTHER\" ] || ! kill -0 \"$OTHER\" 2>/dev/null; then",
+            "    rm -rf \"$LOCK_DIR\"",
+            "    mkdir \"$LOCK_DIR\" 2>/dev/null && echo $$ > \"$LOCK_DIR/pid\" && return 0",
+            "  fi",
+            "  return 1",
+            "}",
+            "",
+            "if ! is_installed; then",
+            "  if ! acquire_lock; then",
+            "    echo \"[Studio Env] Another $DISTRO setup is running, waiting for it to finish...\"",
+            "    while ! acquire_lock; do is_installed && break; sleep 1; done",
+            "  fi",
+            "  trap 'rm -rf \"$LOCK_DIR\" 2>/dev/null' EXIT",
+            "  trap 'exit 130' INT TERM HUP",
+            "  if ! is_installed; then",
+            "    clear",
+            "    echo \"==========================================\"",
+            "    echo \" Installing $DISTRO PRoot environment\"",
+            "    echo \"==========================================\"",
+            "    if [ ! -x \"$PD\" ] || [ ! -x \"$PREFIX/bin/proot\" ]; then",
+            "      echo \"[1/2] Installing proot & proot-distro...\"",
+            "      apt-get update -y --allow-releaseinfo-change || true",
+            "      apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold proot proot-distro \\",
+            "        || fail \"Could not install proot-distro. Check your internet connection and try again.\"",
+            "    fi",
+            "    if [ -d \"$PD_DIR/containers/$DISTRO\" ] || [ -d \"$PD_DIR/installed-rootfs/$DISTRO\" ]; then",
+            "      echo \"Removing incomplete $DISTRO installation...\"",
+            "      pd remove \"$DISTRO\" >/dev/null 2>&1",
+            "      chmod -R u+rwx \"$PD_DIR/containers/$DISTRO\" \"$PD_DIR/installed-rootfs/$DISTRO\" 2>/dev/null",
+            "      rm -rf \"$PD_DIR/containers/$DISTRO\" \"$PD_DIR/installed-rootfs/$DISTRO\"",
+            "    fi",
+            "    echo \"[2/2] Downloading & extracting $DISTRO...\"",
+            "    pd install \"$DISTRO\"",
+            "    is_installed || fail \"Installing $DISTRO failed (see the output above).\"",
+            "  fi",
+            "  rm -rf \"$LOCK_DIR\" 2>/dev/null",
+            "  trap - EXIT INT TERM HUP",
+            "fi",
+            "",
+            "USER_CFG=\"$HOME/.studio_proot_user_$DISTRO\"",
+            "PASS_FILE=\"$PREFIX/tmp/" + NEW_PASSWORD_FILE_PREFIX + "$DISTRO\"",
+            "create_user() {",
+            "  NEW_USER=\"$1\"",
+            "  if user_exists \"$NEW_USER\"; then",
+            "    echo \"[Studio Env] User '$NEW_USER' already exists.\"",
+            "  else",
+            "    echo \"[Studio Env] Creating user '$NEW_USER'...\"",
+            "    if [ \"$DISTRO\" = \"alpine\" ]; then",
+            "      pd login \"$DISTRO\" -- adduser -D -s /bin/sh \"$NEW_USER\" || { rm -f \"$PASS_FILE\"; page_hint; fail \"Could not create user '$NEW_USER'.\"; }",
+            "      pd login \"$DISTRO\" -- addgroup \"$NEW_USER\" wheel >/dev/null 2>&1",
+            "    else",
+            "      pd login \"$DISTRO\" -- useradd -m -s /bin/bash \"$NEW_USER\" || { rm -f \"$PASS_FILE\"; page_hint; fail \"Could not create user '$NEW_USER'.\"; }",
+            "      pd login \"$DISTRO\" -- usermod -aG sudo \"$NEW_USER\" >/dev/null 2>&1",
+            "    fi",
+            "  fi",
+            "  if [ -s \"$PASS_FILE\" ]; then",
+            "    pd login \"$DISTRO\" -- chpasswd < \"$PASS_FILE\" || echo \"[!] Could not set the password for '$NEW_USER'.\"",
+            "  fi",
+            "  rm -f \"$PASS_FILE\"",
+            "}",
+            "",
+            "if [ -n \"$REQ_USER\" ]; then",
+            "  LOGIN_USER=$(printf '%s' \"$REQ_USER\" | tr -cd 'a-z0-9_-')",
+            "  [ -z \"$LOGIN_USER\" ] && LOGIN_USER=root",
+            "  if [ \"$REQ_ACTION\" = \"create\" ] && [ \"$LOGIN_USER\" != \"root\" ]; then create_user \"$LOGIN_USER\"; fi",
+            "else",
+            "  SAVED_USER=$(tr -d '[:space:]' < \"$USER_CFG\" 2>/dev/null)",
+            "  SAVED_USER=${SAVED_USER:-root}",
+            "  echo \"==========================================\"",
+            "  echo \" $DISTRO PRoot - Login\"",
+            "  echo \"==========================================\"",
+            "  echo \"1) Login as $SAVED_USER (default)\"",
+            "  echo \"2) Login as root\"",
+            "  echo \"3) Create a new Linux user and login\"",
+            "  printf \"Select [1/2/3] (Enter for 1): \"",
+            "  read -r CHOICE",
+            "  case \"$CHOICE\" in",
+            "    2) LOGIN_USER=root ;;",
+            "    3)",
+            "      printf \"Username (lowercase letters/numbers): \"",
+            "      read -r NEW_USER",
+            "      NEW_USER=$(printf '%s' \"$NEW_USER\" | tr -cd 'a-z0-9_-')",
+            "      if [ -n \"$NEW_USER\" ] && [ \"$NEW_USER\" != \"root\" ]; then",
+            "        create_user \"$NEW_USER\"",
+            "        user_exists \"$NEW_USER\" && pd login \"$DISTRO\" -- passwd \"$NEW_USER\"",
+            "        LOGIN_USER=\"$NEW_USER\"",
+            "      else",
+            "        LOGIN_USER=root",
+            "      fi",
+            "      ;;",
+            "    *) LOGIN_USER=\"$SAVED_USER\" ;;",
+            "  esac",
+            "  echo \"$LOGIN_USER\" > \"$USER_CFG\"",
+            "fi",
+            "",
+            "if [ \"$LOGIN_USER\" != \"root\" ] && ! user_exists \"$LOGIN_USER\"; then",
+            "  echo \"[!] User '$LOGIN_USER' does not exist in $DISTRO, logging in as root.\"",
+            "  LOGIN_USER=root",
+            "  sleep 1",
+            "fi",
+            "",
+            "set --",
+            "[ -d \"$PREFIX/opt/termux-studio/bin\" ] && set -- --bind \"$PREFIX/opt/termux-studio/bin:/opt/termux-studio/bin\"",
+            "[ \"$LOGIN_USER\" != \"root\" ] && set -- \"$@\" --user \"$LOGIN_USER\"",
+            "clear",
+            "unset LD_PRELOAD",
+            "START_TS=$(date +%s)",
+            "\"$PD\" login \"$DISTRO\" --shared-tmp \"$@\"",
+            "RC=$?",
+            "if [ $RC -ne 0 ] && [ $(( $(date +%s) - START_TS )) -lt 5 ]; then",
+            "  page_hint",
+            "  fail \"Could not start $DISTRO (exit code $RC).\"",
+            "fi",
+            "exit $RC",
+            ""
+        };
+        return String.join("\n", lines);
     }
 
     @Nullable

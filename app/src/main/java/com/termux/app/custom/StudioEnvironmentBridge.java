@@ -209,15 +209,38 @@ public final class StudioEnvironmentBridge {
         }
     }
 
+    /**
+     * Returns the rootfs directory of an installed distro. proot-distro 5.x stores containers in
+     * {@code var/lib/proot-distro/containers/<name>/rootfs}; older releases used
+     * {@code var/lib/proot-distro/installed-rootfs/<name>}. Both layouts are supported.
+     */
     @Nullable
-    private static File findDistroRootfs(@NonNull String distro) {
+    public static File findDistroRootfs(@NonNull String distro) {
         File r1 = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
-            + "/var/lib/proot-distro/installed-rootfs/" + distro);
+            + "/var/lib/proot-distro/containers/" + distro + "/rootfs");
         if (r1.isDirectory()) return r1;
         File r2 = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
-            + "/var/lib/proot-distro/containers/" + distro + "/rootfs");
+            + "/var/lib/proot-distro/installed-rootfs/" + distro);
         if (r2.isDirectory()) return r2;
         return null;
+    }
+
+    /**
+     * Cheap, ABI-independent check whether {@code distro} has a complete rootfs. Avoids following
+     * absolute symlinks such as Alpine's {@code /bin/sh -> /bin/busybox}, which resolve against the
+     * host filesystem from the app process.
+     */
+    public static boolean isDistroInstalled(@Nullable String distro) {
+        if (distro == null || distro.isEmpty()) return false;
+        try {
+            File rootfs = findDistroRootfs(distro.toLowerCase(java.util.Locale.ROOT));
+            if (rootfs == null) return false;
+            return new File(rootfs, "etc/os-release").isFile()
+                && new File(rootfs, "bin").exists()
+                && new File(rootfs, "usr").isDirectory();
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static void ensureSourced(@NonNull File rcFile, @NonNull String targetScript) {

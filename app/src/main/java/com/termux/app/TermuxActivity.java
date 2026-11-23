@@ -382,14 +382,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         return super.dispatchTouchEvent(ev);
     }
 
-    public void showTerminalStatusOverlay(String text) {
-        runOnUiThread(() -> {
-            if (mNativeUpgradeController != null) {
-                mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
-            }
-        });
-    }
-
     public void hideTerminalStatusOverlay() {
         runOnUiThread(() -> {
             android.widget.TextView overlay = findViewById(R.id.terminal_env_status_overlay);
@@ -412,8 +404,35 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             }
             return;
         }
-        showTerminalStatusOverlay("Setting up environment...");
         EnvironmentLoginDialog.show(this, distroId, () -> {});
+    }
+
+    /**
+     * Opens a single new terminal session registered with {@link TermuxService} that runs
+     * {@code studio-distro-boot DISTRO USER login|create}: it installs the distro on first use (with live
+     * progress) and then drops straight into the distro shell.
+     */
+    public boolean startDistroSession(@NonNull String distro, @NonNull String user, boolean createUser) {
+        hideTerminalStatusOverlay();
+        if (mTermuxService == null || mTermuxTerminalSessionActivityClient == null) {
+            showToast("Terminal service is not ready yet, please try again.", false);
+            return false;
+        }
+        String[] args = {
+            com.termux.app.custom.DistroLaunchScript.getScriptFile().getAbsolutePath(),
+            distro, user, createUser ? "create" : "login"
+        };
+        com.termux.shared.termux.shell.command.runner.terminal.TermuxSession termuxSession =
+            mTermuxService.createTermuxSession(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", args, null,
+                TermuxConstants.TERMUX_HOME_DIR_PATH, false, distro.toUpperCase(java.util.Locale.ROOT));
+        if (termuxSession == null) {
+            showToast("Failed to start the " + distro + " session.", true);
+            return false;
+        }
+        StudioPrefsManager.sLastDistroLaunchMs = android.os.SystemClock.elapsedRealtime();
+        mTermuxTerminalSessionActivityClient.setCurrentSession(termuxSession.getTerminalSession());
+        if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
+        return true;
     }
 
     public void onNewSessionClicked() {
@@ -424,29 +443,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             return;
         }
 
-        showTerminalStatusOverlay("Setting up environment...");
-        java.util.concurrent.Executors.newSingleThreadExecutor().execute(() -> {
-            long currentMs = android.os.SystemClock.elapsedRealtime();
-            if (currentMs - StudioPrefsManager.sLastDistroLaunchMs < 5000L) {
-                runOnUiThread(() -> {
-                    hideTerminalStatusOverlay();
-                    mTermuxTerminalSessionActivityClient.addNewSession(false, "TERMUX");
-                });
-                return;
-            }
-            StudioPrefsManager.sLastDistroLaunchMs = currentMs;
+        hideTerminalStatusOverlay();
+        // Debounce rapid double taps so they don't spawn two distro sessions.
+        long currentMs = android.os.SystemClock.elapsedRealtime();
+        if (currentMs - StudioPrefsManager.sLastDistroLaunchMs < 1500L) return;
+        StudioPrefsManager.sLastDistroLaunchMs = currentMs;
 
-            boolean installed = EnvironmentLoginDialog.isInstalled(distro);
-            runOnUiThread(() -> {
-                if (installed) {
-                    showTerminalStatusOverlay("Ready.");
-                    String user = StudioPrefsManager.getSharedPreferences(this).getString("studio_proot_user_" + distro, "root");
-                    EnvironmentLoginDialog.launchUserSessionDirect(this, distro, user);
-                } else {
-                    EnvironmentLoginDialog.show(this, distro, () -> {});
-                }
-            });
-        });
+        final String distroId = distro.toLowerCase(java.util.Locale.ROOT);
+        final String savedUser = StudioPrefsManager.getSharedPreferences(this).getString("studio_proot_user_" + distroId, null);
+        if (savedUser != null && EnvironmentLoginDialog.isInstalled(distroId)) {
+            EnvironmentLoginDialog.launchUserSessionDirect(this, distroId, savedUser);
+        } else {
+            EnvironmentLoginDialog.show(this, distroId, () -> {});
+        }
     }
 
     private void checkTestDistroIntent(Intent intent) {
@@ -733,15 +742,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             com.termux.app.custom.NativeX11Launcher.launchXfceDesktop(this);
         }
         if (StudioPrefsManager.sPendingTerminalCommand != null) {
-            String pendingCmd = StudioPrefsManager.sPendingTerminalCommand;
-            if (pendingCmd.contains("studio-distro-boot") && mNativeUpgradeController != null) {
-                mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
-                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                    if (mNativeUpgradeController != null) {
-                        mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
-                    }
-                }, 6000L);
-            }
             String label = "Termux";
             mTermuxTerminalSessionActivityClient.addNewSession(false, label);
             StudioPrefsManager.sPendingTerminalCommand = null;

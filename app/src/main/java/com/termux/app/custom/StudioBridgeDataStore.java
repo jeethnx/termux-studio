@@ -50,11 +50,9 @@ public class StudioBridgeDataStore extends PreferenceDataStore {
             String env = (value == null) ? "native" : value.trim().toLowerCase(java.util.Locale.ROOT);
             mStudioSp.edit().putString("studio_default_distro_env", env).commit();
             writeTargetEnv(env);
-            if ("debian".equals(env) || "ubuntu".equals(env) || "alpine".equals(env)) {
-                StudioPrefsManager.sPendingTerminalCommand = TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/studio-distro-boot " + env;
-            } else {
-                StudioPrefsManager.sPendingTerminalCommand = null;
-            }
+            // Distro selection is handed to TermuxActivity via "pending_env_login_distro", which shows the
+            // login chooser. Never also queue the interactive boot script (it raced the chooser).
+            StudioPrefsManager.sPendingTerminalCommand = null;
         } else if (isCustomKey(key)) {
             boolean shouldLowercase = "studio_accent_palette".equals(key)
                 || "studio_ui_font".equals(key)
