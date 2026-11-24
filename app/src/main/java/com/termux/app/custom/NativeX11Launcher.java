@@ -117,6 +117,24 @@ public final class NativeX11Launcher {
                 //    wait for $PREFIX/tmp/.X11-unix/X0 socket, then launch the desktop session.
                 String desktopCmd = useFluxboxFallback
                     ? ("mkdir -p \"$HOME/.fluxbox\"\n"
+                        + "cat > \"$HOME/.fluxbox/init\" << 'FBEOF'\n"
+                        + "session.screen0.toolbar.visible: false\n"
+                        + "session.screen0.fullMaximization: false\n"
+                        + "session.screen0.workspaces: 1\n"
+                        + "session.appsFile: ~/.fluxbox/apps\n"
+                        + "FBEOF\n"
+                        + "cat > \"$HOME/.fluxbox/apps\" << 'FBAEOF'\n"
+                        + "[app] (name=studioxterm)\n"
+                        + "  [Maximized] {yes}\n"
+                        + "  [Deco] {NORMAL}\n"
+                        + "[end]\n"
+                        + "[app] (name=aterm)\n"
+                        + "  [Maximized] {yes}\n"
+                        + "[end]\n"
+                        + "[app] (name=xterm)\n"
+                        + "  [Maximized] {yes}\n"
+                        + "[end]\n"
+                        + "FBAEOF\n"
                         + "cat > \"$HOME/.Xresources\" << 'XEOF'\n"
                         + "XTerm*faceName: DejaVu Sans Mono\n"
                         + "XTerm*faceSize: 12\n"
@@ -124,17 +142,29 @@ public final class NativeX11Launcher {
                         + "XTerm*foreground: #ECEFF1\n"
                         + "XTerm*cursorColor: #2DD4BF\n"
                         + "XTerm*scrollBar: false\n"
-                        + "XTerm*internalBorder: 10\n"
+                        + "XTerm*internalBorder: 8\n"
+                        + "Aterm*background: #121417\n"
+                        + "Aterm*foreground: #ECEFF1\n"
+                        + "Aterm*cursorColor: #2DD4BF\n"
+                        + "Aterm*scrollBar: false\n"
+                        + "Aterm*internalBorder: 8\n"
+                        + "studioxterm*background: #121417\n"
+                        + "studioxterm*foreground: #ECEFF1\n"
+                        + "studioxterm*cursorColor: #2DD4BF\n"
+                        + "studioxterm*scrollBar: false\n"
+                        + "studioxterm*internalBorder: 8\n"
                         + "XEOF\n"
+                        + "cp -f \"$HOME/.Xresources\" \"$HOME/.Xdefaults\" 2>/dev/null || true\n"
                         + "if command -v xrdb >/dev/null 2>&1; then xrdb -merge \"$HOME/.Xresources\" >/dev/null 2>&1 || true; fi\n"
                         + "nohup fluxbox </dev/null >/dev/null 2>&1 &\n"
                         + "if command -v tint2 >/dev/null 2>&1; then nohup tint2 </dev/null >/dev/null 2>&1 & fi\n"
-                        + "sleep 0.35\n"
-                        + "nohup xterm -bg '#121417' -fg '#ECEFF1' -title 'Termux Studio X11' -geometry 96x26+24+36 </dev/null >/dev/null 2>&1 &\n")
+                        + "sleep 0.6\n"
+                        + "nohup xterm -name studioxterm +sb -ls -bg '#121417' -fg '#ECEFF1' -cr '#2DD4BF' -title 'Termux Studio X11' </dev/null >/dev/null 2>&1 &\n")
                     : "nohup dbus-launch --exit-with-session xfce4-session </dev/null >/dev/null 2>&1 &\n";
 
                 String startCmd =
                     "mkdir -p \"$PREFIX/tmp\"\n" +
+                    "[ -r \"$PREFIX/tmp/.studio_proxy_env\" ] && . \"$PREFIX/tmp/.studio_proxy_env\"\n" +
                     "export DISPLAY=:0\n" +
                     "export PULSE_SERVER=127.0.0.1\n" +
                     "export GALLIUM_DRIVER=virpipe\n" +

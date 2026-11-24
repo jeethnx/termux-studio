@@ -105,7 +105,7 @@ public final class DistroLaunchScript {
             "",
             "pd() { ( unset LD_PRELOAD; \"$PD\" \"$@\" ); }",
             "pd_login() {",
-            "  ( unset LD_PRELOAD; \"$PD\" login --env PROOT_NO_SECCOMP=1 --env PROOT_TMP_DIR=\"$PREFIX/tmp\" --shared-tmp \"$@\" )",
+            "  ( unset LD_PRELOAD; \"$PD\" login --env PROOT_NO_SECCOMP=1 --env PROOT_TMP_DIR=\"$PREFIX/tmp\" --env STUDIO_ACTIVE_DISTRO=\"$DISTRO\" --shared-tmp \"$@\" )",
             "}",
             "needs_arm64_emu() {",
             "  PAGE_SZ=$(getconf PAGESIZE 2>/dev/null || /system/bin/getconf PAGESIZE 2>/dev/null)",

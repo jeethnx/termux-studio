@@ -18,6 +18,7 @@
             android:label="@string/lorie_app_name"
             android:theme="@style/LorieAppTheme"
             android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
             android:supportsPictureInPicture="true"
             android:configChanges="fontScale|orientation|screenSize|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|screenLayout|touchscreen|uiMode|smallestScreenSize|density"
             android:resizeableActivity="true"

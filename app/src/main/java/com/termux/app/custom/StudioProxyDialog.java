@@ -116,19 +116,21 @@ public final class StudioProxyDialog {
         cardLp.setMargins(0, (int) (10 * density), 0, (int) (10 * density));
         switchesCard.setLayoutParams(cardLp);
 
-        SwitchCompat swEnable = addSwitchRow(activity, switchesCard, "Enable Protective Proxy (Default)",
-            "Routes Termux curl/apt/pkg/git/pip via 127.0.0.1:" + StudioProtectiveProxyServer.DEFAULT_LISTEN_PORT, palette.primary, density, true);
+        SwitchCompat swEnable = addSwitchRow(activity, switchesCard, "Enable App-Wide Protective Proxy (Default)",
+            "Protects entire app, Termux, PRoot & X11 via 127.0.0.1:" + StudioProtectiveProxyServer.DEFAULT_LISTEN_PORT, palette.primary, density, true);
+        SwitchCompat swTrackers = addSwitchRow(activity, switchesCard, "Block Cross-App Trackers & Ad SDKs",
+            "Blocks AppsFlyer, Adjust, Branch, Meta, TikTok & OEM trackers + strips click IDs", palette.primary, density, true);
         SwitchCompat swDoh = addSwitchRow(activity, switchesCard, "Quad9 Malware-Blocking DoH",
             "Encrypted DNS-over-HTTPS blocks malware & phishing sinkholes", palette.primary, density, true);
-        SwitchCompat swStrip = addSwitchRow(activity, switchesCard, "Anonymise Tracking Headers",
-            "Strips X-Forwarded-For, Via, Referer, Client-IP & Sec-CH-UA", palette.primary, density, true);
+        SwitchCompat swStrip = addSwitchRow(activity, switchesCard, "Anonymise Cross-App Headers",
+            "Strips X-Requested-With, Referer, Client-IP & Sec-CH-UA; sends GPC", palette.primary, density, true);
         SwitchCompat swTor = addSwitchRow(activity, switchesCard, "Chain Through Tor Onion Network",
             "Routes outbound traffic via Tor SOCKS5h (127.0.0.1:9050)", palette.primary, density, false);
         root.addView(switchesCard);
 
         // Recent blocked threats box (dynamic height up to 140dp)
         final TextView recentTitle = new TextView(activity);
-        recentTitle.setText("RECENT BLOCKED THREATS");
+        recentTitle.setText("RECENT BLOCKED TRACKERS & THREATS");
         recentTitle.setTextColor(0xFF7D8590);
         recentTitle.setTextSize(10.5f);
         recentTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -176,15 +178,16 @@ public final class StudioProxyDialog {
                 boolean running = proxy.isRunning();
                 boolean torLive = StudioProtectiveProxyServer.isLocalTorReachable();
                 swEnable.setChecked(enabled);
+                swTrackers.setChecked(StudioProtectiveProxyServer.isCrossAppTrackerShieldEnabled(activity));
                 swDoh.setChecked(StudioProtectiveProxyServer.isDohMalwareFilterEnabled(activity));
                 swStrip.setChecked(StudioProtectiveProxyServer.isStripHeadersEnabled(activity));
                 swTor.setChecked(StudioProtectiveProxyServer.isTorChainEnabled(activity));
 
                 statusTv.setText(enabled
-                    ? (running ? "Active · Listening on " + proxy.getLocalEndpoint()
+                    ? (running ? "Active App-Wide · Listening on " + proxy.getLocalEndpoint()
                         + (torLive && StudioProtectiveProxyServer.isTorChainEnabled(activity) ? " → Tor Onion" : " → Direct + Quad9 DoH")
                         : "Starting local proxy…")
-                    : "Paused · Termux traffic goes direct without proxy filtering");
+                    : "Paused · App & Termux traffic goes direct without proxy filtering");
 
                 statsTv.setText("Proxied: " + proxy.getProxiedCount()
                     + "   ·   Blocked: " + proxy.getBlockedCount()
@@ -193,7 +196,7 @@ public final class StudioProxyDialog {
 
                 List<String> recent = proxy.getRecentBlocks();
                 if (recent.isEmpty()) {
-                    blocksTv.setText("No threats intercepted yet. Tap Self-Test to verify malware blocking.");
+                    blocksTv.setText("No trackers or threats intercepted yet. Tap Self-Test to verify app-wide shield.");
                     blocksTv.setTextColor(0xFF7D8590);
                 } else {
                     StringBuilder sb = new StringBuilder();
@@ -214,12 +217,19 @@ public final class StudioProxyDialog {
                 .apply();
             if (isChecked) {
                 proxy.start();
-                Toast.makeText(activity, "Protective Proxy active on " + proxy.getLocalEndpoint(), Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity, "App-wide Protective Proxy active on " + proxy.getLocalEndpoint(), Toast.LENGTH_SHORT).show();
             } else {
                 proxy.stop();
                 Toast.makeText(activity, "Protective Proxy disabled", Toast.LENGTH_SHORT).show();
             }
             StudioProtectiveProxyServer.syncTermuxProxyConfig(activity);
+            refreshUi.run();
+        });
+
+        swTrackers.setOnCheckedChangeListener((b, isChecked) -> {
+            if (syncing[0]) return;
+            StudioPrefsManager.getSharedPreferences(activity).edit()
+                .putBoolean(StudioProtectiveProxyServer.PREF_CROSS_APP_TRACKER_SHIELD, isChecked).apply();
             refreshUi.run();
         });
 
@@ -248,33 +258,44 @@ public final class StudioProxyDialog {
         });
 
         feedBtn.setOnClickListener(v -> {
-            Toast.makeText(activity, "Refreshing URLhaus & Phishing Army threat feeds…", Toast.LENGTH_SHORT).show();
+            Toast.makeText(activity, "Refreshing tracker, malware & phishing feeds…", Toast.LENGTH_SHORT).show();
             sProxyUiExecutor.execute(() -> {
                 int count = proxy.refreshThreatFeedsBlocking();
                 new Handler(Looper.getMainLooper()).post(() -> {
-                    Toast.makeText(activity, "Threat feeds updated (" + count + " signatures)", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, "Shield feeds updated (" + count + " signatures)", Toast.LENGTH_SHORT).show();
                     refreshUi.run();
                 });
             });
         });
 
         testBtn.setOnClickListener(v -> sProxyUiExecutor.execute(() -> {
+            StudioProtectiveProxyServer.installAppWideProtection(activity);
             if (!proxy.isRunning()) proxy.start();
-            int code = -1;
+            int malwareCode = -1;
+            int trackerCode = -1;
             try {
                 Proxy javaProxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", proxy.getBoundPort()));
-                HttpURLConnection conn = (HttpURLConnection) new URL("http://malware.testcategory.com/").openConnection(javaProxy);
-                conn.setConnectTimeout(4000);
-                conn.setReadTimeout(4000);
-                code = conn.getResponseCode();
-                conn.disconnect();
+                HttpURLConnection c1 = (HttpURLConnection) new URL("http://malware.testcategory.com/").openConnection(javaProxy);
+                c1.setConnectTimeout(4000);
+                c1.setReadTimeout(4000);
+                malwareCode = c1.getResponseCode();
+                c1.disconnect();
             } catch (Throwable ignored) {}
-            final int finalCode = code;
+            try {
+                // Uses the app-wide default ProxySelector (no explicit Proxy passed) to verify entire-app tracker interception!
+                HttpURLConnection c2 = (HttpURLConnection) new URL("http://app-measurement.com/?fbclid=test123").openConnection();
+                c2.setConnectTimeout(4000);
+                c2.setReadTimeout(4000);
+                trackerCode = c2.getResponseCode();
+                c2.disconnect();
+            } catch (Throwable ignored) {}
+            final int mCode = malwareCode;
+            final int tCode = trackerCode;
             new Handler(Looper.getMainLooper()).post(() -> {
                 Toast.makeText(activity,
-                    finalCode == 403
-                        ? "Self-Test PASSED: Malware test domain blocked (HTTP 403)!"
-                        : "Self-Test finished (HTTP " + finalCode + ")",
+                    (mCode == 403 && tCode == 403)
+                        ? "Self-Test PASSED: App-wide tracker & malware shield active (HTTP 403)!"
+                        : "Self-Test: malware=" + mCode + ", cross-app tracker=" + tCode,
                     Toast.LENGTH_LONG).show();
                 refreshUi.run();
             });

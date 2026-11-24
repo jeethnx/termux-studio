@@ -382,6 +382,10 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         checkAndScrollToSession(session);
         updateBackgroundColor();
 
+        if (mActivity.getNativeUpgradeController() != null) {
+            mActivity.getNativeUpgradeController().onCurrentSessionChanged(session);
+        }
+
         // Re-bind the drawer rows so the active stadium pill follows the current session.
         termuxSessionListNotifyUpdated();
     }

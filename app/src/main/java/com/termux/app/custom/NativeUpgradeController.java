@@ -126,11 +126,22 @@ public class NativeUpgradeController {
         (sharedPreferences, key) -> onPreferenceChanged(key);
     private final Runnable mRefreshStatusIconsRunnable = this::refreshStatusIconsNow;
 
-    // Proxy injector reachability (probed off the main thread; drives the HUD VPN icon).
+    // Proxy injector reachability & live PRoot distro detection (probed off the main thread).
     private volatile boolean mProxyReachable = false;
+    @Nullable private volatile String mLiveActiveDistro = null;
     private final AtomicBoolean mProxyProbeRunning = new AtomicBoolean(false);
+    private final AtomicBoolean mDistroProbeRunning = new AtomicBoolean(false);
     private final ExecutorService mProxyProbeExecutor = Executors.newSingleThreadExecutor();
     private static final int PROXY_PROBE_TIMEOUT_MS = 350;
+    private static final long DISTRO_WATCH_INTERVAL_MS = 1500L;
+    private final Runnable mDistroSyncRunnable = this::syncActiveDistroStateAsync;
+    private final Runnable mPeriodicDistroWatchRunnable = new Runnable() {
+        @Override
+        public void run() {
+            syncActiveDistroStateAsync();
+            mMainHandler.postDelayed(this, DISTRO_WATCH_INTERVAL_MS);
+        }
+    };
     private ConnectivityManager.NetworkCallback mDefaultNetworkCallback;
     private ConnectivityManager.NetworkCallback mWifiNetworkCallback;
     private ContentObserver mAdbSettingsObserver;
@@ -192,7 +203,10 @@ public class NativeUpgradeController {
         StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
         applyAllPreferences();
         applyTurboWakeLock();
+        syncActiveDistroStateAsync();
         refreshStatusIcons();
+        mMainHandler.removeCallbacks(mPeriodicDistroWatchRunnable);
+        mMainHandler.postDelayed(mPeriodicDistroWatchRunnable, DISTRO_WATCH_INTERVAL_MS);
 
         if (mServerPill != null) mServerPill.applyTheme();
         if (mLoadingOverlay != null) mLoadingOverlay.applyTheme();
@@ -207,6 +221,8 @@ public class NativeUpgradeController {
 
     /** Called from {@code TermuxActivity.onStop()}: no need to poll the servers while invisible. */
     public void onStop() {
+        mMainHandler.removeCallbacks(mPeriodicDistroWatchRunnable);
+        mMainHandler.removeCallbacks(mDistroSyncRunnable);
         RemoteServerManager.getInstance(mActivity).stopPolling();
         StudioErrorLogManager.getInstance(mActivity).stopWatching();
         if (mAiPanelController != null) mAiPanelController.onStop();
@@ -282,6 +298,10 @@ public class NativeUpgradeController {
             case StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED:
             case StudioPrefsManager.KEY_STUDIO_PROXY_ENDPOINT:
                 StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
+                refreshStatusIcons();
+                break;
+            case "active_distro_name":
+                mLiveActiveDistro = getSharedPreferences().getString("active_distro_name", null);
                 refreshStatusIcons();
                 break;
             case StudioAiConfig.PREF_AI_FEATURES_ENABLED:
@@ -764,6 +784,9 @@ public class NativeUpgradeController {
                 }
             }
         }
+        if (session == mActivity.getCurrentSession()) {
+            scheduleDistroSyncDebounced(350L);
+        }
         if (mHudAutoHidden || mWelcomeHud == null || mWelcomeHud.getVisibility() != View.VISIBLE) return;
         if (!CharcoalPreferences.HUD_MODE_AUTOHIDE.equals(mHudMode)) return;
         if (session == null) return;
@@ -776,16 +799,91 @@ public class NativeUpgradeController {
 
     public void onShellPromptReady(@NonNull TerminalSession session) {
         if (mAiCopilotEngine != null) mAiCopilotEngine.onShellPromptReady(session);
+        if (session == mActivity.getCurrentSession()) syncActiveDistroStateAsync();
     }
 
     public void onShellCommandStarted(@NonNull TerminalSession session) {
         if (mCodePreviewEngine != null) mCodePreviewEngine.onShellCommandStarted(session);
         if (mAiCopilotEngine != null) mAiCopilotEngine.onShellCommandStarted(session);
+        if (session == mActivity.getCurrentSession()) scheduleDistroSyncDebounced(250L);
     }
 
     public void onShellCommandFinished(@NonNull TerminalSession session, int exitCode) {
         if (mCodePreviewEngine != null) mCodePreviewEngine.onShellCommandFinished(session);
         if (mAiCopilotEngine != null) mAiCopilotEngine.onShellCommandFinished(session, exitCode);
+        if (session == mActivity.getCurrentSession()) syncActiveDistroStateAsync();
+    }
+
+    public void onCurrentSessionChanged(@Nullable TerminalSession session) {
+        syncActiveDistroStateAsync();
+    }
+
+    public void setImmediateActiveDistro(@Nullable String distro) {
+        mLiveActiveDistro = distro;
+        refreshStatusIcons();
+    }
+
+    private void scheduleDistroSyncDebounced(long delayMs) {
+        mMainHandler.removeCallbacks(mDistroSyncRunnable);
+        mMainHandler.postDelayed(mDistroSyncRunnable, delayMs);
+    }
+
+    /**
+     * Inspects the foreground {@link TerminalSession}'s live {@code /proc} process tree off the UI
+     * thread so {@code mIconDistroUser} always lights up whenever Debian, Ubuntu, or Alpine is active
+     * (whether entered via HUD, Settings, boot script, tab switch, or manual {@code proot-distro login})
+     * and turns off immediately upon exiting back to Native Termux.
+     */
+    public void syncActiveDistroStateAsync() {
+        if (EnvironmentLoginDialog.isSetupInProgress()) {
+            String pending = getSharedPreferences().getString("active_distro_name", null);
+            if (isSupportedDistroId(pending)) {
+                mLiveActiveDistro = pending;
+                refreshStatusIcons();
+            }
+            return;
+        }
+        if (!mDistroProbeRunning.compareAndSet(false, true)) return;
+        final TerminalSession session = mActivity.getCurrentSession();
+        try {
+            mProxyProbeExecutor.execute(() -> {
+                String detected = null;
+                try {
+                    detected = StudioEnvironmentBridge.detectActiveDistroForSession(session);
+                    // Within 2.5s of a fresh distro session launch, keep the newly requested distro lit while bash forks proot.
+                    if (detected == null && session != null && session.isRunning()
+                        && (android.os.SystemClock.elapsedRealtime() - StudioPrefsManager.sLastDistroLaunchMs) < 2500L) {
+                        String sessionName = session.mSessionName != null
+                            ? session.mSessionName.trim().toLowerCase(java.util.Locale.ROOT) : "";
+                        if (isSupportedDistroId(sessionName)) {
+                            detected = sessionName;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    mDistroProbeRunning.set(false);
+                }
+
+                String prev = mLiveActiveDistro;
+                String stored = getSharedPreferences().getString("active_distro_name", null);
+                mLiveActiveDistro = detected;
+                if (!java.util.Objects.equals(detected, stored)) {
+                    SharedPreferences.Editor ed = getSharedPreferences().edit();
+                    if (detected != null) ed.putString("active_distro_name", detected);
+                    else ed.remove("active_distro_name");
+                    ed.apply();
+                }
+                if (!java.util.Objects.equals(detected, prev) || !java.util.Objects.equals(detected, stored)) {
+                    refreshStatusIcons();
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            mDistroProbeRunning.set(false);
+        }
+    }
+
+    private static boolean isSupportedDistroId(@Nullable String id) {
+        return "debian".equalsIgnoreCase(id) || "ubuntu".equalsIgnoreCase(id) || "alpine".equalsIgnoreCase(id);
     }
 
     /** Accepts active inline ghost text (Tab / Right Arrow at EOL). Returns true if consumed. */
@@ -825,7 +923,10 @@ public class NativeUpgradeController {
         tintStatusIcon(mIconShizuku, SystemTelemetryHelper.isShizukuActive());
         tintStatusIcon(mIconVpn, isTunnelActive());
         tintStatusIcon(mIconServer, !RemoteServerManager.getInstance(mActivity).getConnected().isEmpty());
-        boolean distroActive = StudioPrefsManager.getSharedPreferences(mActivity).getString("active_distro_name", null) != null;
+        String activeDistro = mLiveActiveDistro != null
+            ? mLiveActiveDistro
+            : StudioPrefsManager.getSharedPreferences(mActivity).getString("active_distro_name", null);
+        boolean distroActive = isSupportedDistroId(activeDistro);
         tintStatusIcon(mIconDistroUser, distroActive);
         boolean aiActivated = StudioAiConfig.isAiUiAvailable(mActivity);
         View aiVisTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
@@ -1097,8 +1198,10 @@ public class NativeUpgradeController {
     }
 
     private void onDistroIconClicked() {
-        String active = getSharedPreferences().getString("active_distro_name", null);
-        String currentLabel = (active == null || "native".equalsIgnoreCase(active))
+        String detectedNow = StudioEnvironmentBridge.detectActiveDistroForSession(mActivity.getCurrentSession());
+        String active = detectedNow != null ? detectedNow : (mLiveActiveDistro != null ? mLiveActiveDistro : getSharedPreferences().getString("active_distro_name", null));
+        if (!isSupportedDistroId(active)) active = null;
+        String currentLabel = active == null
             ? "Native Termux"
             : (active.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + active.substring(1));
         final String[] options = {

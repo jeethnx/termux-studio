@@ -12,25 +12,53 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.PopupWindow;
 
+import androidx.annotation.NonNull;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
 import androidx.core.view.WindowInsetsCompat;
 
 import com.termux.x11.MainActivity;
 
+import java.util.List;
+
 public class ImeHeightProvider {
     // Reports the soft keyboard height so the activity window never has to resize for it.
-    // WindowInsetsCompat.Type.ime() is only reliable since API 30; below that the height comes from
+    // WindowInsetsCompat.Type.ime() is reliable since API 30; below that the height comes from
     // an invisible zero-width PopupWindow which declares ADJUST_RESIZE and is resized by the system
-    // in the activity's stead. For the technique, see https://github.com/turnsk/keyboardheight
+    // in the activity's stead.
 
     public static void assistActivity(MainActivity activity) {
         FrameLayout content = activity.findViewById(android.R.id.content);
 
         if (SDK_INT >= VERSION_CODES.R) {
-            ViewCompat.setOnApplyWindowInsetsListener(activity.getWindow().getDecorView(), (v, insets) -> {
-                report(activity, content, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom, insets);
+            View decor = activity.getWindow().getDecorView();
+            ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+                int rawBottom = insets.isVisible(WindowInsetsCompat.Type.ime())
+                        ? insets.getInsets(WindowInsetsCompat.Type.ime()).bottom : 0;
+                reportApi30(activity, content, rawBottom, insets);
                 return ViewCompat.onApplyWindowInsets(v, insets);
             });
+            ViewCompat.setWindowInsetsAnimationCallback(decor,
+                    new WindowInsetsAnimationCompat.Callback(WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                        @NonNull
+                        @Override
+                        public WindowInsetsCompat onProgress(@NonNull WindowInsetsCompat insets,
+                                                             @NonNull List<WindowInsetsAnimationCompat> runningAnimations) {
+                            int rawBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+                            reportApi30(activity, content, rawBottom, insets);
+                            return insets;
+                        }
+
+                        @Override
+                        public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
+                            WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(decor);
+                            if (rootInsets != null) {
+                                int rawBottom = rootInsets.isVisible(WindowInsetsCompat.Type.ime())
+                                        ? rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom : 0;
+                                reportApi30(activity, content, rawBottom, rootInsets);
+                            }
+                        }
+                    });
             return;
         }
 
@@ -59,17 +87,27 @@ public class ImeHeightProvider {
             DisplayMetrics metrics = new DisplayMetrics();
             activity.getRealMetrics(metrics);
 
-            report(activity, content, metrics.heightPixels - visibleFrame.bottom, ViewCompat.getRootWindowInsets(content));
+            reportLegacy(activity, content, metrics.heightPixels - visibleFrame.bottom, ViewCompat.getRootWindowInsets(content));
         });
     }
 
-    // Both sources measure from the bottom of the screen, so they include the navigation bar
-    // whenever it is shown below the keyboard - that space is already handled by fitsSystemWindows.
-    private static void report(MainActivity activity, FrameLayout content, int bottom, WindowInsetsCompat insets) {
+    private static void reportApi30(MainActivity activity, FrameLayout content, int bottom, WindowInsetsCompat insets) {
+        View child = content.getChildAt(0);
+        int imeHeight = 0;
+        if (!SamsungDexUtils.checkDeXEnabled(activity) && !activity.isInPictureInPictureMode()) {
+            int navBottom = (insets != null && child != null && child.getFitsSystemWindows())
+                    ? insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom : 0;
+            imeHeight = Math.max(0, bottom - navBottom);
+        }
+        activity.setImeHeight(imeHeight);
+    }
+
+    // Legacy (< API 30) popup measurement from bottom of screen.
+    private static void reportLegacy(MainActivity activity, FrameLayout content, int bottom, WindowInsetsCompat insets) {
         View child = content.getChildAt(0);
         int imeHeight = 0;
         if (activity.hasWindowFocus() && !SamsungDexUtils.checkDeXEnabled(activity) && !activity.isInPictureInPictureMode()) {
-            int navBottom = (insets != null && child.getFitsSystemWindows())
+            int navBottom = (insets != null && child != null && child.getFitsSystemWindows())
                     ? insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom : 0;
             imeHeight = Math.max(0, bottom - navBottom);
         }

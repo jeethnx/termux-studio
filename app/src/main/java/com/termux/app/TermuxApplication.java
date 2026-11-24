@@ -71,6 +71,10 @@ public class TermuxApplication extends LorieApp {
         if (isTermuxFilesDirectoryAccessible) {
             TermuxShellEnvironment.writeEnvironmentToFile(this);
         }
+
+        // Protect the entire app process from cross-app trackers & malware by default from startup
+        com.termux.app.custom.StudioProtectiveProxyServer.installAppWideProtection(context);
+        com.termux.app.custom.StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(context);
     }
 
     public static void setLogConfig(Context context) {

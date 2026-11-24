@@ -70,6 +70,7 @@ public final class StudioProtectiveProxyServer {
     public static final int TOR_SOCKS_PORT = 9050;
 
     public static final String PREF_DOH_MALWARE_FILTER = "studio_proxy_doh_malware_filter";
+    public static final String PREF_CROSS_APP_TRACKER_SHIELD = "studio_proxy_tracker_shield";
     public static final String PREF_STRIP_HEADERS = "studio_proxy_strip_headers";
     public static final String PREF_NORMALIZE_UA = "studio_proxy_normalize_ua";
     public static final String PREF_TOR_CHAIN = "studio_proxy_tor_chain";
@@ -81,13 +82,15 @@ public final class StudioProtectiveProxyServer {
 
     private static final String[] THREAT_FEED_URLS = new String[] {
         "https://urlhaus.abuse.ch/downloads/hostfile/",
-        "https://phishing.army/download/phishing_army_blocklist.txt"
+        "https://phishing.army/download/phishing_army_blocklist.txt",
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+        "https://v.firebog.net/hosts/Easyprivacy.txt"
     };
 
     private static final String THREAT_CACHE_FILE = "studio_proxy_threat_feed.txt";
     private static final long FEED_REFRESH_INTERVAL_MS = 12L * 60L * 60L * 1000L; // 12 hours
     private static final long DNS_CACHE_TTL_MS = 5L * 60L * 1000L; // 5 minutes
-    private static final int MAX_BLOCKLIST_ENTRIES = 60_000;
+    private static final int MAX_BLOCKLIST_ENTRIES = 120_000;
 
     /** Legitimate Termux, Linux, and developer domains that must never be false-positived. */
     private static final Set<String> SAFE_ALLOWLIST = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
@@ -111,28 +114,67 @@ public final class StudioProtectiveProxyServer {
         }
     }
 
-    /** Built-in baseline malware/phishing/cryptojacking/telemetry domains active immediately offline. */
+    /** Built-in baseline malware/phishing/cryptojacking domains active immediately offline. */
     private static final Set<String> BUILTIN_THREAT_DOMAINS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "malware.testcategory.com", "eicar.org", "testsafebrowsing.appspot.com",
         "coinhive.com", "coin-hive.com", "authedmine.com", "cryptoloot.pro", "minero.cc",
-        "webminepool.com", "jsecoin.com", "ppoi.org", "monerominer.rocks", "browsermine.com",
+        "webminepool.com", "jsecoin.com", "ppoi.org", "monerominer.rocks", "browsermine.com"
+    )));
+
+    /**
+     * Built-in cross-app mobile attribution, fingerprinting, ad-SDK, and telemetry domains used by
+     * third-party Android apps and embedded SDKs to track users across apps.
+     */
+    private static final Set<String> BUILTIN_CROSS_APP_TRACKER_DOMAINS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        // Google / Firebase / AdMob cross-app measurement & ad networks
         "doubleclick.net", "adservice.google.com", "pagead2.googlesyndication.com",
-        "googleadservices.com", "ads.facebook.com", "pixel.facebook.com", "an.facebook.com",
-        "ads.tiktok.com", "analytics.tiktok.com", "log-va.tiktokv.com",
-        "telemetry.mozilla.org", "vortex.data.microsoft.com", "watson.telemetry.microsoft.com",
-        "app-measurement.com", "firebase-settings.crashlytics.com", "metrics.icloud.com",
+        "googleadservices.com", "google-analytics.com", "analytics.google.com",
+        "app-measurement.com", "firebase-settings.crashlytics.com", "crashlyticsreports-pa.googleapis.com",
+        "firebasedynamiclinks.googleapis.com", "admob.com",
+        // Meta / Facebook / Instagram cross-app SDK & pixel
+        "ads.facebook.com", "pixel.facebook.com", "an.facebook.com", "connect.facebook.net",
+        // TikTok / ByteDance cross-app SDK & telemetry
+        "ads.tiktok.com", "analytics.tiktok.com", "business-api.tiktok.com",
+        "log-va.tiktokv.com", "mon.tiktokv.com", "log.byteoversea.com", "pangolin-sdk-toutiao.com",
+        // Cross-app mobile attribution & deep-link fingerprinting SDKs
+        "branch.io", "app.link", "bnc.lt", "adjust.com", "adj.st", "adjust.world",
+        "appsflyer.com", "onelink.me", "appsflyersdk.com", "kochava.com", "singular.net", "sng.link",
+        // Mobile ad SDKs & mediation networks
+        "applovin.com", "applvn.com", "unityads.unity3d.com", "cdp.cloud.unity3d.com",
+        "supersonicads.com", "ironsrc.mobi", "is.com", "vungle.com", "liftoff.io",
+        "chartboost.com", "inmobi.com", "rayjump.com", "mintegral.com", "startappservice.com",
+        // Cross-app push/engagement & behavioral analytics SDKs
+        "onesignal.com", "braze.com", "iad-01.braze.com", "appboy.com", "clevertap-prod.com", "wzrkt.com",
+        "mixpanel.com", "segment.io", "segment.com", "amplitude.com", "flurry.com",
+        "hotjar.com", "fullstory.com", "clarity.ms", "mouseflow.com", "leanplum.com", "iterable.com",
+        // Programmatic ad exchanges & verification trackers
         "scorecardresearch.com", "quantserve.com", "taboola.com", "outbrain.com",
-        "criteo.com", "rubiconproject.com", "pubmatic.com", "adnxs.com", "openx.net",
-        "moatads.com", "branch.io", "adjust.com", "appsflyer.com", "mixpanel.com",
-        "segment.io", "amplitude.com", "hotjar.com", "fullstory.com"
+        "criteo.com", "criteo.net", "rubiconproject.com", "pubmatic.com", "adnxs.com", "openx.net",
+        "moatads.com", "adsafeprotected.com", "doubleverify.com", "casalemedia.com", "indexww.com",
+        // OEM & OS cross-app telemetry beacons
+        "telemetry.mozilla.org", "vortex.data.microsoft.com", "watson.telemetry.microsoft.com",
+        "metrics.icloud.com", "appmetrica.yandex.ru", "appmetrica.yandex.net", "mc.yandex.ru",
+        "tracking.miui.com", "data.mistat.xiaomi.com", "smetrics.samsung.com",
+        "metrics.data.hicloud.com", "adsfs.oppomobile.com", "tr.snapchat.com", "sc-analytics.appspot.com"
     )));
 
     private static final Set<String> STRIPPED_HEADERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "x-forwarded-for", "x-real-ip", "via", "forwarded", "client-ip", "x-client-ip",
-        "true-client-ip", "cf-connecting-ip", "referer", "dnt", "proxy-connection",
-        "proxy-authorization", "x-requested-with", "sec-ch-ua", "sec-ch-ua-mobile",
+        "true-client-ip", "cf-connecting-ip", "referer", "dnt", "sec-gpc", "proxy-connection",
+        "proxy-authorization", "x-requested-with", "x-att-deviceid", "x-wap-profile",
+        "x-uidh", "x-network-info", "x-iorg-bs", "sec-ch-ua", "sec-ch-ua-mobile",
         "sec-ch-ua-platform", "sec-ch-ua-full-version-list", "sec-ch-ua-arch", "sec-ch-ua-model"
     )));
+
+    /** Cross-app click IDs and campaign tracking parameters stripped from URLs. */
+    private static final Set<String> CROSS_APP_TRACKING_PARAMS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "ttclid", "twclid",
+        "igshid", "igsh", "mc_eid", "yclid", "_hsenc", "_hsmi", "mkt_tok", "vero_id",
+        "oly_enc_id", "oly_anon_id", "rb_clickid", "s_kwcid", "_branch_match_id", "_branch_referrer",
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id"
+    )));
+
+    private static final AtomicBoolean sAppWideSelectorInstalled = new AtomicBoolean(false);
 
     private static final class DnsCacheEntry {
         final @Nullable InetAddress address;
@@ -268,8 +310,80 @@ public final class StudioProtectiveProxyServer {
         });
     }
 
+    /**
+     * Installs an app-wide JVM {@link java.net.ProxySelector} and system proxy properties so ALL
+     * outbound HTTP/HTTPS/WebSocket traffic across the entire Android app (not just shell tools)
+     * is automatically protected against trackers, fingerprinting headers, and malware by default.
+     */
+    public static void installAppWideProtection(@NonNull Context context) {
+        final Context appCtx = context.getApplicationContext();
+        migrateLegacyProxyPrefsOnce(appCtx);
+        if (sAppWideSelectorInstalled.compareAndSet(false, true)) {
+            final java.net.ProxySelector fallback = java.net.ProxySelector.getDefault();
+            java.net.ProxySelector.setDefault(new java.net.ProxySelector() {
+                @Override
+                public List<java.net.Proxy> select(URI uri) {
+                    if (uri != null) {
+                        String scheme = uri.getScheme();
+                        String host = uri.getHost();
+                        if (scheme != null && host != null
+                            && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
+                                || "ws".equalsIgnoreCase(scheme) || "wss".equalsIgnoreCase(scheme))
+                            && !isLocalOrPrivateHost(host)
+                            && StudioPrefsManager.isProxyTunnelEnabled(appCtx)) {
+                            StudioProtectiveProxyServer srv = getInstance(appCtx);
+                            if (!srv.isRunning()) {
+                                ensureRunningIfEnabledAsync(appCtx);
+                            }
+                            int port = srv.mBoundPort > 0 ? srv.mBoundPort : DEFAULT_LISTEN_PORT;
+                            return Collections.singletonList(
+                                new java.net.Proxy(java.net.Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", port)));
+                        }
+                    }
+                    if (fallback != null && uri != null) {
+                        try {
+                            return fallback.select(uri);
+                        } catch (Throwable ignored) {}
+                    }
+                    return Collections.singletonList(java.net.Proxy.NO_PROXY);
+                }
+
+                @Override
+                public void connectFailed(URI uri, java.net.SocketAddress sa, IOException ioe) {
+                    if (fallback != null && uri != null && sa != null && ioe != null) {
+                        try {
+                            fallback.connectFailed(uri, sa, ioe);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            });
+        }
+        syncJvmProxyProperties(appCtx);
+    }
+
+    private static void syncJvmProxyProperties(@NonNull Context context) {
+        try {
+            boolean enabled = StudioPrefsManager.isProxyTunnelEnabled(context);
+            StudioProtectiveProxyServer inst = sInstance;
+            int port = (inst != null && inst.mBoundPort > 0) ? inst.mBoundPort : DEFAULT_LISTEN_PORT;
+            if (enabled) {
+                String p = String.valueOf(port);
+                System.setProperty("http.proxyHost", "127.0.0.1");
+                System.setProperty("http.proxyPort", p);
+                System.setProperty("https.proxyHost", "127.0.0.1");
+                System.setProperty("https.proxyPort", p);
+                System.setProperty("http.nonProxyHosts", "localhost|127.*|[::1]|10.*|192.168.*|*.local");
+            } else {
+                System.clearProperty("http.proxyHost");
+                System.clearProperty("http.proxyPort");
+                System.clearProperty("https.proxyHost");
+                System.clearProperty("https.proxyPort");
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public synchronized void ensureRunningIfEnabled() {
-        migrateLegacyProxyPrefsOnce(mAppContext);
+        installAppWideProtection(mAppContext);
         if (StudioPrefsManager.isProxyTunnelEnabled(mAppContext)) {
             if (!isRunning()) start();
             else syncTermuxProxyConfig(mAppContext);
@@ -278,6 +392,7 @@ public final class StudioProtectiveProxyServer {
         } else {
             syncTermuxProxyConfig(mAppContext);
         }
+        syncJvmProxyProperties(mAppContext);
     }
 
     /**
@@ -323,7 +438,9 @@ public final class StudioProtectiveProxyServer {
     }
 
     public int getThreatSignatureCount() {
-        return BUILTIN_THREAT_DOMAINS.size() + mDynamicBlocklist.size();
+        int base = BUILTIN_THREAT_DOMAINS.size()
+            + (isCrossAppTrackerShieldEnabled(mAppContext) ? BUILTIN_CROSS_APP_TRACKER_DOMAINS.size() : 0);
+        return base + mDynamicBlocklist.size();
     }
 
     @NonNull
@@ -335,6 +452,10 @@ public final class StudioProtectiveProxyServer {
 
     public static boolean isDohMalwareFilterEnabled(@NonNull Context context) {
         return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_DOH_MALWARE_FILTER, true);
+    }
+
+    public static boolean isCrossAppTrackerShieldEnabled(@NonNull Context context) {
+        return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_CROSS_APP_TRACKER_SHIELD, true);
     }
 
     public static boolean isStripHeadersEnabled(@NonNull Context context) {
@@ -423,6 +544,7 @@ public final class StudioProtectiveProxyServer {
                 }
             }
             StudioEnvironmentBridge.syncProxyEnvFile(context);
+            syncJvmProxyProperties(context);
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed syncing Termux proxy config: " + t.getMessage());
         }
@@ -481,7 +603,7 @@ public final class StudioProtectiveProxyServer {
         for (String feedUrl : THREAT_FEED_URLS) {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(feedUrl).openConnection();
+                conn = (HttpURLConnection) new URL(feedUrl).openConnection(java.net.Proxy.NO_PROXY);
                 conn.setConnectTimeout(6000);
                 conn.setReadTimeout(8000);
                 conn.setRequestProperty("User-Agent", "Termux-Studio-Shield/1.0");
@@ -590,20 +712,24 @@ public final class StudioProtectiveProxyServer {
         return false;
     }
 
-    /** Checks exact domain + parent suffix match against threat blocklists. */
+    /** Checks exact domain + parent suffix match against malware and cross-app tracker blocklists. */
     @Nullable
     public String checkBlocklistReason(@NonNull String rawHost) {
         String host = rawHost.toLowerCase(Locale.ROOT).trim();
         if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
         if (host.isEmpty() || isLocalOrPrivateHost(host) || isAllowlisted(host)) return null;
 
+        boolean blockTrackers = isCrossAppTrackerShieldEnabled(mAppContext);
         String cur = host;
         while (true) {
             if (BUILTIN_THREAT_DOMAINS.contains(cur)) {
-                return "Blocked malware/tracker domain (" + cur + ")";
+                return "Blocked malware/phishing domain (" + cur + ")";
+            }
+            if (blockTrackers && BUILTIN_CROSS_APP_TRACKER_DOMAINS.contains(cur)) {
+                return "Blocked cross-app tracker/SDK (" + cur + ")";
             }
             if (mDynamicBlocklist.contains(cur)) {
-                return "Blocked by live threat feed (" + cur + ")";
+                return "Blocked by threat/tracker feed (" + cur + ")";
             }
             int dot = cur.indexOf('.');
             if (dot <= 0 || dot == cur.length() - 1) break;
@@ -611,6 +737,46 @@ public final class StudioProtectiveProxyServer {
             if (!cur.contains(".")) break;
         }
         return null;
+    }
+
+    /**
+     * Strips cross-app click-ID and attribution query parameters (such as {@code fbclid},
+     * {@code gclid}, {@code ttclid}, {@code igshid}, {@code utm_*}, {@code _branch_match_id}) from
+     * URLs shared into Termux Studio from other apps or sent over plain HTTP.
+     */
+    @NonNull
+    public static String sanitizeCrossAppUrl(@NonNull Context context, @Nullable String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty() || !isCrossAppTrackerShieldEnabled(context)) {
+            return rawUrl != null ? rawUrl : "";
+        }
+        int qIdx = rawUrl.indexOf('?');
+        if (qIdx < 0 || qIdx == rawUrl.length() - 1) return rawUrl;
+
+        int fragIdx = rawUrl.indexOf('#', qIdx);
+        String base = rawUrl.substring(0, qIdx);
+        String query = fragIdx >= 0 ? rawUrl.substring(qIdx + 1, fragIdx) : rawUrl.substring(qIdx + 1);
+        String fragment = fragIdx >= 0 ? rawUrl.substring(fragIdx) : "";
+
+        String cleanedQuery = stripTrackingQueryParams(query);
+        return cleanedQuery.isEmpty() ? (base + fragment) : (base + "?" + cleanedQuery + fragment);
+    }
+
+    @NonNull
+    private static String stripTrackingQueryParams(@NonNull String rawQuery) {
+        if (rawQuery.isEmpty()) return "";
+        String[] pairs = rawQuery.split("&");
+        StringBuilder kept = new StringBuilder(rawQuery.length());
+        for (String pair : pairs) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            String key = (eq >= 0 ? pair.substring(0, eq) : pair).toLowerCase(Locale.ROOT).trim();
+            if (CROSS_APP_TRACKING_PARAMS.contains(key) || key.startsWith("utm_")) {
+                continue;
+            }
+            if (kept.length() > 0) kept.append('&');
+            kept.append(pair);
+        }
+        return kept.toString();
     }
 
     private void recordBlocked(@NonNull String host, @NonNull String reason) {
@@ -799,6 +965,14 @@ public final class StudioProtectiveProxyServer {
             return;
         }
 
+        if (isCrossAppTrackerShieldEnabled(mAppContext)) {
+            int qPos = path.indexOf('?');
+            if (qPos >= 0 && qPos + 1 < path.length()) {
+                String cleanQ = stripTrackingQueryParams(path.substring(qPos + 1));
+                path = cleanQ.isEmpty() ? path.substring(0, qPos) : (path.substring(0, qPos + 1) + cleanQ);
+            }
+        }
+
         mProxiedCount.incrementAndGet();
         try {
             boolean strip = isStripHeadersEnabled(mAppContext);
@@ -831,6 +1005,9 @@ public final class StudioProtectiveProxyServer {
             }
             if (normUa && !sawUa) {
                 req.append("User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0\r\n");
+            }
+            if (strip) {
+                req.append("DNT: 1\r\nSec-GPC: 1\r\n");
             }
             req.append("Connection: close\r\n\r\n");
 
@@ -1000,7 +1177,7 @@ public final class StudioProtectiveProxyServer {
         for (String dohUrl : new String[] { DOH_QUAD9, DOH_CLOUDFLARE_SEC }) {
             try {
                 byte[] query = buildDnsQueryA(key);
-                HttpURLConnection conn = (HttpURLConnection) new URL(dohUrl).openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URL(dohUrl).openConnection(java.net.Proxy.NO_PROXY);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setConnectTimeout(3000);

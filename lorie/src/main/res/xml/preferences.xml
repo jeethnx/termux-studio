@@ -16,12 +16,12 @@
         <EditTextPreference app:key="displayResolutionCustom" app:defaultValue="1280x1024" app:useSimpleSummaryProvider="true" />
         <ListPreference app:key="displayFilteringMode" app:defaultValue="bilinear" app:entries="@array/displayFilteringVariants" app:entryValues="@array/displayFilteringVariants"  />
         <SwitchPreferenceCompat app:key="adjustResolution" app:defaultValue="false" />
-        <SwitchPreferenceCompat app:key="displayStretch" app:defaultValue="false" />
-        <SwitchPreferenceCompat app:key="Reseed" app:defaultValue="false" />
+        <SwitchPreferenceCompat app:key="displayStretch" app:defaultValue="true" />
+        <SwitchPreferenceCompat app:key="Reseed" app:defaultValue="true" />
         <SwitchPreferenceCompat app:key="PIP" app:defaultValue="false" />
-        <SwitchPreferenceCompat app:key="fullscreen" app:defaultValue="false" />
-        <ListPreference app:key="forceOrientation" app:defaultValue="auto" app:entries="@array/forceOrientationVariants" app:entryValues="@array/forceOrientationVariants" />
-        <SwitchPreferenceCompat app:key="hideCutout" app:defaultValue="false" />
+        <SwitchPreferenceCompat app:key="fullscreen" app:defaultValue="true" />
+        <ListPreference app:key="forceOrientation" app:defaultValue="landscape" app:entries="@array/forceOrientationVariants" app:entryValues="@array/forceOrientationVariants" />
+        <SwitchPreferenceCompat app:key="hideCutout" app:defaultValue="true" />
         <ListPreference app:key="screenIdleTimeout" app:defaultValue="system" app:entries="@array/screenIdleTimeoutEntries" app:entryValues="@array/screenIdleTimeoutValues" />
     </PreferenceScreen>
     <PreferenceScreen app:key="pointer">

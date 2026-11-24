@@ -505,4 +505,145 @@ public final class StudioEnvironmentBridge {
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
+
+    /**
+     * Detects whether the given {@link com.termux.terminal.TerminalSession} is currently running
+     * inside a Debian, Ubuntu, or Alpine PRoot environment by inspecting its live {@code /proc}
+     * process tree (covering HUD switcher, Settings, boot launcher, AND manual
+     * {@code proot-distro login <distro>} invocations in bash).
+     *
+     * @return {@code "debian"}, {@code "ubuntu"}, {@code "alpine"}, or {@code null} when in Native Termux.
+     */
+    @Nullable
+    public static String detectActiveDistroForSession(@Nullable com.termux.terminal.TerminalSession session) {
+        if (session == null || !session.isRunning()) return null;
+        try {
+            int rootPid = session.getPid();
+            if (rootPid > 0) {
+                String fromProc = detectDistroInProcessSubtree(rootPid);
+                if (fromProc != null) return fromProc;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    @Nullable
+    private static String detectDistroInProcessSubtree(int rootPid) {
+        File procDir = new File("/proc");
+        String[] entries = procDir.list();
+        if (entries == null || entries.length == 0) return null;
+
+        java.util.HashMap<Integer, java.util.List<Integer>> childrenByParent = new java.util.HashMap<>();
+        for (String name : entries) {
+            if (name == null || name.isEmpty()) continue;
+            char c0 = name.charAt(0);
+            if (c0 < '0' || c0 > '9') continue;
+            int pid;
+            try {
+                pid = Integer.parseInt(name);
+            } catch (NumberFormatException ignored) {
+                continue;
+            }
+            int ppid = readProcPpid(pid);
+            if (ppid > 0) {
+                java.util.List<Integer> kids = childrenByParent.get(ppid);
+                if (kids == null) {
+                    kids = new java.util.ArrayList<>(4);
+                    childrenByParent.put(ppid, kids);
+                }
+                kids.add(pid);
+            }
+        }
+
+        java.util.ArrayDeque<Integer> queue = new java.util.ArrayDeque<>();
+        java.util.HashSet<Integer> visited = new java.util.HashSet<>();
+        queue.add(rootPid);
+        visited.add(rootPid);
+
+        String matched = null;
+        while (!queue.isEmpty()) {
+            int pid = queue.poll();
+            String cmd = readProcCmdline(pid);
+            if (cmd != null && !cmd.isEmpty()) {
+                String d = matchDistroFromCmdline(cmd);
+                if (d != null) {
+                    matched = d;
+                }
+            }
+            java.util.List<Integer> kids = childrenByParent.get(pid);
+            if (kids != null) {
+                for (int child : kids) {
+                    if (visited.add(child)) {
+                        queue.add(child);
+                    }
+                }
+            }
+        }
+        return matched;
+    }
+
+    private static int readProcPpid(int pid) {
+        File statFile = new File("/proc/" + pid + "/stat");
+        byte[] buf = new byte[256];
+        int len;
+        try (FileInputStream fis = new FileInputStream(statFile)) {
+            len = fis.read(buf);
+        } catch (Throwable t) {
+            return -1;
+        }
+        if (len <= 0) return -1;
+        String s = new String(buf, 0, len, StandardCharsets.US_ASCII);
+        int closeParen = s.lastIndexOf(')');
+        if (closeParen < 0 || closeParen + 4 >= s.length()) return -1;
+        // Format after ')': " <state> <ppid> ..."
+        int stateSpace = closeParen + 2;
+        int ppidStart = s.indexOf(' ', stateSpace);
+        if (ppidStart < 0) return -1;
+        ppidStart++;
+        int ppidEnd = s.indexOf(' ', ppidStart);
+        if (ppidEnd < 0) ppidEnd = s.length();
+        try {
+            return Integer.parseInt(s.substring(ppidStart, ppidEnd).trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    @Nullable
+    private static String readProcCmdline(int pid) {
+        File cmdFile = new File("/proc/" + pid + "/cmdline");
+        byte[] buf = new byte[1536];
+        int len;
+        try (FileInputStream fis = new FileInputStream(cmdFile)) {
+            len = fis.read(buf);
+        } catch (Throwable t) {
+            return null;
+        }
+        if (len <= 0) return null;
+        for (int i = 0; i < len; i++) {
+            if (buf[i] == 0) buf[i] = (byte) ' ';
+        }
+        return new String(buf, 0, len, StandardCharsets.UTF_8).toLowerCase( java.util.Locale.ROOT);
+    }
+
+    @Nullable
+    private static String matchDistroFromCmdline(@NonNull String lowerCmd) {
+        for (String distro : StudioPrefsManager.SUPPORTED_DISTROS) {
+            if (lowerCmd.contains("/containers/" + distro + "/")
+                || lowerCmd.contains("/installed-rootfs/" + distro)
+                || lowerCmd.contains("studio_active_distro=" + distro)
+                || lowerCmd.contains("studio_env=" + distro)) {
+                return distro;
+            }
+        }
+        if (lowerCmd.contains("proot-distro") || lowerCmd.contains("studio-distro-boot")) {
+            String[] tokens = lowerCmd.split("\\s+");
+            for (String tok : tokens) {
+                for (String distro : StudioPrefsManager.SUPPORTED_DISTROS) {
+                    if (distro.equals(tok)) return distro;
+                }
+            }
+        }
+        return null;
+    }
 }

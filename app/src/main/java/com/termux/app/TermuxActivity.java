@@ -397,10 +397,25 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if ("native".equalsIgnoreCase(distroId) || "termux".equalsIgnoreCase(distroId)) {
             hideTerminalStatusOverlay();
             StudioPrefsManager.getSharedPreferences(this).edit().remove("active_distro_name").apply();
-            if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
-            if (mTermuxTerminalSessionActivityClient != null) {
-                com.termux.terminal.TerminalSession session = mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast();
-                if (session != null) session.mSessionName = "TERMUX";
+            if (mTermuxTerminalSessionActivityClient != null && mTermuxService != null) {
+                com.termux.terminal.TerminalSession nativeSession = null;
+                for (com.termux.shared.termux.shell.command.runner.terminal.TermuxSession ts : mTermuxService.getTermuxSessions()) {
+                    com.termux.terminal.TerminalSession s = ts != null ? ts.getTerminalSession() : null;
+                    if (s != null && s.isRunning()
+                        && com.termux.app.custom.StudioEnvironmentBridge.detectActiveDistroForSession(s) == null) {
+                        nativeSession = s;
+                        break;
+                    }
+                }
+                if (nativeSession != null) {
+                    mTermuxTerminalSessionActivityClient.setCurrentSession(nativeSession);
+                } else {
+                    mTermuxTerminalSessionActivityClient.addNewSession(false, "TERMUX");
+                }
+            }
+            if (mNativeUpgradeController != null) {
+                mNativeUpgradeController.syncActiveDistroStateAsync();
+                mNativeUpgradeController.refreshStatusIcons();
             }
             return;
         }
@@ -419,25 +434,31 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             showToast("Terminal service is not ready yet, please try again.", false);
             return false;
         }
+        final String cleanDistro = distro.trim().toLowerCase(java.util.Locale.ROOT);
         String[] args = {
             com.termux.app.custom.DistroLaunchScript.getScriptFile().getAbsolutePath(),
-            distro, user, createUser ? "create" : "login"
+            cleanDistro, user, createUser ? "create" : "login"
         };
         com.termux.shared.termux.shell.command.runner.terminal.TermuxSession termuxSession =
             mTermuxService.createTermuxSession(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", args, null,
-                TermuxConstants.TERMUX_HOME_DIR_PATH, false, distro.toUpperCase(java.util.Locale.ROOT));
+                TermuxConstants.TERMUX_HOME_DIR_PATH, false, cleanDistro.toUpperCase(java.util.Locale.ROOT));
         if (termuxSession == null) {
             hideTerminalStatusOverlay();
             showToast("Failed to start the " + distro + " session.", true);
             return false;
         }
         StudioPrefsManager.sLastDistroLaunchMs = android.os.SystemClock.elapsedRealtime();
+        StudioPrefsManager.getSharedPreferences(this).edit().putString("active_distro_name", cleanDistro).apply();
         mTermuxTerminalSessionActivityClient.setCurrentSession(termuxSession.getTerminalSession());
-        if (mNativeUpgradeController != null) mNativeUpgradeController.refreshStatusIcons();
+        if (mNativeUpgradeController != null) {
+            mNativeUpgradeController.setImmediateActiveDistro(cleanDistro);
+            mNativeUpgradeController.refreshStatusIcons();
+        }
         // Safety fallback so REASON_PROOT can never get stuck even if the shell starts silently.
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             if (mNativeUpgradeController != null) {
                 mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_PROOT);
+                mNativeUpgradeController.syncActiveDistroStateAsync();
             }
         }, 4000L);
         return true;
@@ -1099,7 +1120,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     public void finishActivityIfNotFinishing() {
         if (!TermuxActivity.this.isFinishing()) {
             try {
-                StudioPrefsManager.getSharedPreferences(this).edit().remove("active_distro_name").putString("studio_default_distro_env", "native").apply();
+                android.content.SharedPreferences.Editor ed = StudioPrefsManager.getSharedPreferences(this)
+                    .edit()
+                    .putString("studio_default_distro_env", "native");
+                if (mTermuxService == null || mTermuxService.getTermuxSessionsSize() == 0) {
+                    ed.remove("active_distro_name");
+                }
+                ed.apply();
                 StudioPrefsManager.sPendingTerminalCommand = null;
             } catch (Throwable ignored) {}
             finishAndRemoveTask();

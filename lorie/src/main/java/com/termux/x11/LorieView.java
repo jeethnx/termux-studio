@@ -46,6 +46,9 @@ import androidx.annotation.NonNull;
 import android.widget.FrameLayout;
 
 import androidx.core.math.MathUtils;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.termux.x11.input.InputStub;
 import com.termux.x11.utils.SamsungDexUtils;
@@ -453,13 +456,37 @@ public class LorieView extends FrameLayout implements InputStub {
         updateViewport();
     }
 
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return true;
+    }
+
     /** Shows or hides the soft keyboard for this view, the same way focusing an editable field would. */
     public void setKeyboardVisible(boolean visible) {
+        WindowInsetsControllerCompat controller = activity != null && activity.getWindow() != null
+                ? WindowCompat.getInsetsController(activity.getWindow(), this) : null;
         if (visible) {
+            setFocusable(true);
+            setFocusableInTouchMode(true);
             requestFocus();
-            mIMM.showSoftInput(this, 0);
-        } else
+            boolean shown = mIMM.showSoftInput(this, 0);
+            if (controller != null) {
+                controller.show(WindowInsetsCompat.Type.ime());
+            }
+            if (!shown) {
+                post(() -> {
+                    requestFocus();
+                    if (!mIMM.showSoftInput(this, 0) && controller != null) {
+                        controller.show(WindowInsetsCompat.Type.ime());
+                    }
+                });
+            }
+        } else {
+            if (controller != null) {
+                controller.hide(WindowInsetsCompat.Type.ime());
+            }
             mIMM.hideSoftInputFromWindow(getWindowToken(), 0);
+        }
     }
 
     public void toggleKeyboardVisible() {
@@ -779,9 +806,8 @@ public class LorieView extends FrameLayout implements InputStub {
         else
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_NORMAL;
         outAttrs.actionLabel = "↵";
-        // Note that IME_ACTION_NONE cannot be used as that makes it impossible to input newlines using the on-screen
-        // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        // Prevent fullscreen landscape extract-edit box so the X11 desktop remains visible and adapts above the keyboard.
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
         return mConnection;
     }
 

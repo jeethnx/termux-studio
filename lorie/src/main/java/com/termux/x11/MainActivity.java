@@ -312,12 +312,26 @@ public class MainActivity extends AppCompatActivity {
         instances.put(tag, new WeakReference<>(this));
 
         prefs = app.getPrefs(this);
+        if (!prefs.get().getBoolean("studio_x11_landscape_ime_v1", false)) {
+            prefs.get().edit()
+                    .putBoolean("studio_x11_landscape_ime_v1", true)
+                    .putString("forceOrientation", "landscape")
+                    .putBoolean("fullscreen", true)
+                    .putBoolean("hideCutout", true)
+                    .putBoolean("displayStretch", true)
+                    .putBoolean("Reseed", true)
+                    .putBoolean("adjustHeightForEK", true)
+                    .putBoolean("showIMEWhileExternalConnected", true)
+                    .commit();
+        }
         int modeValue = Integer.parseInt(prefs.touchMode.get()) - 1;
         if (modeValue > 2)
             prefs.touchMode.put("1");
 
         oldFullscreen = prefs.fullscreen.get();
         oldHideCutout = prefs.hideCutout.get();
+        orientation = getResources().getConfiguration().orientation;
+        densityDpi = getResources().getConfiguration().densityDpi;
 
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         setContentView(R.layout.main_activity);
@@ -1078,6 +1092,7 @@ public class MainActivity extends AppCompatActivity {
         // The system bars come back when the window loses focus.
         if (hasFocus && !redirected) {
             applyImmersiveMode();
+            ViewCompat.requestApplyInsets(getWindow().getDecorView());
             LorieView.markUserActivity();
             handler.removeCallbacks(screenIdleTimeoutCheck);
             checkScreenIdleTimeout();
@@ -1182,22 +1197,10 @@ public class MainActivity extends AppCompatActivity {
         int requestedOrientation;
         switch (isInMultiWindowMode() ? "auto" : prefs.forceOrientation.get()) {
             case "portrait": requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT; break;
-            case "landscape": requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE; break;
+            case "landscape": requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE; break;
             case "reverse portrait": requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT; break;
             case "reverse landscape": requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE; break;
             default: requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-        }
-
-        // A display ignoring orientation requests letterboxes the window into the requested
-        // proportions instead of rotating, leaving the rest of the screen unusable. The request is
-        // retried once the display changes, the next one may well honour it.
-        if (SDK_INT >= VERSION_CODES.R) {
-            WindowManager wm = getWindowManager();
-            Rect display = wm.getMaximumWindowMetrics().getBounds();
-            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && !wm.getCurrentWindowMetrics().getBounds().equals(display))
-                orientationDeniedAt = display;
-            if (display.equals(orientationDeniedAt))
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
         }
 
         if (getRequestedOrientation() != requestedOrientation)

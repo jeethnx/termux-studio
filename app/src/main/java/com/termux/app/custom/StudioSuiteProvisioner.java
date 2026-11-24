@@ -259,6 +259,7 @@ public final class StudioSuiteProvisioner {
             "export PULSE_SERVER=127.0.0.1\n" +
             "export GALLIUM_DRIVER=virpipe\n" +
             "export MESA_GL_VERSION_OVERRIDE=4.0\n" +
+            "[ -r \"$TMPDIR/.studio_proxy_env\" ] && . \"$TMPDIR/.studio_proxy_env\"\n" +
             "\n" +
             "if command -v virgl_test_server_android >/dev/null 2>&1; then\n" +
             "  pkill -9 -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
@@ -280,10 +281,13 @@ public final class StudioSuiteProvisioner {
             "  sleep 0.15\n" +
             "done\n" +
             "if [ \"$USE_FLUXBOX\" -eq 1 ]; then\n" +
+            "  mkdir -p \"$HOME/.fluxbox\"\n" +
+            "  printf 'session.screen0.toolbar.visible: false\\nsession.screen0.fullMaximization: false\\nsession.screen0.workspaces: 1\\nsession.appsFile: ~/.fluxbox/apps\\n' > \"$HOME/.fluxbox/init\"\n" +
+            "  printf '[app] (name=studioxterm)\\n  [Maximized] {yes}\\n  [Deco] {NORMAL}\\n[end]\\n[app] (name=aterm)\\n  [Maximized] {yes}\\n[end]\\n[app] (name=xterm)\\n  [Maximized] {yes}\\n[end]\\n' > \"$HOME/.fluxbox/apps\"\n" +
             "  nohup fluxbox </dev/null >/dev/null 2>&1 &\n" +
             "  if command -v tint2 >/dev/null 2>&1; then nohup tint2 </dev/null >/dev/null 2>&1 & fi\n" +
-            "  sleep 0.3\n" +
-            "  nohup xterm -bg '#121417' -fg '#ECEFF1' -title 'Termux Studio X11' -geometry 96x26+24+36 </dev/null >/dev/null 2>&1 &\n" +
+            "  sleep 0.6\n" +
+            "  nohup xterm -name studioxterm +sb -ls -bg '#121417' -fg '#ECEFF1' -cr '#2DD4BF' -title 'Termux Studio X11' </dev/null >/dev/null 2>&1 &\n" +
             "else\n" +
             "  nohup dbus-launch --exit-with-session xfce4-session </dev/null >/dev/null 2>&1 &\n" +
             "fi\n" +
