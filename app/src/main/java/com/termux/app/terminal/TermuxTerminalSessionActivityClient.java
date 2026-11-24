@@ -375,7 +375,9 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         int accent = StudioThemeEngine.getActivePalette(mActivity).primary;
         TerminalColors.COLOR_SCHEME.mDefaultColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
         TerminalColors.COLOR_SCHEME.mDefaultColors[254] = accent;
-        if (session.getEmulator() != null && session.getEmulator().mColors != null) {
+        if (session.getEmulator() != null) {
+            session.getEmulator().setInfiniteScrollbackEnabled(
+                StudioPrefsManager.isInfiniteScrollbackEnabled(mActivity));
             session.getEmulator().mColors.mCurrentColors[TextStyle.COLOR_INDEX_CURSOR] = accent;
             session.getEmulator().mColors.mCurrentColors[254] = accent;
         }
@@ -388,6 +390,24 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
 
         // Re-bind the drawer rows so the active stadium pill follows the current session.
         termuxSessionListNotifyUpdated();
+    }
+
+    /** Updates dynamic infinite-scrollback setting across all live terminal sessions. */
+    public void applyInfiniteScrollbackPreference() {
+        boolean enabled = StudioPrefsManager.isInfiniteScrollbackEnabled(mActivity);
+        TermuxService service = mActivity.getTermuxService();
+        if (service != null) {
+            for (TermuxSession ts : service.getTermuxSessions()) {
+                if (ts != null && ts.getTerminalSession() != null
+                    && ts.getTerminalSession().getEmulator() != null) {
+                    ts.getTerminalSession().getEmulator().setInfiniteScrollbackEnabled(enabled);
+                }
+            }
+        }
+        TerminalSession current = mActivity.getCurrentSession();
+        if (current != null && current.getEmulator() != null) {
+            current.getEmulator().setInfiniteScrollbackEnabled(enabled);
+        }
     }
 
     void notifyOfSessionChange() {

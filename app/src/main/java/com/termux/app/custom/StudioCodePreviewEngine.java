@@ -58,6 +58,7 @@ public final class StudioCodePreviewEngine {
     private static final byte[] OSC_133_C_BEL = "\033]133;C\007".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OSC_133_C_ST  = "\033]133;C\033\\".getBytes(StandardCharsets.UTF_8);
     private static final byte[] OSC_133_D_PREFIX = "\033]133;D".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] OSC_133_A_PREFIX = "\033]133;A".getBytes(StandardCharsets.UTF_8);
     private static final Pattern ANSI_STRIP = Pattern.compile(
         "\\x1B\\[[0-9;?]*[ -/]*[@-~]|\\x1B\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|\\x1B[@-Z\\\\-_]");
 
@@ -145,7 +146,8 @@ public final class StudioCodePreviewEngine {
         cap.targetFileType = null;
 
         if (!cap.commandDisallowed) {
-            File target = resolveOpenedLocalFile(clean, StudioSystemInventory.resolveSessionCwd(session));
+            String activeDistro = StudioPrefsManager.getSharedPreferences(mActivity).getString("active_distro_name", null);
+            File target = resolveOpenedLocalFile(clean, StudioSystemInventory.resolveSessionCwd(session), activeDistro);
             if (target != null && target.isFile()) {
                 StudioCodePreviewDialog.CodeType extType = detectByExtension(target.getName());
                 if (extType != null) {
@@ -225,8 +227,11 @@ public final class StudioCodePreviewEngine {
             return false;
         }
 
-        // Check for OSC 133;D (command finished + prompt returning)
+        // Check for OSC 133;D (command finished + prompt returning) or OSC 133;A (Alpine ash prompt start)
         int oscDStart = indexOfBytes(data, payloadStart, length, OSC_133_D_PREFIX);
+        if (oscDStart < 0 && (cap.holdingForRender || cap.bufferingPotentialCode)) {
+            oscDStart = indexOfBytes(data, payloadStart, length, OSC_133_A_PREFIX);
+        }
         int codeEnd = (oscDStart >= 0) ? oscDStart : length;
         int codeLen = Math.max(0, codeEnd - payloadStart);
 
@@ -244,7 +249,9 @@ public final class StudioCodePreviewEngine {
             // 1. Check BINARY magic headers first (PNG, JPEG, GIF, WebP, BMP, PDF) on raw bytes!
             StudioCodePreviewDialog.CodeType binaryType = detectBinaryMagic(data, payloadStart, codeLen);
             if (binaryType == null && cap.resolvedTargetFile != null && cap.targetFileType != null
-                && cap.targetFileType.isBinary && hasNonWhitespaceBytes(data, payloadStart, codeLen)) {
+                && cap.targetFileType.isBinary && hasNonWhitespaceBytes(data, payloadStart, codeLen)
+                && (looksLikeBinaryStream(data, payloadStart, codeLen) || isExplicitViewVerb(cap.lastEnteredCommand))
+                && !looksLikeShellErrorOutput(data, payloadStart, codeLen)) {
                 binaryType = cap.targetFileType;
             }
             if (binaryType != null) {
@@ -867,8 +874,44 @@ public final class StudioCodePreviewEngine {
         return EXPLICIT_VIEW_VERBS.contains(head);
     }
 
+    /** Returns true when raw PTY output contains non-printable control/binary bytes typical of an image/PDF dump. */
+    static boolean looksLikeBinaryStream(@NonNull byte[] data, int offset, int length) {
+        int end = Math.min(data.length, offset + Math.min(length, 512));
+        int nonText = 0;
+        for (int i = offset; i < end; i++) {
+            int b = data[i] & 0xFF;
+            if (b < 0x09 || (b >= 0x0E && b < 0x1B) || (b >= 0x1C && b < 0x20) || b == 0x7F || b >= 0x80) {
+                nonText++;
+                if (nonText >= 2) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns true when output looks like a shell error message so we never mask command failures with a viewer dialog. */
+    static boolean looksLikeShellErrorOutput(@NonNull byte[] data, int offset, int length) {
+        String sample = stripAnsi(new String(data, offset, Math.min(length, 256), StandardCharsets.UTF_8))
+            .trim().toLowerCase(Locale.ROOT);
+        return sample.contains("command not found")
+            || sample.contains("no such file")
+            || sample.contains("permission denied")
+            || sample.contains("cannot open")
+            || sample.contains("is a directory")
+            || sample.startsWith("bash:")
+            || sample.startsWith("sh:")
+            || sample.startsWith("ash:")
+            || sample.startsWith("zsh:")
+            || sample.startsWith("cat:")
+            || sample.startsWith("bat:");
+    }
+
     @Nullable
     static File resolveOpenedLocalFile(@NonNull String cmdLine, @NonNull String cwd) {
+        return resolveOpenedLocalFile(cmdLine, cwd, null);
+    }
+
+    @Nullable
+    static File resolveOpenedLocalFile(@NonNull String cmdLine, @NonNull String cwd, @Nullable String activeDistro) {
         // Never intercept piped or redirected commands (e.g. `cat img.png | wc -c` or `cat a.png > b.png`)
         if (cmdLine.contains("|") || cmdLine.contains(">")) return null;
         String[] parts = cmdLine.trim().split("\\s+");
@@ -880,15 +923,32 @@ public final class StudioCodePreviewEngine {
         if (slash >= 0) head = head.substring(slash + 1);
         if (!FILE_OPEN_COMMANDS.contains(head)) return null;
 
+        File rootfs = null;
+        if (activeDistro != null && !activeDistro.isEmpty() && !"native".equalsIgnoreCase(activeDistro)) {
+            File candidateRootfs = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
+                + "/var/lib/proot-distro/installed-rootfs/" + activeDistro.toLowerCase(Locale.ROOT));
+            if (candidateRootfs.isDirectory()) rootfs = candidateRootfs;
+        }
+
         for (int i = idx + 1; i < parts.length; i++) {
             String arg = parts[i];
             if (arg.startsWith("-")) continue;
             arg = arg.replace("\"", "").replace("'", "");
             if (arg.startsWith("~/")) {
+                if (rootfs != null) {
+                    File inDistroRoot = new File(rootfs, "root/" + arg.substring(2));
+                    if (inDistroRoot.isFile()) return inDistroRoot;
+                }
                 arg = TermuxConstants.TERMUX_HOME_DIR_PATH + arg.substring(1);
             }
             File f = arg.startsWith("/") ? new File(arg) : new File(cwd, arg);
             if (f.isFile()) return f;
+            if (rootfs != null) {
+                File distroFile = arg.startsWith("/")
+                    ? new File(rootfs, arg.substring(1))
+                    : new File(rootfs, "root/" + arg);
+                if (distroFile.isFile()) return distroFile;
+            }
         }
         return null;
     }

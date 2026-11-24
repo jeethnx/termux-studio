@@ -171,12 +171,14 @@ public final class StudioProxyDialog {
         root.addView(actions);
 
         final boolean[] syncing = {false};
-        final Runnable refreshUi = () -> {
+        final boolean[] torLiveState = {false};
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final Runnable applyUiState = () -> {
             syncing[0] = true;
             try {
                 boolean enabled = StudioPrefsManager.isProxyTunnelEnabled(activity);
                 boolean running = proxy.isRunning();
-                boolean torLive = StudioProtectiveProxyServer.isLocalTorReachable();
+                boolean torLive = torLiveState[0];
                 swEnable.setChecked(enabled);
                 swTrackers.setChecked(StudioProtectiveProxyServer.isCrossAppTrackerShieldEnabled(activity));
                 swDoh.setChecked(StudioProtectiveProxyServer.isDohMalwareFilterEnabled(activity));
@@ -209,21 +211,38 @@ public final class StudioProxyDialog {
             }
         };
 
+        final Runnable refreshUi = () -> {
+            applyUiState.run();
+            sProxyUiExecutor.execute(() -> {
+                boolean live = StudioProtectiveProxyServer.isLocalTorReachable();
+                if (live != torLiveState[0]) {
+                    torLiveState[0] = live;
+                    mainHandler.post(() -> {
+                        if (!activity.isFinishing() && !activity.isDestroyed()) applyUiState.run();
+                    });
+                }
+            });
+        };
+
         swEnable.setOnCheckedChangeListener((b, isChecked) -> {
             if (syncing[0]) return;
             StudioPrefsManager.getSharedPreferences(activity).edit()
                 .putBoolean(StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED, isChecked)
                 .putString(StudioPrefsManager.KEY_STUDIO_PROXY_ENDPOINT, StudioProtectiveProxyServer.DEFAULT_ENDPOINT)
                 .apply();
-            if (isChecked) {
-                proxy.start();
-                Toast.makeText(activity, "App-wide Protective Proxy active on " + proxy.getLocalEndpoint(), Toast.LENGTH_SHORT).show();
-            } else {
-                proxy.stop();
-                Toast.makeText(activity, "Protective Proxy disabled", Toast.LENGTH_SHORT).show();
-            }
-            StudioProtectiveProxyServer.syncTermuxProxyConfig(activity);
-            refreshUi.run();
+            sProxyUiExecutor.execute(() -> {
+                if (isChecked) proxy.start();
+                else proxy.stop();
+                StudioProtectiveProxyServer.syncTermuxProxyConfig(activity);
+                mainHandler.post(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    Toast.makeText(activity,
+                        isChecked ? "App-wide Protective Proxy active on " + proxy.getLocalEndpoint()
+                            : "Protective Proxy disabled",
+                        Toast.LENGTH_SHORT).show();
+                    refreshUi.run();
+                });
+            });
         });
 
         swTrackers.setOnCheckedChangeListener((b, isChecked) -> {
@@ -251,10 +270,21 @@ public final class StudioProxyDialog {
             if (syncing[0]) return;
             StudioPrefsManager.getSharedPreferences(activity).edit()
                 .putBoolean(StudioProtectiveProxyServer.PREF_TOR_CHAIN, isChecked).apply();
-            if (isChecked && !StudioProtectiveProxyServer.isLocalTorReachable()) {
-                Toast.makeText(activity, "Tor not running yet — tap 'Start Tor' to launch 127.0.0.1:9050", Toast.LENGTH_LONG).show();
+            if (isChecked) {
+                sProxyUiExecutor.execute(() -> {
+                    boolean live = StudioProtectiveProxyServer.isLocalTorReachable();
+                    torLiveState[0] = live;
+                    mainHandler.post(() -> {
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
+                        if (!live) {
+                            Toast.makeText(activity, "Tor not running yet — tap 'Start Tor' to launch 127.0.0.1:9050", Toast.LENGTH_LONG).show();
+                        }
+                        applyUiState.run();
+                    });
+                });
+            } else {
+                refreshUi.run();
             }
-            refreshUi.run();
         });
 
         feedBtn.setOnClickListener(v -> {

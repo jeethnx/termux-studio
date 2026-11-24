@@ -376,27 +376,31 @@ public final class StudioLlamaBackend {
                     + "export PATH=\"$PREFIX/bin:$PATH\"\n"
                     + "export DEBIAN_FRONTEND=noninteractive\n"
                     + "mkdir -p \"$HOME/models\"\n"
-                    + "if [ -x \"$PREFIX/bin/llama-server\" ]; then\n"
+                    + "if [ -x \"$PREFIX/bin/llama-server\" ] && \"$PREFIX/bin/llama-server\" --version >/dev/null 2>&1; then\n"
                     + "  echo 'ALREADY_INSTALLED'\n"
                     + "  exit 0\n"
                     + "fi\n"
                     + "echo '[1/3] Installing prebuilt LLama engine from Termux repos...'\n"
-                    + "if apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" llama-cpp 2>/dev/null && [ -x \"$PREFIX/bin/llama-server\" ]; then\n"
+                    + "apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" llama-cpp 2>&1 || true\n"
+                    + "if [ -x \"$PREFIX/bin/llama-server\" ] && \"$PREFIX/bin/llama-server\" --version >/dev/null 2>&1; then\n"
                     + "  echo 'INSTALLED_FROM_APT'\n"
                     + "  exit 0\n"
                     + "fi\n"
                     + "apt-get update -y >/dev/null 2>&1 || true\n"
-                    + "if apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" llama-cpp 2>/dev/null && [ -x \"$PREFIX/bin/llama-server\" ]; then\n"
+                    + "apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" llama-cpp 2>&1 || true\n"
+                    + "if [ -x \"$PREFIX/bin/llama-server\" ] && \"$PREFIX/bin/llama-server\" --version >/dev/null 2>&1; then\n"
                     + "  echo 'INSTALLED_FROM_APT_UPDATED'\n"
                     + "  exit 0\n"
                     + "fi\n"
-                    + "if pkg install -y llama-cpp 2>/dev/null && [ -x \"$PREFIX/bin/llama-server\" ]; then\n"
+                    + "pkg install -y llama-cpp 2>&1 || true\n"
+                    + "if [ -x \"$PREFIX/bin/llama-server\" ] && \"$PREFIX/bin/llama-server\" --version >/dev/null 2>&1; then\n"
                     + "  echo 'INSTALLED_FROM_PKG'\n"
                     + "  exit 0\n"
                     + "fi\n"
-                    + "echo '[2/3] Installing ARM64 build toolchain (cmake, clang, git, ninja)...'\n"
-                    + "apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" git cmake clang make ninja libandroid-spawn libcurl openssl >/dev/null 2>&1\n"
-                    + "echo '[3/3] Building LLama engine natively for ARM64...'\n"
+                    + "ARCH=\"$(uname -m 2>/dev/null || echo native)\"\n"
+                    + "echo \"[2/3] Installing $ARCH build toolchain (cmake, clang, git, ninja)...\"\n"
+                    + "apt-get install -y --no-install-recommends -o Dpkg::Options::=\"--force-confold\" git cmake clang make ninja libandroid-spawn libcurl openssl >/dev/null 2>&1 || true\n"
+                    + "echo \"[3/3] Building LLama engine natively for $ARCH...\"\n"
                     + "BUILD_DIR=\"$HOME/.cache/studio-llama-cpp\"\n"
                     + "rm -rf \"$BUILD_DIR\"\n"
                     + "git clone --depth 1 https://github.com/ggml-org/llama.cpp.git \"$BUILD_DIR\"\n"
@@ -967,6 +971,7 @@ public final class StudioLlamaBackend {
         } catch (Throwable t) {
             mMain.post(() -> cb.onError("AI request failed: " + t.getMessage()));
         } finally {
+            if (mActiveChatConn == conn) mActiveChatConn = null;
             if (conn != null) conn.disconnect();
         }
     }

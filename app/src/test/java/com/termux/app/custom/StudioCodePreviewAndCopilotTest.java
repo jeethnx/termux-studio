@@ -73,6 +73,35 @@ public class StudioCodePreviewAndCopilotTest {
     }
 
     @Test
+    public void guardsAgainstShellErrorsAndPipedCommands() throws Exception {
+        byte[] bashErr = "bash: bat: command not found\r\n".getBytes(StandardCharsets.UTF_8);
+        byte[] catErr = "cat: missing.png: No such file or directory\r\n".getBytes(StandardCharsets.UTF_8);
+        byte[] pngBytes = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00};
+        byte[] asciiText = "Hello plain ASCII text!\n".getBytes(StandardCharsets.UTF_8);
+
+        assertTrue(StudioCodePreviewEngine.looksLikeShellErrorOutput(bashErr, 0, bashErr.length));
+        assertTrue(StudioCodePreviewEngine.looksLikeShellErrorOutput(catErr, 0, catErr.length));
+        assertFalse(StudioCodePreviewEngine.looksLikeShellErrorOutput(pngBytes, 0, pngBytes.length));
+
+        assertTrue(StudioCodePreviewEngine.looksLikeBinaryStream(pngBytes, 0, pngBytes.length));
+        assertFalse(StudioCodePreviewEngine.looksLikeBinaryStream(bashErr, 0, bashErr.length));
+        assertFalse(StudioCodePreviewEngine.looksLikeBinaryStream(asciiText, 0, asciiText.length));
+
+        java.io.File tmpDir = java.nio.file.Files.createTempDirectory("render_test").toFile();
+        java.io.File sample = new java.io.File(tmpDir, "demo.png");
+        java.nio.file.Files.write(sample.toPath(), pngBytes);
+        try {
+            assertEquals(sample, StudioCodePreviewEngine.resolveOpenedLocalFile("cat demo.png", tmpDir.getAbsolutePath()));
+            assertEquals(sample, StudioCodePreviewEngine.resolveOpenedLocalFile("command cat demo.png", tmpDir.getAbsolutePath()));
+            assertNull(StudioCodePreviewEngine.resolveOpenedLocalFile("cat demo.png | wc -c", tmpDir.getAbsolutePath()));
+            assertNull(StudioCodePreviewEngine.resolveOpenedLocalFile("cat demo.png > copy.png", tmpDir.getAbsolutePath()));
+        } finally {
+            java.nio.file.Files.deleteIfExists(sample.toPath());
+            java.nio.file.Files.deleteIfExists(tmpDir.toPath());
+        }
+    }
+
+    @Test
     public void copilotGhostTextRespectsInstalledCommandsAndPackages() {
         // Environment where python3, cat, pkg are installed, but git is NOT installed!
         Set<String> installed = new HashSet<>(Arrays.asList("ls", "cat", "pkg", "python3", "curl"));

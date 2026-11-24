@@ -288,8 +288,8 @@ public final class StudioBootstrapProvisioner {
 
             File aliasesFile = new File(profileDir, "studio_aliases.sh");
             String script = "# Termux Studio Modern Aliases\n" +
-                "alias ll='eza -la' 2>/dev/null || alias ll='ls -la'\n" +
-                "alias cat='bat --paging=never' 2>/dev/null || true\n" +
+                "if command -v eza >/dev/null 2>&1; then alias ll='eza -la'; else alias ll='ls -la'; fi\n" +
+                "if command -v bat >/dev/null 2>&1; then alias cat='bat --paging=never --style=plain'; else unalias cat 2>/dev/null || true; fi\n" +
                 "if [ \"$PWD\" = \"/data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home\" ]; then cd \"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"; fi\n" +
                 "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n";
             try (FileOutputStream out = new FileOutputStream(aliasesFile)) {

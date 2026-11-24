@@ -670,18 +670,21 @@ public class SettingsActivity extends AppCompatActivity {
             if (proxyTogglePref != null) {
                 proxyTogglePref.setOnPreferenceChangeListener((preference, newValue) -> {
                     boolean enabled = Boolean.TRUE.equals(newValue);
-                    com.termux.app.custom.StudioProtectiveProxyServer proxy =
-                        com.termux.app.custom.StudioProtectiveProxyServer.getInstance(context);
-                    if (enabled) proxy.start();
-                    else proxy.stop();
                     StudioPrefsManager.getSharedPreferences(context).edit()
                         .putBoolean(StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED, enabled).apply();
-                    com.termux.app.custom.StudioProtectiveProxyServer.syncTermuxProxyConfig(context);
-                    if (proxyDashPref != null) updateProxyDashboardSummary(proxyDashPref, context);
-                    Toast.makeText(context,
-                        enabled ? "Protective Anonymising Proxy active on " + proxy.getLocalEndpoint()
-                            : "Protective Anonymising Proxy stopped",
-                        Toast.LENGTH_SHORT).show();
+                    com.termux.app.custom.StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(context, () -> {
+                        android.app.Activity act = getActivity();
+                        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+                        act.runOnUiThread(() -> {
+                            com.termux.app.custom.StudioProtectiveProxyServer proxy =
+                                com.termux.app.custom.StudioProtectiveProxyServer.getInstance(act);
+                            if (proxyDashPref != null) updateProxyDashboardSummary(proxyDashPref, act);
+                            Toast.makeText(act,
+                                enabled ? "Protective Anonymising Proxy active on " + proxy.getLocalEndpoint()
+                                    : "Protective Anonymising Proxy stopped",
+                                Toast.LENGTH_SHORT).show();
+                        });
+                    });
                     return true;
                 });
             }
@@ -696,7 +699,7 @@ public class SettingsActivity extends AppCompatActivity {
                     }
                     StudioPrefsManager.getSharedPreferences(context).edit()
                         .putString(StudioPrefsManager.KEY_STUDIO_PROXY_ENDPOINT, endpoint).apply();
-                    com.termux.app.custom.StudioProtectiveProxyServer.syncTermuxProxyConfig(context);
+                    com.termux.app.custom.StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(context);
                     return true;
                 });
             }

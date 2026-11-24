@@ -295,6 +295,11 @@ public class NativeUpgradeController {
             case StudioPrefsManager.KEY_STUDIO_TURBO_WAKELOCK:
                 applyTurboWakeLock();
                 break;
+            case StudioPrefsManager.KEY_STUDIO_INFINITE_SCROLLBACK:
+                if (mActivity.getTermuxTerminalSessionClient() != null) {
+                    mActivity.getTermuxTerminalSessionClient().applyInfiniteScrollbackPreference();
+                }
+                break;
             case StudioPrefsManager.KEY_STUDIO_PROXY_TUNNEL_ENABLED:
             case StudioPrefsManager.KEY_STUDIO_PROXY_ENDPOINT:
                 StudioProtectiveProxyServer.ensureRunningIfEnabledAsync(mActivity, this::refreshStatusIcons);
@@ -322,6 +327,9 @@ public class NativeUpgradeController {
     private void applyAllPreferences() {
         applyHudPreferences();
         applyCharcoalTerminalThemeIfChanged();
+        if (mActivity.getTermuxTerminalSessionClient() != null) {
+            mActivity.getTermuxTerminalSessionClient().applyInfiniteScrollbackPreference();
+        }
         checkShizukuBridge();
     }
 

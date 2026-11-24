@@ -35,6 +35,17 @@ public final class TerminalBuffer {
     private int mScreenFirstRow = 0;
     /** Monotonic count of lines scrolled off the top, used to adjust command start rows accurately. */
     private long mTotalLinesScrolled = 0;
+    /** Dynamic infinite-scrollback expansion toggle (only applies to primary scrollback buffers, never alt screen). */
+    private static final int MAX_DYNAMIC_TOTAL_ROWS = 200_000;
+    private boolean mInfiniteScrollbackEnabled = false;
+
+    public void setInfiniteScrollbackEnabled(boolean enabled) {
+        mInfiniteScrollbackEnabled = enabled;
+    }
+
+    public boolean isInfiniteScrollbackEnabled() {
+        return mInfiniteScrollbackEnabled;
+    }
 
 
     /**
@@ -471,7 +482,11 @@ public final class TerminalBuffer {
         blockCopyLinesDown(externalToInternalRow(bottomMargin), mScreenRows - bottomMargin);
 
         // Check if transcript is reaching capacity and attempt dynamic expansion before wrapping
-        if (mActiveTranscriptRows >= mTotalRows - mScreenRows - 1) {
+        // (only when explicitly enabled and ONLY for primary buffers with transcript history, never alt screen).
+        if (mInfiniteScrollbackEnabled
+            && mTotalRows > mScreenRows
+            && mTotalRows < MAX_DYNAMIC_TOTAL_ROWS
+            && mActiveTranscriptRows >= mTotalRows - mScreenRows - 1) {
             expandBufferIfMemoryAllows();
         }
 
@@ -496,7 +511,7 @@ public final class TerminalBuffer {
 
     /**
      * Dynamically expands {@link #mLines} by 10,000 rows whenever transcript history is about to fill up,
-     * guarded by a safe memory check (max 80% heap usage) to prevent OOM crashes.
+     * guarded by a safe memory check (max 80% heap usage) and hard row ceiling to prevent OOM crashes.
      */
     private void expandBufferIfMemoryAllows() {
         try {
@@ -510,7 +525,8 @@ public final class TerminalBuffer {
             }
 
             int expansionChunk = 10000;
-            int newTotalRows = mTotalRows + expansionChunk;
+            int newTotalRows = Math.min(MAX_DYNAMIC_TOTAL_ROWS, mTotalRows + expansionChunk);
+            if (newTotalRows <= mTotalRows) return;
             TerminalRow[] newLines = new TerminalRow[newTotalRows];
 
             for (int i = -mActiveTranscriptRows; i < mScreenRows; i++) {

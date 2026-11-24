@@ -96,7 +96,7 @@ public final class StudioProtectiveProxyServer {
     private static final Set<String> SAFE_ALLOWLIST = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
         "packages.termux.dev", "packages-cf.termux.dev", "grimler.se", "mirrors.tuna.tsinghua.edu.cn",
         "tur.kcubeterm.com", "github.com", "raw.githubusercontent.com", "objects.githubusercontent.com",
-        "api.github.com", "huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co",
+        "api.github.com", "huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co",
         "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "crates.io", "static.crates.io",
         "deb.debian.org", "security.debian.org", "archive.ubuntu.com", "ports.ubuntu.com",
         "dl-cdn.alpinelinux.org", "dns.quad9.net", "security.cloudflare-dns.com",

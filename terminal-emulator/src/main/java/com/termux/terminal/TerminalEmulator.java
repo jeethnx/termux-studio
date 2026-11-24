@@ -589,6 +589,13 @@ public final class TerminalEmulator {
         setCursorBlinkState(true);
     }
 
+    /** Enables or disables dynamic scrollback expansion on the primary screen buffer only (never alt screen). */
+    public void setInfiniteScrollbackEnabled(boolean enabled) {
+        if (mMainBuffer != null) {
+            mMainBuffer.setInfiniteScrollbackEnabled(enabled);
+        }
+    }
+
 
 
     public TerminalBuffer getScreen() {
