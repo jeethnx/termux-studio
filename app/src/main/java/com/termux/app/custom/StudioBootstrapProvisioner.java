@@ -136,17 +136,17 @@ public final class StudioBootstrapProvisioner {
         }
 
         // Update index first, install each verified active repo individually so one failure never skips others, then refresh index.
-        runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get update -y --allow-releaseinfo-change || true");
+        runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change || true");
         boolean anyInstalled = false;
         for (String repoPkg : Arrays.asList("root-repo", "x11-repo", "tur-repo", "glibc-repo")) {
             if (statusText.contains("Package: " + repoPkg + "\n")) continue;
-            if (runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing "
+            if (runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --fix-missing "
                 + "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " + repoPkg)) {
                 anyInstalled = true;
             }
         }
         if (anyInstalled) {
-            runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get update -y --allow-releaseinfo-change || true");
+            runAptShellCommand("DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change || true");
         }
         try {
             //noinspection ResultOfMethodCallIgnored
@@ -291,7 +291,7 @@ public final class StudioBootstrapProvisioner {
                 "alias ll='eza -la' 2>/dev/null || alias ll='ls -la'\n" +
                 "alias cat='bat --paging=never' 2>/dev/null || true\n" +
                 "if [ \"$PWD\" = \"/data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home\" ]; then cd \"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"; fi\n" +
-                "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ '\n";
+                "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n";
             try (FileOutputStream out = new FileOutputStream(aliasesFile)) {
                 out.write(script.getBytes(StandardCharsets.UTF_8));
             }
@@ -357,6 +357,8 @@ public final class StudioBootstrapProvisioner {
                 command.add("-y");
             } else {
                 command.add(binApt.getAbsolutePath());
+                command.add("-o");
+                command.add("DPkg::Lock::Timeout=60");
                 command.add("install");
                 command.add("-y");
                 command.add("-o");

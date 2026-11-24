@@ -147,7 +147,7 @@ public final class StudioSuiteProvisioner {
             "if [ -n \"$NATIVE_DIR\" ] && [ -f \"$NATIVE_DIR/libXlorie.so\" ]; then\n" +
             "  export TERMUX_X11_NATIVE_LIB=\"$NATIVE_DIR/libXlorie.so\"\n" +
             "fi\n" +
-            "unset LD_PRELOAD\n" +
+            "unset LD_PRELOAD LD_LIBRARY_PATH\n" +
             "export CLASSPATH=\"$APK_PATH\"\n" +
             "exec /system/bin/app_process / com.termux.x11.CmdEntryPoint \"$@\"\n";
     }
@@ -164,7 +164,7 @@ public final class StudioSuiteProvisioner {
             "if [ ! -f \"$APK_PATH\" ]; then\n" +
             "  APK_PATH=\"$(pm path " + TermuxConstants.TERMUX_PACKAGE_NAME + " 2>/dev/null | head -n1 | cut -d: -f2)\"\n" +
             "fi\n" +
-            "unset LD_PRELOAD\n" +
+            "unset LD_PRELOAD LD_LIBRARY_PATH\n" +
             "export CLASSPATH=\"$APK_PATH\"\n" +
             "exec /system/bin/app_process / com.termux.x11.LoriePreferences \"$@\"\n";
     }
@@ -232,15 +232,27 @@ public final class StudioSuiteProvisioner {
         return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
             "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\"\n" +
             "export HOME=\"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"\n" +
+            "export TMPDIR=\"$PREFIX/tmp\"\n" +
             "export PATH=\"$PREFIX/bin:$PATH\"\n" +
+            "mkdir -p \"$TMPDIR\"\n" +
             "\n" +
             "if ! command -v xfce4-session >/dev/null 2>&1 || [ ! -d \"$PREFIX/share/X11/xkb\" ]; then\n" +
-            "  echo \"[Studio GUI] Installing XFCE4 Desktop & X11 packages...\"\n" +
+            "  echo \"[Studio GUI] Installing Desktop & X11 packages...\"\n" +
             "  export DEBIAN_FRONTEND=noninteractive\n" +
-            "  apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" x11-repo || true\n" +
-            "  apt-get update -y || true\n" +
-            "  apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" \\\n" +
+            "  apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" x11-repo || true\n" +
+            "  apt-get -o DPkg::Lock::Timeout=60 update -y || true\n" +
+            "  apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" \\\n" +
             "    xkeyboard-config xorg-xauth xfce4 xfce4-terminal dbus mesa virglrenderer-android || true\n" +
+            "fi\n" +
+            "\n" +
+            "USE_FLUXBOX=0\n" +
+            "if ! xfce4-session --version >/dev/null 2>&1; then\n" +
+            "  USE_FLUXBOX=1\n" +
+            "  if ! command -v fluxbox >/dev/null 2>&1 || ! command -v xterm >/dev/null 2>&1; then\n" +
+            "    echo \"[Studio GUI] Installing 16KB-compatible Fluxbox + XTerm desktop...\"\n" +
+            "    export DEBIAN_FRONTEND=noninteractive\n" +
+            "    apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" fluxbox tint2 xterm xorg-xrdb fontconfig ttf-dejavu || true\n" +
+            "  fi\n" +
             "fi\n" +
             "\n" +
             "export DISPLAY=:0\n" +
@@ -249,24 +261,47 @@ public final class StudioSuiteProvisioner {
             "export MESA_GL_VERSION_OVERRIDE=4.0\n" +
             "\n" +
             "if command -v virgl_test_server_android >/dev/null 2>&1; then\n" +
-            "  pkill -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
-            "  virgl_test_server_android &\n" +
+            "  pkill -9 -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
+            "  nohup virgl_test_server_android </dev/null >/dev/null 2>&1 &\n" +
             "fi\n" +
             "\n" +
-            "pkill -f '[c]om\\.termux\\.x11\\.CmdEntryPoint' >/dev/null 2>&1 || true\n" +
-            "termux-x11 :0 -xstartup \"dbus-launch --exit-with-session xfce4-session\" &\n" +
-            "sleep 1\n" +
+            "pkill -f '[x]fce4-session' >/dev/null 2>&1 || true\n" +
+            "pkill -f '[f]luxbox' >/dev/null 2>&1 || true\n" +
+            "pkill -f '[t]int2' >/dev/null 2>&1 || true\n" +
+            "pkill -9 -f '[c]om\\.termux\\.x11\\.(CmdEntryPoint|Loader)' >/dev/null 2>&1 || true\n" +
+            "for _k in 1 2 3 4 5 6; do\n" +
+            "  pgrep -f '[c]om\\.termux\\.x11\\.(CmdEntryPoint|Loader)' >/dev/null 2>&1 || break\n" +
+            "  sleep 0.1\n" +
+            "done\n" +
+            "rm -f \"$TMPDIR/.X0-lock\" \"$TMPDIR/.X11-unix/X0\" 2>/dev/null || true\n" +
+            "nohup \"$PREFIX/bin/termux-x11\" :0 </dev/null >\"$TMPDIR/termux-x11.log\" 2>&1 &\n" +
+            "for _i in $(seq 1 30); do\n" +
+            "  [ -S \"$TMPDIR/.X11-unix/X0\" ] && break\n" +
+            "  sleep 0.15\n" +
+            "done\n" +
+            "if [ \"$USE_FLUXBOX\" -eq 1 ]; then\n" +
+            "  nohup fluxbox </dev/null >/dev/null 2>&1 &\n" +
+            "  if command -v tint2 >/dev/null 2>&1; then nohup tint2 </dev/null >/dev/null 2>&1 & fi\n" +
+            "  sleep 0.3\n" +
+            "  nohup xterm -bg '#121417' -fg '#ECEFF1' -title 'Termux Studio X11' -geometry 96x26+24+36 </dev/null >/dev/null 2>&1 &\n" +
+            "else\n" +
+            "  nohup dbus-launch --exit-with-session xfce4-session </dev/null >/dev/null 2>&1 &\n" +
+            "fi\n" +
+            "sleep 0.5\n" +
             "am start --user 0 -n " + TermuxConstants.TERMUX_PACKAGE_NAME + "/com.termux.x11.MainActivity >/dev/null 2>&1 || true\n" +
-            "echo \"[Studio GUI] Native XFCE4 & X11 started on DISPLAY=:0\"\n";
+            "echo \"[Studio GUI] Native X11 Desktop started on DISPLAY=:0\"\n";
     }
 
     private static String getStopGuiScript() {
         return "#!" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash\n" +
             "pkill -f '[x]fce4-session' >/dev/null 2>&1 || true\n" +
-            "pkill -f '[c]om\\.termux\\.x11\\.CmdEntryPoint' >/dev/null 2>&1 || true\n" +
-            "pkill -f '[t]ermux-x11' >/dev/null 2>&1 || true\n" +
-            "pkill -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
-            "echo \"[Studio GUI] Stopped XFCE4, Native X11 & virgl server.\"\n";
+            "pkill -f '[f]luxbox' >/dev/null 2>&1 || true\n" +
+            "pkill -f '[o]penbox' >/dev/null 2>&1 || true\n" +
+            "pkill -f '[t]int2' >/dev/null 2>&1 || true\n" +
+            "pkill -9 -f '[c]om\\.termux\\.x11\\.(CmdEntryPoint|Loader)' >/dev/null 2>&1 || true\n" +
+            "pkill -9 -f '[t]ermux-x11' >/dev/null 2>&1 || true\n" +
+            "pkill -9 -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
+            "echo \"[Studio GUI] Stopped Desktop, Native X11 & virgl server.\"\n";
     }
 
     private static String getTsuScript() {

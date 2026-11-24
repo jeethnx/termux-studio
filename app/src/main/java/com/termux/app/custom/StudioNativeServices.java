@@ -33,7 +33,8 @@ public final class StudioNativeServices {
 
     private static final String LOG_TAG = "StudioNativeServices";
 
-    private static final int MODE_PRIVATE_FILE = 0600;
+    /** Readable inside PRoot --shared-tmp by non-root Linux users while protected by 0700 $PREFIX/tmp. */
+    private static final int MODE_BRIDGE_SHARED_TMP = 0644;
     private static final int MODE_PRIVATE_EXEC = 0755;
 
     private static ExecutorService sExecutor;
@@ -118,16 +119,16 @@ public final class StudioNativeServices {
 
         if (tmp.isDirectory()) {
             StudioBridgeSupport.writeFile(new File(tmp, StudioBridgeSupport.TOKEN_FILE_NAME),
-                StudioBridgeSupport.getToken().getBytes(StandardCharsets.UTF_8), MODE_PRIVATE_FILE);
+                StudioBridgeSupport.getToken().getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
             if (shizukuPort > 0)
                 StudioBridgeSupport.writeFile(new File(tmp, ShizukuShellServer.PORT_FILE_NAME),
-                    String.valueOf(shizukuPort).getBytes(StandardCharsets.UTF_8), MODE_PRIVATE_FILE);
+                    String.valueOf(shizukuPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
             if (safPort > 0)
                 StudioBridgeSupport.writeFile(new File(tmp, SafBridgeServer.PORT_FILE_NAME),
-                    String.valueOf(safPort).getBytes(StandardCharsets.UTF_8), MODE_PRIVATE_FILE);
+                    String.valueOf(safPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
             if (apiPort > 0)
                 StudioBridgeSupport.writeFile(new File(tmp, StudioTermuxApiServer.PORT_FILE_NAME),
-                    String.valueOf(apiPort).getBytes(StandardCharsets.UTF_8), MODE_PRIVATE_FILE);
+                    String.valueOf(apiPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
         }
 
         if (bin.isDirectory()) {

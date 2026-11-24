@@ -221,8 +221,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private String mAppliedAccentPalette;
     private String mAppliedUiFont;
-    /** Value of {@link StudioPrefsManager#sConfigGeneration} this activity instance was themed with. */
-    private long mAppliedGeneration;
     private boolean mIsUnlocked = false;
 
 
@@ -251,7 +249,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Must run before super.onCreate() so every inflated view picks up the accent overlay.
         StudioThemeEngine.applyThemeOverlay(this);
-        mAppliedGeneration = StudioPrefsManager.sConfigGeneration;
         mAppliedAccentPalette = StudioPrefsManager.getAccentPalette(this);
         mAppliedUiFont = StudioPrefsManager.getUiFont(this);
 
@@ -309,13 +306,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mNativeUpgradeController.onCreate();
         mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
 
-        // Global boot loading overlay: show loading screen on boot, then drop into shell prompt once ready.
-        mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            if (!isFinishing() && !isDestroyed() && mNativeUpgradeController != null) {
-                mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
-            }
-        }, 3500L);
+        // Global boot loading overlay: show loading screen on cold boot, then drop into shell prompt once ready.
+        if (!mIsActivityRecreated) {
+            mNativeUpgradeController.showLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed() && mNativeUpgradeController != null) {
+                    mNativeUpgradeController.hideLoadingOverlay(com.termux.app.custom.StudioLoadingOverlay.REASON_BOOT);
+                }
+            }, 3500L);
+        }
         
         applyCursorColor();
 
@@ -520,12 +519,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mIsInvalidState) return;
 
-        // Any setting committed while we were paused (theme, font, distro, ...) bumps the generation:
-        // recreate so setTheme() runs before super.onCreate() and no stale colors / fonts survive.
-        if (mAppliedGeneration != StudioPrefsManager.sConfigGeneration
-            || !StudioPrefsManager.getAccentPalette(this).equals(mAppliedAccentPalette)
+        // Recreate only when theme palette or UI font changed (which must apply before super.onCreate()).
+        // All other preferences apply live below without tearing down active dialogs or sessions.
+        if (!StudioPrefsManager.getAccentPalette(this).equals(mAppliedAccentPalette)
             || !StudioPrefsManager.getUiFont(this).equals(mAppliedUiFont)) {
-            mAppliedGeneration = StudioPrefsManager.sConfigGeneration;
             recreate();
             return;
         }
@@ -1535,6 +1532,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     public static void updateTermuxActivityStyling(Context context, boolean recreateActivity) {
         // Make sure that terminal styling is always applied.
         Intent stylingIntent = new Intent(TERMUX_ACTIVITY.ACTION_RELOAD_STYLE);
+        stylingIntent.setPackage(context.getPackageName());
         stylingIntent.putExtra(TERMUX_ACTIVITY.EXTRA_RECREATE_ACTIVITY, recreateActivity);
         context.sendBroadcast(stylingIntent);
     }
@@ -1547,11 +1545,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         intentFilter.addAction("com.termux.action.CHANGE_REPO");
         intentFilter.addAction(WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED);
 
-        registerReceiver(mTermuxActivityBroadcastReceiver, intentFilter);
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, mTermuxActivityBroadcastReceiver, intentFilter,
+            androidx.core.content.ContextCompat.RECEIVER_EXPORTED);
     }
 
     private void unregisterTermuxActivityBroadcastReceiver() {
-        unregisterReceiver(mTermuxActivityBroadcastReceiver);
+        try {
+            unregisterReceiver(mTermuxActivityBroadcastReceiver);
+        } catch (Throwable ignored) {}
     }
 
     private void fixTermuxActivityBroadcastReceiverIntent(Intent intent) {

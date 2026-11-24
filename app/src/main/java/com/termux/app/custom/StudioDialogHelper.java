@@ -41,6 +41,18 @@ public final class StudioDialogHelper {
             dialog.getWindow().setBackgroundDrawable(bg);
         }
 
+        if (context instanceof android.app.Activity) {
+            android.app.Activity act = (android.app.Activity) context;
+            android.view.View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
+            if (decor != null) {
+                android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(decor.getWindowToken(), 0);
+                }
+            }
+        }
+
         dialog.show();
 
         TextView titleView = dialog.findViewById(android.R.id.title);

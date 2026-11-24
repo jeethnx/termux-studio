@@ -130,10 +130,14 @@ public final class StudioEnvironmentBridge {
                 + "printf '\\033]7777;HINT:%s\\007' \"$ARG\"\n";
             writeExec(new File(binDir, "hint"), hintScript);
 
-            // 2. Portable termux-api, rish, saf-bridge adapted from res/raw to resolve /tmp when inside PRoot
-            writePortableFromRaw(context, R.raw.termux_api, new File(binDir, "termux-api"));
-            writePortableFromRaw(context, R.raw.rish, new File(binDir, "rish"));
-            writePortableFromRaw(context, R.raw.saf_bridge, new File(binDir, "saf-bridge"));
+            // 2. Portable termux-api, rish, saf-bridge adapted from res/raw to resolve /tmp inside PRoot
+            //    and work seamlessly even in minimal POSIX/BusyBox shells (like Alpine ash without bash).
+            writePortableFromRaw(context, R.raw.termux_api, new File(binDir, ".termux-api.bash"));
+            writePortableFromRaw(context, R.raw.rish, new File(binDir, ".rish.bash"));
+            writePortableFromRaw(context, R.raw.saf_bridge, new File(binDir, ".saf-bridge.bash"));
+            writeExec(new File(binDir, "termux-api"), buildPortableTermuxApiEntrypoint());
+            writeExec(new File(binDir, "rish"), buildPortableRishEntrypoint());
+            writeExec(new File(binDir, "saf-bridge"), buildPortableSafBridgeEntrypoint());
 
             // 3. Portable core termux-* CLI entrypoints (POSIX sh -> /opt/termux-studio/bin/termux-api)
             String[][] shims = {
@@ -226,18 +230,54 @@ public final class StudioEnvironmentBridge {
     }
 
     /**
-     * Cheap, ABI-independent check whether {@code distro} has a complete rootfs. Avoids following
-     * absolute symlinks such as Alpine's {@code /bin/sh -> /bin/busybox}, which resolve against the
-     * host filesystem from the app process.
+     * Returns {@code true} when the host device is {@code x86_64} with a memory page size larger
+     * than 4 KB (such as Android 15/16+ 16 KB page-size emulators/devices). Standard {@code x86_64}
+     * Linux distro OCI images use 4 KB ELF segment alignment and fail to map {@code libc.so.6} /
+     * {@code ld-musl}, whereas {@code aarch64} OCI images use 64 KB segment alignment and run
+     * cleanly under {@code proot-distro} + {@code qemu-user-aarch64}.
+     */
+    public static boolean needsArm64EmulationFor16kX86() {
+        try {
+            String primaryAbi = (android.os.Build.SUPPORTED_ABIS != null && android.os.Build.SUPPORTED_ABIS.length > 0)
+                ? android.os.Build.SUPPORTED_ABIS[0] : "";
+            if (!"x86_64".equalsIgnoreCase(primaryAbi)) {
+                return false;
+            }
+            long pageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
+            return pageSize > 4096L;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Cheap, ABI-aware check whether {@code distro} has a complete, runnable rootfs. Avoids
+     * following absolute symlinks such as Alpine's {@code /bin/sh -> /bin/busybox}, and on 16 KB
+     * {@code x86_64} hosts verifies the container uses {@code aarch64} + {@code qemu-aarch64} so
+     * any legacy 4 KB {@code x86_64} container is transparently upgraded.
      */
     public static boolean isDistroInstalled(@Nullable String distro) {
         if (distro == null || distro.isEmpty()) return false;
         try {
-            File rootfs = findDistroRootfs(distro.toLowerCase(java.util.Locale.ROOT));
+            String id = distro.toLowerCase(java.util.Locale.ROOT);
+            File rootfs = findDistroRootfs(id);
             if (rootfs == null) return false;
-            return new File(rootfs, "etc/os-release").isFile()
+            boolean filesOk = new File(rootfs, "etc/os-release").isFile()
                 && new File(rootfs, "bin").exists()
                 && new File(rootfs, "usr").isDirectory();
+            if (!filesOk) return false;
+            if (needsArm64EmulationFor16kX86()) {
+                File qemu = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "qemu-aarch64");
+                if (!qemu.canExecute()) return false;
+                File manifest = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
+                    + "/var/lib/proot-distro/containers/" + id + "/manifest.json");
+                if (!manifest.isFile()) return false;
+                String json = readTextFile(manifest);
+                if (!json.contains("aarch64") && !json.contains("arm64")) {
+                    return false;
+                }
+            }
+            return true;
         } catch (Throwable t) {
             return false;
         }
@@ -263,6 +303,8 @@ public final class StudioEnvironmentBridge {
             + "# Auto-managed by " + TermuxConstants.TERMUX_PACKAGE_NAME + " StudioEnvironmentBridge\n"
             + "export STUDIO_ENV='" + distro + "'\n"
             + "export TMPDIR='/tmp'\n"
+            + "export DISPLAY=\"${DISPLAY:-:0}\"\n"
+            + "export PULSE_SERVER=\"${PULSE_SERVER:-127.0.0.1}\"\n"
             + "if [ -d '/opt/termux-studio/bin' ]; then\n"
             + "  case \":$PATH:\" in\n"
             + "    *\":/opt/termux-studio/bin:\"*) ;;\n"
@@ -360,7 +402,93 @@ public final class StudioEnvironmentBridge {
             "export TMPDIR=\"${TMPDIR:-$PREFIX/tmp}\"",
             "if [ -r /tmp/.studio_bridge_token ]; then export TMPDIR=/tmp; else export TMPDIR=\"${TMPDIR:-$PREFIX/tmp}\"; fi"
         );
+        text = text.replace(
+            "PORT_FILE=\"$PREFIX_DIR/tmp/.saf_port\"\nTOKEN_FILE=\"$PREFIX_DIR/tmp/.studio_bridge_token\"",
+            "if [ -r /tmp/.studio_bridge_token ]; then _SAF_TMP=/tmp; else _SAF_TMP=\"${TMPDIR:-$PREFIX_DIR/tmp}\"; fi\nPORT_FILE=\"$_SAF_TMP/.saf_port\"\nTOKEN_FILE=\"$_SAF_TMP/.studio_bridge_token\""
+        );
         writeExec(target, text);
+    }
+
+    @NonNull
+    private static String buildPortableTermuxApiEntrypoint() {
+        return "#!/bin/sh\n"
+            + "if command -v bash >/dev/null 2>&1 && [ -r /opt/termux-studio/bin/.termux-api.bash ]; then\n"
+            + "  exec bash /opt/termux-studio/bin/.termux-api.bash \"$@\"\n"
+            + "fi\n"
+            + "# POSIX / BusyBox fallback (Alpine ash without bash)\n"
+            + "if [ -r /tmp/.studio_bridge_token ]; then TMP_B=/tmp; else TMP_B=\"${TMPDIR:-" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "}\"; fi\n"
+            + "PORT_FILE=\"$TMP_B/.termux_api_port\"\n"
+            + "TOKEN_FILE=\"$TMP_B/.studio_bridge_token\"\n"
+            + "[ $# -ge 1 ] || { echo 'Usage: termux-api <ApiMethod> [args...]' >&2; exit 1; }\n"
+            + "METHOD=\"$1\"; shift\n"
+            + "[ -r \"$PORT_FILE\" ] && [ -r \"$TOKEN_FILE\" ] || { echo 'termux-api: built-in API server not initialized yet' >&2; exit 1; }\n"
+            + "PORT=$(cat \"$PORT_FILE\" 2>/dev/null)\n"
+            + "TOKEN=$(cat \"$TOKEN_FILE\" 2>/dev/null)\n"
+            + "NEEDS_STDIN=0\n"
+            + "case \"$METHOD\" in Toast|Notification|SmsSend|TextToSpeech|Share) NEEDS_STDIN=1 ;; Clipboard) case \" $* \" in *' --ez set true '*) NEEDS_STDIN=1 ;; esac ;; esac\n"
+            + "REQ_TMP=$(mktemp \"$TMP_B/.tapi_req.XXXXXX\" 2>/dev/null || echo \"$TMP_B/.tapi_req.$$\")\n"
+            + "{\n"
+            + "  printf 'AUTH %s\\nMETHOD %s\\n' \"$TOKEN\" \"$METHOD\"\n"
+            + "  for arg in \"$@\"; do printf 'ARG %s\\n' \"$(printf '%s' \"$arg\" | base64 | tr -d '\\n')\"; done\n"
+            + "  if [ \"$NEEDS_STDIN\" -eq 1 ] && [ ! -t 0 ]; then\n"
+            + "    SB=$(base64 | tr -d '\\n')\n"
+            + "    [ -n \"$SB\" ] && printf 'STDIN_B64 %s\\n' \"$SB\"\n"
+            + "  fi\n"
+            + "  printf 'RUN\\n'\n"
+            + "} > \"$REQ_TMP\"\n"
+            + "RESP_TMP=$(mktemp \"$TMP_B/.tapi_resp.XXXXXX\" 2>/dev/null || echo \"$TMP_B/.tapi_resp.$$\")\n"
+            + "nc 127.0.0.1 \"$PORT\" < \"$REQ_TMP\" > \"$RESP_TMP\" 2>/dev/null || { rm -f \"$REQ_TMP\" \"$RESP_TMP\"; echo \"termux-api: cannot connect to 127.0.0.1:$PORT\" >&2; exit 1; }\n"
+            + "rm -f \"$REQ_TMP\"\n"
+            + "EXIT_CODE=0\n"
+            + "while IFS= read -r LINE || [ -n \"$LINE\" ]; do\n"
+            + "  case \"$LINE\" in\n"
+            + "    STDOUT_B64\\ *) P=\"${LINE#STDOUT_B64 }\"; [ -n \"$P\" ] && printf '%s' \"$P\" | base64 -d 2>/dev/null ;;\n"
+            + "    STDERR_B64\\ *) P=\"${LINE#STDERR_B64 }\"; [ -n \"$P\" ] && printf '%s' \"$P\" | base64 -d >&2 2>/dev/null ;;\n"
+            + "    EXIT\\ *) EXIT_CODE=\"${LINE#EXIT }\"; break ;;\n"
+            + "    ERR\\ *) printf 'termux-api: %s\\n' \"${LINE#ERR }\" >&2; EXIT_CODE=1; break ;;\n"
+            + "  esac\n"
+            + "done < \"$RESP_TMP\"\n"
+            + "rm -f \"$RESP_TMP\"\n"
+            + "exit \"${EXIT_CODE:-0}\"\n";
+    }
+
+    @NonNull
+    private static String buildPortableRishEntrypoint() {
+        return "#!/bin/sh\n"
+            + "if command -v bash >/dev/null 2>&1 && [ -r /opt/termux-studio/bin/.rish.bash ]; then\n"
+            + "  exec bash /opt/termux-studio/bin/.rish.bash \"$@\"\n"
+            + "fi\n"
+            + "if [ -r /tmp/.studio_bridge_token ]; then TMP_B=/tmp; else TMP_B=\"${TMPDIR:-" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "}\"; fi\n"
+            + "PORT=$(cat \"$TMP_B/.shizuku_port\" 2>/dev/null)\n"
+            + "TOKEN=$(cat \"$TMP_B/.studio_bridge_token\" 2>/dev/null)\n"
+            + "[ -n \"$PORT\" ] && [ -n \"$TOKEN\" ] || { echo 'rish: bridge not initialized yet' >&2; exit 1; }\n"
+            + "if [ \"$1\" = \"--status\" ]; then\n"
+            + "  RESP=$(printf 'AUTH %s\\nSTATUS\\n' \"$TOKEN\" | nc 127.0.0.1 \"$PORT\" 2>/dev/null | head -n 1)\n"
+            + "  case \"$RESP\" in OK*) printf '%s\\n' \"${RESP#OK }\"; exit 0 ;; ERR*) printf '%s\\n' \"${RESP#ERR }\" >&2; exit 1 ;; *) exit 1 ;; esac\n"
+            + "fi\n"
+            + "[ \"$1\" = \"-c\" ] && shift\n"
+            + "CMD=\"$*\"\n"
+            + "[ -n \"$CMD\" ] || { echo 'rish: install bash (apk add bash) for interactive shell, or pass a command (rish -c \"id\")' >&2; exit 1; }\n"
+            + "CB=$(printf '%s' \"$CMD\" | base64 | tr -d '\\n')\n"
+            + "RESP_TMP=$(mktemp \"$TMP_B/.rish_resp.XXXXXX\" 2>/dev/null || echo \"$TMP_B/.rish_resp.$$\")\n"
+            + "printf 'AUTH %s\\nEXEC %s\\n' \"$TOKEN\" \"$CB\" | nc 127.0.0.1 \"$PORT\" > \"$RESP_TMP\" 2>/dev/null\n"
+            + "FIRST=1; CODE=0\n"
+            + "while IFS= read -r LINE || [ -n \"$LINE\" ]; do\n"
+            + "  if [ \"$FIRST\" -eq 1 ]; then FIRST=0; case \"$LINE\" in OK) continue ;; ERR*) echo \"rish: ${LINE#ERR }\" >&2; rm -f \"$RESP_TMP\"; exit 1 ;; esac; fi\n"
+            + "  case \"$LINE\" in __ADB_SU_EXIT__=*) CODE=\"${LINE#__ADB_SU_EXIT__=}\"; break ;; *) printf '%s\\n' \"$LINE\" ;; esac\n"
+            + "done < \"$RESP_TMP\"\n"
+            + "rm -f \"$RESP_TMP\"\n"
+            + "exit \"${CODE:-0}\"\n";
+    }
+
+    @NonNull
+    private static String buildPortableSafBridgeEntrypoint() {
+        return "#!/bin/sh\n"
+            + "if command -v bash >/dev/null 2>&1 && [ -r /opt/termux-studio/bin/.saf-bridge.bash ]; then\n"
+            + "  exec bash /opt/termux-studio/bin/.saf-bridge.bash \"$@\"\n"
+            + "fi\n"
+            + "echo 'saf-bridge: requires bash inside Alpine (run: apk add bash)' >&2\n"
+            + "exit 1\n";
     }
 
     private static void writeExec(@NonNull File target, @NonNull String content) {

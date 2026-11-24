@@ -141,13 +141,21 @@ public final class StudioMassSyncEngine {
         if (hours < 1) hours = 1;
         long intervalMs = hours * AlarmManager.INTERVAL_HOUR;
         long lastRunMs = sp.getLong(PREF_LAST_AUTO_SYNC_MS, 0L);
-        if (lastRunMs > 0L && (System.currentTimeMillis() - lastRunMs) < intervalMs) {
+        if (lastRunMs == 0L) {
+            // Seed timestamp on initial launch so first-boot terminal/distro/X11 usage never hits APT lock contention.
+            sp.edit().putLong(PREF_LAST_AUTO_SYNC_MS, System.currentTimeMillis()).apply();
+            return;
+        }
+        if ((System.currentTimeMillis() - lastRunMs) < intervalMs) {
             return;
         }
         if (!sStartupAuditScheduled.compareAndSet(false, true)) return;
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
             sStartupAuditScheduled.set(false);
             if (!StudioPrefsManager.getSharedPreferences(appContext).getBoolean("studio_auto_mass_sync_enabled", true)) {
+                return;
+            }
+            if (EnvironmentLoginDialog.isSetupInProgress() || NativeX11Launcher.isLaunching()) {
                 return;
             }
             if (!new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg").exists()) {

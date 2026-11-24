@@ -375,6 +375,14 @@ public class NativeUpgradeController {
             });
         }
         if (mIconServer != null) mIconServer.setOnClickListener(v -> RemoteServerSheet.show(mActivity, false));
+        if (mIconDistroUser != null) {
+            mIconDistroUser.setOnClickListener(v -> onDistroIconClicked());
+            mIconDistroUser.setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                NativeX11Launcher.launchXfceDesktop(mActivity);
+                return true;
+            });
+        }
         View aiTapTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
         if (aiTapTarget != null) {
             aiTapTarget.setOnClickListener(v -> {
@@ -1086,6 +1094,50 @@ public class NativeUpgradeController {
     private void onVpnIconClicked() {
         StudioProxyDialog.show(mActivity);
         refreshStatusIcons();
+    }
+
+    private void onDistroIconClicked() {
+        String active = getSharedPreferences().getString("active_distro_name", null);
+        String currentLabel = (active == null || "native".equalsIgnoreCase(active))
+            ? "Native Termux"
+            : (active.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + active.substring(1));
+        final String[] options = {
+            "Native Termux" + (active == null ? "  ✓" : ""),
+            "Debian Linux" + ("debian".equalsIgnoreCase(active) ? "  ✓" : ""),
+            "Ubuntu Linux" + ("ubuntu".equalsIgnoreCase(active) ? "  ✓" : ""),
+            "Alpine Linux" + ("alpine".equalsIgnoreCase(active) ? "  ✓" : ""),
+            "Launch Native X11 Desktop"
+        };
+        com.google.android.material.dialog.MaterialAlertDialogBuilder builder =
+            StudioDialogHelper.newThemedBuilder(mActivity);
+        builder.setIcon(R.drawable.ic_distro_user);
+        builder.setTitle("Environments  ·  " + currentLabel)
+            .setItems(options, (dialog, which) -> {
+                switch (which) {
+                    case 0:
+                        getSharedPreferences().edit()
+                            .putString("studio_default_distro_env", "native")
+                            .remove("active_distro_name")
+                            .apply();
+                        mActivity.onEnvironmentSelected("native");
+                        refreshStatusIcons();
+                        break;
+                    case 1:
+                        mActivity.onEnvironmentSelected("debian");
+                        break;
+                    case 2:
+                        mActivity.onEnvironmentSelected("ubuntu");
+                        break;
+                    case 3:
+                        mActivity.onEnvironmentSelected("alpine");
+                        break;
+                    case 4:
+                        NativeX11Launcher.launchXfceDesktop(mActivity);
+                        break;
+                }
+            })
+            .setNegativeButton("Cancel", null);
+        StudioDialogHelper.showThemedDialog(builder);
     }
 
     /* ---------------------------------------------------------------------------------------- */

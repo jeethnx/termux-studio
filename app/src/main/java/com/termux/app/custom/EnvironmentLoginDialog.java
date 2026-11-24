@@ -88,6 +88,10 @@ public final class EnvironmentLoginDialog {
         return StudioEnvironmentBridge.isDistroInstalled(distro);
     }
 
+    public static boolean isSetupInProgress() {
+        return sSetupInProgress.get();
+    }
+
     private static void showChooser(@NonNull Activity activity, @NonNull String distro, boolean installed,
                                     @NonNull List<String> users, @NonNull Runnable onLoginSelected) {
         String savedUser = StudioPrefsManager.getSharedPreferences(activity)
@@ -261,6 +265,13 @@ public final class EnvironmentLoginDialog {
     @Nullable
     private static String installDistroSilently(@NonNull String distro) {
         File logFile = getSetupLogFile();
+        final boolean arm64Emu = StudioEnvironmentBridge.needsArm64EmulationFor16kX86();
+        final String reqPkgs = arm64Emu ? "proot proot-distro qemu-user-aarch64" : "proot proot-distro";
+        final String binCheck = arm64Emu
+            ? "[ ! -x \"$PD\" ] || [ ! -x \"$PREFIX/bin/proot\" ] || [ ! -x \"$PREFIX/bin/qemu-aarch64\" ]"
+            : "[ ! -x \"$PD\" ] || [ ! -x \"$PREFIX/bin/proot\" ]";
+        final String installArg = arm64Emu ? ("-a aarch64 \"" + distro + "\"") : ("\"" + distro + "\"");
+
         String setupCmd =
             "unset LD_PRELOAD; "
             + "export PREFIX=\"" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "\" "
@@ -273,16 +284,16 @@ public final class EnvironmentLoginDialog {
             + "PD=\"$PREFIX/bin/proot-distro\"; "
             + "PD_DIR=\"$PREFIX/var/lib/proot-distro\"; "
             + "dpkg --configure -a >/dev/null 2>&1 || true; "
-            + "if [ ! -x \"$PD\" ] || [ ! -x \"$PREFIX/bin/proot\" ]; then "
-            + "  apt-get update -y --allow-releaseinfo-change || true; "
-            + "  apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold proot proot-distro || exit 1; "
+            + "if " + binCheck + "; then "
+            + "  apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change || true; "
+            + "  apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold " + reqPkgs + " || exit 1; "
             + "fi; "
             + "if [ -d \"$PD_DIR/containers/" + distro + "\" ] || [ -d \"$PD_DIR/installed-rootfs/" + distro + "\" ]; then "
             + "  \"$PD\" remove \"" + distro + "\" >/dev/null 2>&1 || true; "
             + "  chmod -R u+rwx \"$PD_DIR/containers/" + distro + "\" \"$PD_DIR/installed-rootfs/" + distro + "\" 2>/dev/null || true; "
             + "  rm -rf \"$PD_DIR/containers/" + distro + "\" \"$PD_DIR/installed-rootfs/" + distro + "\"; "
             + "fi; "
-            + "\"$PD\" install \"" + distro + "\"";
+            + "\"$PD\" install " + installArg;
 
         int rc = runBashCommand(setupCmd, logFile, null);
         if (isInstalled(distro)) return null;
@@ -294,16 +305,17 @@ public final class EnvironmentLoginDialog {
     @Nullable
     private static String createUserSilently(@NonNull String distro, @NonNull String user, @Nullable String password) {
         File logFile = getSetupLogFile();
+        String pdLogin = "\"$PREFIX/bin/proot-distro\" login --env PROOT_NO_SECCOMP=1 --env PROOT_TMP_DIR=\"$PREFIX/tmp\" --shared-tmp " + distro;
         if (!userExistsInRootfs(distro, user)) {
             String createCmd;
             if ("alpine".equals(distro)) {
                 createCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
-                    + "\"$PREFIX/bin/proot-distro\" login alpine -- adduser -D -s /bin/sh " + user
-                    + " && \"$PREFIX/bin/proot-distro\" login alpine -- addgroup " + user + " wheel";
+                    + pdLogin + " -- adduser -D -s /bin/sh " + user
+                    + " && (" + pdLogin + " -- addgroup " + user + " wheel || true)";
             } else {
                 createCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
-                    + "\"$PREFIX/bin/proot-distro\" login " + distro + " -- useradd -m -s /bin/bash " + user
-                    + " && (\"$PREFIX/bin/proot-distro\" login " + distro + " -- usermod -aG sudo " + user + " || true)";
+                    + pdLogin + " -- useradd -m -s /bin/bash " + user
+                    + " && (" + pdLogin + " -- usermod -aG sudo " + user + " || true)";
             }
             int rc = runBashCommand(createCmd, logFile, null);
             if (rc != 0 && !userExistsInRootfs(distro, user)) {
@@ -314,7 +326,7 @@ public final class EnvironmentLoginDialog {
         }
         if (password != null && !password.isEmpty()) {
             String passCmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"$PREFIX/tmp\"; "
-                + "\"$PREFIX/bin/proot-distro\" login " + distro + " -- chpasswd";
+                + pdLogin + " -- chpasswd";
             runBashCommand(passCmd, logFile, user + ":" + password + "\n");
         }
         return null;

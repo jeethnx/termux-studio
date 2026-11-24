@@ -36,7 +36,6 @@ import com.termux.app.TermuxActivity;
 import com.termux.app.TermuxService;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.app.custom.CharcoalPreferences;
-import com.termux.app.custom.EnvironmentLoginDialog;
 import com.termux.app.custom.SecretVaultDialog;
 import com.termux.app.custom.StudioPermissionWizard;
 import com.termux.app.custom.StudioSystemBridge;
@@ -210,32 +209,12 @@ public class SettingsActivity extends AppCompatActivity {
                     activity.recreate();
                     break;
                 case StudioPrefsManager.KEY_STUDIO_DEFAULT_DISTRO_ENV:
-                    onDefaultDistroCommitted(activity);
+                    refreshSummary(StudioPrefsManager.KEY_STUDIO_DEFAULT_DISTRO_ENV);
                     break;
                 default:
                     refreshSummary(key);
                     break;
             }
-        }
-
-        /**
-         * A non-native environment was selected: hand off to TermuxActivity, which immediately opens a
-         * new session, switches to it and runs the dependency-checking setup-and-launch script.
-         */
-        private void onDefaultDistroCommitted(@NonNull Activity activity) {
-            refreshSummary(StudioPrefsManager.KEY_STUDIO_DEFAULT_DISTRO_ENV);
-            String distro = StudioPrefsManager.getDefaultDistroEnv(activity);
-            if (StudioPrefsManager.DISTRO_NATIVE.equals(distro)) return;
-
-            StudioPrefsManager.requestPendingDistroLaunch(activity, distro);
-
-            ListPreference distroPref = findPreference(StudioPrefsManager.KEY_STUDIO_DEFAULT_DISTRO_ENV);
-            CharSequence label = distroPref != null && distroPref.getEntry() != null ? distroPref.getEntry() : distro;
-            Toast.makeText(activity, "Opening a new " + label + " session\u2026", Toast.LENGTH_SHORT).show();
-
-            // TermuxActivity is singleTask: this brings it to the front and clears Settings above it.
-            activity.startActivity(TermuxActivity.newInstance(activity));
-            activity.finish();
         }
 
         /** Make sure the visible summary matches the committed value immediately. */
@@ -264,8 +243,17 @@ public class SettingsActivity extends AppCompatActivity {
             if (envPref != null) {
                 envPref.setOnPreferenceChangeListener((p, newValue) -> {
                     String env = (newValue == null) ? "native" : String.valueOf(newValue).trim().toLowerCase(java.util.Locale.ROOT);
-                    context.getApplicationContext().getSharedPreferences("termux_studio_v3_prefs", Context.MODE_PRIVATE)
-                        .edit().putString("studio_default_distro_env", env).commit();
+                    SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+                    SharedPreferences.Editor ed = sp.edit()
+                        .putString("studio_default_distro_env", env)
+                        .remove(StudioPrefsManager.KEY_STUDIO_PENDING_DISTRO_LAUNCH);
+                    if ("debian".equals(env) || "ubuntu".equals(env) || "alpine".equals(env)) {
+                        ed.putString("pending_env_login_distro", env);
+                    } else {
+                        ed.remove("pending_env_login_distro").remove("active_distro_name");
+                        StudioPrefsManager.sPendingTerminalCommand = null;
+                    }
+                    ed.commit();
                     try {
                         java.io.File envFile = new java.io.File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".studio_target_env");
                         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(envFile)) {
@@ -273,12 +261,7 @@ public class SettingsActivity extends AppCompatActivity {
                         }
                     } catch (Throwable ignored) {}
                     Activity activity = getActivity();
-                    if (activity != null) {
-                        if ("debian".equals(env) || "ubuntu".equals(env) || "alpine".equals(env)) {
-                            StudioPrefsManager.getSharedPreferences(activity).edit().putString("pending_env_login_distro", env).apply();
-                        } else {
-                            StudioPrefsManager.sPendingTerminalCommand = null;
-                        }
+                    if (activity != null && !activity.isFinishing()) {
                         activity.finish();
                     }
                     return true;

@@ -36,6 +36,10 @@ public final class NativeX11Launcher {
 
     private NativeX11Launcher() {}
 
+    public static boolean isLaunching() {
+        return sLaunching.get();
+    }
+
     public static void launchXfceDesktop(@NonNull TermuxActivity activity) {
         if (!sLaunching.compareAndSet(false, true)) {
             StudioLoadingOverlay.showGlobal(activity, StudioLoadingOverlay.REASON_X11);
@@ -55,19 +59,20 @@ public final class NativeX11Launcher {
                     return;
                 }
 
-                // 1. Install missing XFCE4 / X11 packages silently off-terminal.
+                // 1. Install missing X11 / XFCE4 packages silently off-terminal.
                 File xfceBin = new File(PREFIX + "/bin/xfce4-session");
                 File xkbDir = new File(PREFIX + "/share/X11/xkb");
                 if (!xfceBin.exists() || !xkbDir.isDirectory()) {
                     String installCmd =
                         "export DEBIAN_FRONTEND=noninteractive\n" +
-                        "apt-get update -y || true\n" +
-                        "apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" x11-repo\n" +
-                        "apt-get update -y\n" +
-                        "apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " +
+                        "dpkg --configure -a >/dev/null 2>&1 || true\n" +
+                        "apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change || true\n" +
+                        "apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" x11-repo\n" +
+                        "apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change\n" +
+                        "apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " +
                             "xkeyboard-config xorg-xauth xfce4 xfce4-terminal dbus mesa virglrenderer-android\n";
                     ExecResult installRes = runBash(installCmd);
-                    if (installRes.exitCode != 0 && (!xfceBin.exists() || !xkbDir.isDirectory())) {
+                    if (installRes.exitCode != 0 && !xkbDir.isDirectory()) {
                         String tail = extractErrorSummary(installRes.output);
                         StudioErrorLogManager.getInstance(activity).record(
                             StudioErrorLogManager.Severity.MAJOR,
@@ -79,31 +84,101 @@ public final class NativeX11Launcher {
                     }
                 }
 
-                // 2. Start virgl hardware accelerator (if present) and native termux-x11 + XFCE4 detached.
+                // 2. Verify whether xfce4-session can link on this kernel; on 16 KB page-size x86_64
+                //    where libxfconf-0.so uses 4 KB alignment, automatically install & launch the
+                //    16 KB-aligned Fluxbox + tint2 + XTerm desktop so X11 always renders cleanly.
+                ExecResult xfceProbe = runBash("\"$PREFIX/bin/xfce4-session\" --version >/dev/null 2>&1");
+                final boolean useFluxboxFallback = (xfceProbe.exitCode != 0);
+                if (useFluxboxFallback) {
+                    File fluxboxBin = new File(PREFIX + "/bin/fluxbox");
+                    File xtermBin = new File(PREFIX + "/bin/xterm");
+                    if (!fluxboxBin.exists() || !xtermBin.exists()) {
+                        String fbInstall =
+                            "export DEBIAN_FRONTEND=noninteractive\n" +
+                            "apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" x11-repo || true\n" +
+                            "apt-get -o DPkg::Lock::Timeout=60 update -y --allow-releaseinfo-change || true\n" +
+                            "apt-get -o DPkg::Lock::Timeout=60 install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " +
+                                "xkeyboard-config xorg-xauth fluxbox tint2 xterm xorg-xrdb fontconfig ttf-dejavu dbus mesa virglrenderer-android\n";
+                        ExecResult fbRes = runBash(fbInstall);
+                        if (fbRes.exitCode != 0 && !fluxboxBin.exists()) {
+                            String tail = extractErrorSummary(fbRes.output);
+                            StudioErrorLogManager.getInstance(activity).record(
+                                StudioErrorLogManager.Severity.MAJOR,
+                                "Native X11",
+                                "Desktop install failed (exit " + fbRes.exitCode + "): " + tail
+                            );
+                            failureReason = "Desktop install failed: " + tail;
+                            return;
+                        }
+                    }
+                }
+
+                // 3. Start virgl hardware accelerator, native termux-x11 :0 (clean env without LD_LIBRARY_PATH),
+                //    wait for $PREFIX/tmp/.X11-unix/X0 socket, then launch the desktop session.
+                String desktopCmd = useFluxboxFallback
+                    ? ("mkdir -p \"$HOME/.fluxbox\"\n"
+                        + "cat > \"$HOME/.Xresources\" << 'XEOF'\n"
+                        + "XTerm*faceName: DejaVu Sans Mono\n"
+                        + "XTerm*faceSize: 12\n"
+                        + "XTerm*background: #121417\n"
+                        + "XTerm*foreground: #ECEFF1\n"
+                        + "XTerm*cursorColor: #2DD4BF\n"
+                        + "XTerm*scrollBar: false\n"
+                        + "XTerm*internalBorder: 10\n"
+                        + "XEOF\n"
+                        + "if command -v xrdb >/dev/null 2>&1; then xrdb -merge \"$HOME/.Xresources\" >/dev/null 2>&1 || true; fi\n"
+                        + "nohup fluxbox </dev/null >/dev/null 2>&1 &\n"
+                        + "if command -v tint2 >/dev/null 2>&1; then nohup tint2 </dev/null >/dev/null 2>&1 & fi\n"
+                        + "sleep 0.35\n"
+                        + "nohup xterm -bg '#121417' -fg '#ECEFF1' -title 'Termux Studio X11' -geometry 96x26+24+36 </dev/null >/dev/null 2>&1 &\n")
+                    : "nohup dbus-launch --exit-with-session xfce4-session </dev/null >/dev/null 2>&1 &\n";
+
                 String startCmd =
+                    "mkdir -p \"$PREFIX/tmp\"\n" +
                     "export DISPLAY=:0\n" +
                     "export PULSE_SERVER=127.0.0.1\n" +
                     "export GALLIUM_DRIVER=virpipe\n" +
                     "export MESA_GL_VERSION_OVERRIDE=4.0\n" +
                     "if command -v virgl_test_server_android >/dev/null 2>&1; then\n" +
-                    "  pkill -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
+                    "  pkill -9 -f '[v]irgl_test_server_android' >/dev/null 2>&1 || true\n" +
                     "  nohup virgl_test_server_android </dev/null >/dev/null 2>&1 &\n" +
                     "fi\n" +
-                    "pkill -f '[c]om\\.termux\\.x11\\.CmdEntryPoint' >/dev/null 2>&1 || true\n" +
-                    "sleep 0.2\n" +
-                    "nohup \"$PREFIX/bin/termux-x11\" :0 -xstartup \"dbus-launch --exit-with-session xfce4-session\" </dev/null >/dev/null 2>&1 &\n" +
-                    "sleep 1.2\n";
+                    "pkill -f '[x]fce4-session' >/dev/null 2>&1 || true\n" +
+                    "pkill -f '[f]luxbox' >/dev/null 2>&1 || true\n" +
+                    "pkill -f '[t]int2' >/dev/null 2>&1 || true\n" +
+                    "pkill -f '[x]term' >/dev/null 2>&1 || true\n" +
+                    "pkill -9 -f '[c]om\\.termux\\.x11\\.(CmdEntryPoint|Loader)' >/dev/null 2>&1 || true\n" +
+                    "for _k in 1 2 3 4 5 6; do\n" +
+                    "  pgrep -f '[c]om\\.termux\\.x11\\.(CmdEntryPoint|Loader)' >/dev/null 2>&1 || break\n" +
+                    "  sleep 0.1\n" +
+                    "done\n" +
+                    "rm -f \"$PREFIX/tmp/.X0-lock\" \"$PREFIX/tmp/.X11-unix/X0\" 2>/dev/null || true\n" +
+                    "sleep 0.1\n" +
+                    "( unset LD_PRELOAD LD_LIBRARY_PATH; nohup \"$PREFIX/bin/termux-x11\" :0 </dev/null >\"$PREFIX/tmp/termux-x11.log\" 2>&1 & )\n" +
+                    "X_READY=0\n" +
+                    "for _i in $(seq 1 30); do\n" +
+                    "  if [ -S \"$PREFIX/tmp/.X11-unix/X0\" ]; then X_READY=1; break; fi\n" +
+                    "  sleep 0.15\n" +
+                    "done\n" +
+                    "if [ \"$X_READY\" -ne 1 ]; then\n" +
+                    "  cat \"$PREFIX/tmp/termux-x11.log\" 2>/dev/null || echo 'X0 socket did not start'\n" +
+                    "  exit 1\n" +
+                    "fi\n" +
+                    desktopCmd +
+                    "sleep 0.5\n";
                 ExecResult startRes = runBash(startCmd);
                 if (startRes.exitCode != 0) {
                     String tail = extractErrorSummary(startRes.output);
                     StudioErrorLogManager.getInstance(activity).record(
-                        StudioErrorLogManager.Severity.MEDIUM,
+                        StudioErrorLogManager.Severity.MAJOR,
                         "Native X11",
-                        "X11 startup warning: " + tail
+                        "X11 server startup failed: " + tail
                     );
+                    failureReason = "X11 startup failed: " + tail;
+                    return;
                 }
 
-                // 3. Open the built-in Native X11 display activity.
+                // 4. Open the built-in Native X11 display activity.
                 sMainHandler.post(() -> {
                     StudioLoadingOverlay.hideGlobal(activity, StudioLoadingOverlay.REASON_X11);
                     if (!activity.isFinishing() && !activity.isDestroyed()) {
@@ -150,18 +225,25 @@ public final class NativeX11Launcher {
 
     @NonNull
     private static ExecResult runBash(@NonNull String script) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(PREFIX + "/bin/bash", "-c", script);
+        // Feed script via stdin ("bash -s") so /proc/<pid>/cmdline never contains the script body
+        // (preventing pkill -f patterns inside the script from matching the parent bash process).
+        ProcessBuilder pb = new ProcessBuilder(PREFIX + "/bin/bash", "-s");
         pb.directory(new File(HOME));
         pb.redirectErrorStream(true);
         Map<String, String> env = pb.environment();
+        env.remove("LD_PRELOAD");
+        env.remove("LD_LIBRARY_PATH");
         env.put("PREFIX", PREFIX);
         env.put("HOME", HOME);
         env.put("TMPDIR", PREFIX + "/tmp");
         env.put("PATH", PREFIX + "/bin:/system/bin:/system/xbin");
-        env.put("LD_LIBRARY_PATH", PREFIX + "/lib");
         env.put("TERM", "xterm-256color");
 
         Process proc = pb.start();
+        try (java.io.OutputStream os = proc.getOutputStream()) {
+            os.write(script.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+        }
         StringBuilder sb = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(
             new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
