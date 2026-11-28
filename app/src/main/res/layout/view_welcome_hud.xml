@@ -72,38 +72,12 @@
                     android:layout_marginEnd="3dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:clickable="true"
-                    android:contentDescription="Wired ADB Suite"
+                    android:contentDescription="@string/welcome_hud_status_adb"
                     android:focusable="false"
                     android:longClickable="true"
                     android:padding="4dp"
                     android:scaleType="fitCenter"
                     android:src="@drawable/ic_status_adb" />
-
-                <ImageView
-                    android:id="@+id/iv_status_usb"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:layout_marginEnd="3dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:clickable="true"
-                    android:contentDescription="USB and OTG Suite"
-                    android:focusable="false"
-                    android:padding="4dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_status_usb" />
-
-                <ImageView
-                    android:id="@+id/iv_status_nfc"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:layout_marginEnd="3dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:clickable="true"
-                    android:contentDescription="NFC and Hardware Suite"
-                    android:focusable="false"
-                    android:padding="4dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_status_nfc" />
 
                 <ImageView
                     android:id="@+id/iv_status_shizuku"
@@ -220,26 +194,6 @@
                 </FrameLayout>
             </LinearLayout>
         </HorizontalScrollView>
-
-        <FrameLayout
-            android:id="@+id/btn_hud_blank_admin"
-            android:layout_width="32dp"
-            android:layout_height="28dp"
-            android:layout_marginStart="4dp"
-            android:layout_marginEnd="4dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:clickable="true"
-            android:contentDescription="Admin Privileges"
-            android:focusable="false"
-            android:longClickable="true">
-
-            <View
-                android:id="@+id/view_hud_blank_admin_pill"
-                android:layout_width="22dp"
-                android:layout_height="13dp"
-                android:layout_gravity="center"
-                android:importantForAccessibility="no" />
-        </FrameLayout>
 
         <ImageButton
             android:id="@+id/hud_repo_refresh_btn"

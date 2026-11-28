@@ -11,9 +11,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioManager;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
@@ -25,15 +22,17 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.widget.SwitchCompat;
+
+import com.termux.app.TermuxActivity;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -42,63 +41,45 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 
 /**
- * Simple, curved Material 3 <b>NFC &amp; Hardware Suite</b> matching {@link StudioProxyDialog}.
+ * Pure, curved Material 3 <b>NFC Suite</b> matching {@link StudioProxyDialog}.
  *
- * <p>Completely separate from USB/OTG and Wired ADB. Uses a clean 2-pill switcher
- * (<b>NFC</b> | <b>Hardware</b>) with spacious Material 3 list cards and progressive sub-sheets:</p>
- * <ul>
- *   <li><b>NFC:</b> Live foreground tag reader, Write Text / URL / Wi-Fi WSC / Contact vCard /
- *       Executable Termux Task / Custom MIME, 1-tap Clone Last Scanned Tag, Scan History,
- *       Raw RF &amp; ISO-DEP APDU transceive, Erase / Permanent Read-Only Lock, and UID -> Termux
- *       Task Rules.</li>
- *   <li><b>Hardware:</b> Torch switch + Android 13+ brightness slider + SOS Morse beacon,
- *       Precision Haptics Studio, Infrared (IR) Transmitter, Audio &amp; Ringer controls, and
- *       Live Filtered Sensor Telemetry with Byte Mixer export.</li>
- * </ul>
+ * <p>100% focused on direct on-device NFC tag reading, writing, memory dumping, cloning,
+ * raw RF/APDU transceiving, and UID task automation — with zero non-NFC hardware clutter.</p>
  */
 public final class StudioHardwareSuiteDialog {
 
     private enum Page {
-        NFC,
-        HARDWARE
+        TAG_STUDIO,
+        RAW_RF_TASKS
     }
+
+    private static final String[] RF_TECHS = {"AUTO", "IsoDep", "NfcA", "Ultralight", "NfcV", "NfcF"};
 
     private final Activity mActivity;
     private final StudioNfcHardwareEngine mEngine;
-    private final Handler mHandler = new Handler(Looper.getMainLooper());
 
     private Dialog mDialog;
-    private Page mPage = Page.NFC;
+    private Page mPage = Page.TAG_STUDIO;
     private TextView mSubtitleTv;
     private TextView mStatusPillTv;
-    private TextView mPillNfc;
-    private TextView mPillHw;
-    private View mNfcScroll;
-    private View mHwScroll;
+    private TextView mPillStudio;
+    private TextView mPillRf;
+    private View mStudioScroll;
+    private View mRfScroll;
 
-    // Live references updated on tag discovery / sensor tick
+    // Live references updated asynchronously on tag discovery / write / transceive
     private TextView mLastTagSummaryTv;
     private SwitchCompat mAutoRunSwitch;
-    private SwitchCompat mTorchSwitch;
-    private TextView mLiveSensorsTv;
+    private EditText mRfHexInput;
+    private TextView mRfOutputTv;
+    private View mRfOutputWrap;
+    private TextView[] mTechPills;
+    private String mSelectedTech = "AUTO";
     private boolean mSyncingSwitches = false;
 
-    private final StudioNfcHardwareEngine.Listener mListener = event -> {
-        refreshHeaderAndNfc();
-        refreshHardwareSwitches();
-    };
-
-    private final Runnable mSensorTick = new Runnable() {
-        @Override
-        public void run() {
-            if (mDialog == null || !mDialog.isShowing()) return;
-            if (mPage == Page.HARDWARE) refreshSensorsCard();
-            mHandler.postDelayed(this, 500L);
-        }
-    };
+    private final StudioNfcHardwareEngine.Listener mListener = this::onNfcEvent;
 
     private StudioHardwareSuiteDialog(@NonNull Activity activity) {
         mActivity = activity;
@@ -128,9 +109,9 @@ public final class StudioHardwareSuiteDialog {
         rootBg.setStroke(dp(1), (accent & 0x00FFFFFF) | 0x99000000);
         root.setBackground(rootBg);
 
-        // Clean M3 Header (matches Proxy Dashboard)
+        // Clean M3 Header
         TextView titleTv = new TextView(mActivity);
-        titleTv.setText("NFC & Hardware");
+        titleTv.setText("NFC Suite");
         titleTv.setTextColor(accent);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -156,11 +137,12 @@ public final class StudioHardwareSuiteDialog {
             if (mEngine.getPendingAction() != null) {
                 mEngine.clearPendingAction();
                 Toast.makeText(mActivity, "Cleared armed NFC operation", Toast.LENGTH_SHORT).show();
+                refreshNfcState();
             }
         });
         root.addView(mStatusPillTv);
 
-        // Simple 2-Pill Segment Toggle (NFC | Hardware)
+        // Clean 2-Pill Segment Toggle (Tag Studio | Raw RF & Tasks)
         LinearLayout seg = new LinearLayout(mActivity);
         seg.setOrientation(LinearLayout.HORIZONTAL);
         seg.setPadding(dp(4), dp(4), dp(4), dp(4));
@@ -175,29 +157,32 @@ public final class StudioHardwareSuiteDialog {
         segLp.bottomMargin = dp(10);
         root.addView(seg, segLp);
 
-        mPillNfc = createSegmentPill("NFC Tags & Tasks");
-        mPillHw = createSegmentPill("Hardware & Sensors");
-        seg.addView(mPillNfc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        seg.addView(mPillHw, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mPillStudio = createSegmentPill("Tag Studio");
+        mPillRf = createSegmentPill("Raw RF & Tasks");
+        seg.addView(mPillStudio, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        seg.addView(mPillRf, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         // Body Pages
         android.widget.FrameLayout body = new android.widget.FrameLayout(mActivity);
-        mNfcScroll = buildNfcPage(accent);
-        mHwScroll = buildHardwarePage(accent);
-        body.addView(mNfcScroll);
-        body.addView(mHwScroll);
+        mStudioScroll = buildTagStudioPage(accent);
+        mRfScroll = buildRawRfAndTasksPage(accent);
+        body.addView(mStudioScroll);
+        body.addView(mRfScroll);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         bodyLp.bottomMargin = dp(12);
         root.addView(body, bodyLp);
 
-        // Footer Pills (matches Proxy Dashboard)
+        // Clean Footer Pills
         LinearLayout footer = new LinearLayout(mActivity);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
 
-        Button jsonBtn = createFooterPill("Inspect JSON", 0xFF252A30, accent);
-        jsonBtn.setOnClickListener(v -> openTelemetryInByteMixer());
+        Button nfcSettingsBtn = createFooterPill("NFC Settings", 0xFF252A30, accent);
+        nfcSettingsBtn.setOnClickListener(v -> openNfcSystemSettings());
+
+        Button jsonBtn = createFooterPill("Tag JSON", 0xFF252A30, accent);
+        jsonBtn.setOnClickListener(v -> openNfcJsonInByteMixer());
 
         Button closeBtn = createFooterPill("Close", accent, 0xFF101318);
         closeBtn.setOnClickListener(v -> mDialog.dismiss());
@@ -205,50 +190,57 @@ public final class StudioHardwareSuiteDialog {
         LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
         fLp.leftMargin = dp(8);
+        footer.addView(nfcSettingsBtn, fLp);
         footer.addView(jsonBtn, fLp);
         footer.addView(closeBtn, fLp);
         root.addView(footer);
 
-        mPillNfc.setOnClickListener(v -> selectPage(Page.NFC, accent));
-        mPillHw.setOnClickListener(v -> selectPage(Page.HARDWARE, accent));
+        mPillStudio.setOnClickListener(v -> selectPage(Page.TAG_STUDIO, accent));
+        mPillRf.setOnClickListener(v -> selectPage(Page.RAW_RF_TASKS, accent));
 
         StudioFontHelper.applyGlobalFont(mActivity, root);
-        if (mLiveSensorsTv != null) mLiveSensorsTv.setTypeface(Typeface.MONOSPACE);
+        if (mRfOutputTv != null) mRfOutputTv.setTypeface(Typeface.MONOSPACE);
 
         mDialog.setContentView(root);
         mDialog.setOnDismissListener(d -> {
-            mHandler.removeCallbacksAndMessages(null);
             mEngine.removeListener(mListener);
-            mEngine.stopLiveSensorStreaming();
+            // Release foreground reader mode on SettingsActivity; TermuxActivity manages its own lifecycle.
+            if (!(mActivity instanceof TermuxActivity)) {
+                mEngine.disableForegroundReader(mActivity);
+            }
         });
 
         mEngine.addListener(mListener);
         mEngine.enableForegroundReader(mActivity);
-        mEngine.startLiveSensorStreaming();
-        refreshHeaderAndNfc();
-        refreshHardwareSwitches();
-        refreshSensorsCard();
-        selectPage(Page.NFC, accent);
+        refreshNfcState();
+        selectPage(Page.TAG_STUDIO, accent);
 
         mDialog.show();
         applyCurvedWindowBounds();
-        mHandler.postDelayed(mSensorTick, 500L);
+    }
+
+    private void onNfcEvent(@Nullable String eventMessage) {
+        if (mDialog == null || !mDialog.isShowing() || mActivity.isFinishing() || mActivity.isDestroyed()) return;
+        refreshNfcState();
+        if (eventMessage != null && eventMessage.startsWith("Memory Dump")) {
+            showMonospaceModal("Tag Memory Dump", eventMessage);
+        }
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* Page 1: Simple Curved M3 NFC Tags & Automation                                               */
+    /* Page 1: Direct NFC Tag Studio (Live Inspector + Direct Write / Clone / Dump / Lock)          */
     /* -------------------------------------------------------------------------------------------- */
 
     @NonNull
-    private View buildNfcPage(int accent) {
+    private View buildTagStudioPage(int accent) {
         ScrollView sv = new ScrollView(mActivity);
         sv.setVerticalScrollBarEnabled(false);
         LinearLayout col = new LinearLayout(mActivity);
         col.setOrientation(LinearLayout.VERTICAL);
         sv.addView(col);
 
-        // Last Scanned Tag Card
-        addSectionLabel(col, "LAST SCANNED TAG");
+        // Live Scanned Tag Card
+        addSectionLabel(col, "LIVE NFC TAG");
         LinearLayout scanCard = createSurfaceCard();
         scanCard.setPadding(dp(14), dp(12), dp(14), dp(12));
         mLastTagSummaryTv = new TextView(mActivity);
@@ -259,41 +251,194 @@ public final class StudioHardwareSuiteDialog {
         scanCard.setOnClickListener(v -> showLastTagInspector());
         col.addView(scanCard);
 
-        // Write & Control NFC Tag Card
-        addSectionLabel(col, "WRITE, CLONE & CONTROL");
+        // Direct Write & Tag Interaction Card
+        addSectionLabel(col, "DIRECT WRITE & TAG CONTROL");
         LinearLayout writeCard = createSurfaceCard();
         addListRow(writeCard, "Write Text or Web URL",
-            "Write plain text, link, tel: or mailto: NDEF record",
+            "Write plain text, link, tel: or mailto: directly onto tag",
             true, v -> promptWriteTextOrUrl());
         addListRow(writeCard, "Write Wi-Fi Connect Tag",
-            "Create a tap-to-join Wi-Fi credential NFC tag (WSC)",
+            "Write tap-to-join Wi-Fi credential tag (WSC)",
             true, v -> promptWriteWifiTag());
         addListRow(writeCard, "Write Termux Task Tag",
             "Embed an executable shell command directly on the tag",
             true, v -> promptWriteTaskTag());
-        addListRow(writeCard, "Write Contact vCard or Custom MIME",
-            "Store a contact card (text/vcard) or any MIME payload",
-            true, v -> promptWriteVcardOrMime());
+        addListRow(writeCard, "Write Contact vCard, Custom MIME or Raw Hex",
+            "Store a vCard, custom MIME string, or raw binary hex payload",
+            true, v -> promptWriteStructuredOrRaw());
         addListRow(writeCard, "Clone Last Scanned Tag",
-            "Copy NDEF records from your last scanned tag onto a new tag",
+            "Copy NDEF records from your last scanned tag onto another tag",
             true, v -> {
                 StudioUsbOtgBridge.CommandResult r = mEngine.queueOrExecuteCloneLastTag();
                 Toast.makeText(mActivity, r.output, Toast.LENGTH_LONG).show();
-                refreshHeaderAndNfc();
+                refreshNfcState();
             });
-        addListRow(writeCard, "Raw RF & ISO-DEP APDU Transceive",
-            "Send custom hex frames over IsoDep, NfcA/B/F/V or Mifare",
-            true, v -> promptRawTransceive());
-        addListRow(writeCard, "Erase Tag or Lock Read-Only",
-            "Format blank NDEF or permanently lock tag hardware",
+        addListRow(writeCard, "Dump Tag Memory Pages",
+            "Read raw NTAG / Mifare Ultralight pages or NfcV blocks",
+            true, v -> {
+                StudioUsbOtgBridge.CommandResult r = mEngine.queueOrExecuteDumpMemoryPages();
+                Toast.makeText(mActivity, r.output, Toast.LENGTH_SHORT).show();
+                refreshNfcState();
+            });
+        addListRow(writeCard, "Erase / Format or Lock Read-Only",
+            "Wipe NDEF container or permanently lock tag hardware",
             false, v -> showEraseOrLockSheet());
         col.addView(writeCard);
 
-        // Automation & History Card
-        addSectionLabel(col, "AUTOMATION & HISTORY");
+        return sv;
+    }
+
+    /* -------------------------------------------------------------------------------------------- */
+    /* Page 2: Interactive Raw RF / APDU Console, UID Task Automation & Scan History                */
+    /* -------------------------------------------------------------------------------------------- */
+
+    @NonNull
+    private View buildRawRfAndTasksPage(int accent) {
+        ScrollView sv = new ScrollView(mActivity);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout col = new LinearLayout(mActivity);
+        col.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(col);
+
+        // Interactive Raw RF / APDU Transceive Console
+        addSectionLabel(col, "DIRECT RF / ISO-DEP APDU CONSOLE");
+        LinearLayout rfCard = createSurfaceCard();
+        rfCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+        // Tech Selector Row
+        HorizontalScrollView techScroll = new HorizontalScrollView(mActivity);
+        techScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout techRow = new LinearLayout(mActivity);
+        techRow.setOrientation(LinearLayout.HORIZONTAL);
+        mTechPills = new TextView[RF_TECHS.length];
+        for (int i = 0; i < RF_TECHS.length; i++) {
+            final String tech = RF_TECHS[i];
+            TextView pill = makeMiniPill(tech, i == 0 ? 0xFF101318 : 0xFFECEFF1, i == 0 ? accent : 0xFF252A30);
+            if (i > 0) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = dp(6);
+                pill.setLayoutParams(lp);
+            }
+            pill.setOnClickListener(v -> {
+                mSelectedTech = tech;
+                for (int j = 0; j < mTechPills.length; j++) {
+                    styleMiniPill(mTechPills[j], RF_TECHS[j].equals(tech), accent);
+                }
+            });
+            mTechPills[i] = pill;
+            techRow.addView(pill);
+        }
+        techScroll.addView(techRow);
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tsLp.bottomMargin = dp(8);
+        rfCard.addView(techScroll, tsLp);
+
+        // Quick RF Presets Row
+        HorizontalScrollView presetScroll = new HorizontalScrollView(mActivity);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(mActivity);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] presets = {
+            {"SELECT NDEF", "00 A4 04 00 07 D2 76 00 00 85 01 01 00", "IsoDep"},
+            {"GET VERSION", "60", "NfcA"},
+            {"READ P0-P3", "30 00", "NfcA"},
+            {"GET UID", "FF CA 00 00 00", "IsoDep"}
+        };
+        for (int i = 0; i < presets.length; i++) {
+            final String[] p = presets[i];
+            TextView chip = makeMiniPill(p[0], 0xFF9AA4B2, 0xFF161B22);
+            if (i > 0) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = dp(6);
+                chip.setLayoutParams(lp);
+            }
+            chip.setOnClickListener(v -> {
+                mRfHexInput.setText(p[1]);
+                mSelectedTech = p[2];
+                for (int j = 0; j < mTechPills.length; j++) {
+                    styleMiniPill(mTechPills[j], RF_TECHS[j].equals(p[2]), accent);
+                }
+            });
+            presetRow.addView(chip);
+        }
+        presetScroll.addView(presetRow);
+        LinearLayout.LayoutParams psLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psLp.bottomMargin = dp(8);
+        rfCard.addView(presetScroll, psLp);
+
+        // Hex Input + Send Button
+        LinearLayout inputRow = new LinearLayout(mActivity);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        mRfHexInput = makeInput("Hex bytes (e.g. 00 A4 04 00 00)");
+        mRfHexInput.setSingleLine(true);
+        mRfHexInput.setText("00 A4 04 00 07 D2 76 00 00 85 01 01 00");
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        inLp.rightMargin = dp(8);
+        inLp.bottomMargin = 0;
+        inputRow.addView(mRfHexInput, inLp);
+
+        Button sendBtn = createFooterPill("Send", accent, 0xFF101318);
+        sendBtn.setOnClickListener(v -> {
+            String hex = mRfHexInput.getText().toString().trim();
+            if (hex.isEmpty()) return;
+            StudioUsbOtgBridge.CommandResult r = mEngine.queueOrExecuteRawTransceive(hex, mSelectedTech);
+            Toast.makeText(mActivity, r.output, Toast.LENGTH_SHORT).show();
+            refreshNfcState();
+        });
+        inputRow.addView(sendBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        rfCard.addView(inputRow);
+
+        // Live RF Response Output Box
+        LinearLayout outWrap = new LinearLayout(mActivity);
+        outWrap.setOrientation(LinearLayout.VERTICAL);
+        outWrap.setPadding(0, dp(10), 0, 0);
+        outWrap.setVisibility(View.GONE);
+        mRfOutputWrap = outWrap;
+
+        mRfOutputTv = new TextView(mActivity);
+        mRfOutputTv.setTextColor(0xFFA5E6A1);
+        mRfOutputTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mRfOutputTv.setTypeface(Typeface.MONOSPACE);
+        mRfOutputTv.setTextIsSelectable(true);
+        mRfOutputTv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable oBg = new GradientDrawable();
+        oBg.setColor(0xFF101318);
+        oBg.setCornerRadius(dp(14));
+        mRfOutputTv.setBackground(oBg);
+        outWrap.addView(mRfOutputTv);
+
+        LinearLayout outActions = new LinearLayout(mActivity);
+        outActions.setOrientation(LinearLayout.HORIZONTAL);
+        outActions.setGravity(Gravity.END);
+        outActions.setPadding(0, dp(6), 0, 0);
+        TextView copyBtn = makeMiniPill("Copy", 0xFFECEFF1, 0xFF252A30);
+        copyBtn.setOnClickListener(v -> copyToClipboard("NFC RF Reply", mRfOutputTv.getText().toString()));
+        TextView clearBtn = makeMiniPill("Clear", 0xFF9AA4B2, 0xFF252A30);
+        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clLp.leftMargin = dp(6);
+        clearBtn.setLayoutParams(clLp);
+        clearBtn.setOnClickListener(v -> {
+            mEngine.clearLastTransceiveOutput();
+            mRfOutputTv.setText("");
+            mRfOutputWrap.setVisibility(View.GONE);
+        });
+        outActions.addView(copyBtn);
+        outActions.addView(clearBtn);
+        outWrap.addView(outActions);
+        rfCard.addView(outWrap);
+        col.addView(rfCard);
+
+        // Automation & Scan History Card
+        addSectionLabel(col, "TAG TASKS & HISTORY");
         LinearLayout autoCard = createSurfaceCard();
         mAutoRunSwitch = addSwitchRow(autoCard, "Auto-Run Embedded Task Tags",
-            "Execute Termux Task tags automatically on tap", accent, true);
+            "Execute Termux Task NDEF tags automatically on tap", accent, true);
         mAutoRunSwitch.setOnCheckedChangeListener((b, isChecked) -> {
             if (mSyncingSwitches) return;
             mEngine.setEmbeddedTaskAutoRunEnabled(isChecked);
@@ -302,105 +447,9 @@ public final class StudioHardwareSuiteDialog {
             "Bind specific NFC tag UIDs (or *) to run shell scripts",
             true, v -> showTaskRulesManager());
         addListRow(autoCard, "Recent Tag Scan History",
-            "Inspect recent scanned UIDs & copy or export to Byte Mixer",
-            true, v -> showTagHistorySheet());
-        addListRow(autoCard, "Android NFC Settings",
-            "Toggle on-device NFC adapter ON or OFF",
-            false, v -> openNfcSystemSettings());
+            "View recent scanned tag UIDs & NDEF payloads",
+            false, v -> showTagHistorySheet());
         col.addView(autoCard);
-
-        return sv;
-    }
-
-    /* -------------------------------------------------------------------------------------------- */
-    /* Page 2: Simple Curved M3 Hardware Controls & Live Sensors                                    */
-    /* -------------------------------------------------------------------------------------------- */
-
-    @NonNull
-    private View buildHardwarePage(int accent) {
-        ScrollView sv = new ScrollView(mActivity);
-        sv.setVerticalScrollBarEnabled(false);
-        LinearLayout col = new LinearLayout(mActivity);
-        col.setOrientation(LinearLayout.VERTICAL);
-        sv.addView(col);
-
-        // Torch & Lighting Card
-        addSectionLabel(col, "TORCH & LIGHTING");
-        LinearLayout torchCard = createSurfaceCard();
-        mTorchSwitch = addSwitchRow(torchCard, "Camera Flashlight / Torch",
-            mEngine.hasTorchHardware() ? "Instant torch ON/OFF control" : "No flash hardware reported",
-            accent, true);
-        mTorchSwitch.setOnCheckedChangeListener((b, isChecked) -> {
-            if (mSyncingSwitches) return;
-            StudioUsbOtgBridge.CommandResult r =
-                mEngine.setTorchState(isChecked, mEngine.getCurrentTorchPercent());
-            Toast.makeText(mActivity, r.output, Toast.LENGTH_SHORT).show();
-            refreshHardwareSwitches();
-        });
-
-        if (mEngine.getMaxTorchStrength() > 1) {
-            LinearLayout sliderWrap = new LinearLayout(mActivity);
-            sliderWrap.setOrientation(LinearLayout.VERTICAL);
-            sliderWrap.setPadding(dp(14), dp(8), dp(14), dp(10));
-            TextView lvlTv = new TextView(mActivity);
-            lvlTv.setText("Torch Brightness · " + mEngine.getCurrentTorchPercent() + "%");
-            lvlTv.setTextColor(0xFF9AA4B2);
-            lvlTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            sliderWrap.addView(lvlTv);
-
-            SeekBar sb = new SeekBar(mActivity);
-            sb.setMax(99);
-            sb.setProgress(Math.max(0, mEngine.getCurrentTorchPercent() - 1));
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override
-                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                    int pct = progress + 1;
-                    lvlTv.setText("Torch Brightness · " + pct + "%");
-                    if (fromUser && mEngine.isTorchEnabled()) {
-                        mEngine.setTorchState(true, pct);
-                    }
-                }
-                @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-                @Override public void onStopTrackingTouch(SeekBar seekBar) {}
-            });
-            sliderWrap.addView(sb);
-            torchCard.addView(sliderWrap);
-            addHairlineDivider(torchCard);
-        }
-
-        addListRow(torchCard, "SOS Morse Flash Beacon",
-            "Toggle (... --- ...) emergency flashlight signal",
-            false, v -> Toast.makeText(mActivity, mEngine.triggerTorchSosBeacon().output, Toast.LENGTH_SHORT).show());
-        col.addView(torchCard);
-
-        // Haptics, Audio & IR Card
-        addSectionLabel(col, "HAPTICS, AUDIO & INFRARED");
-        LinearLayout ctrlCard = createSurfaceCard();
-        addListRow(ctrlCard, "Haptics & Vibration Studio",
-            "Crisp click, double pulse, heavy impact, SOS & custom waveform",
-            true, v -> showHapticsSheet());
-        addListRow(ctrlCard, "Audio & Ringer Quick Control",
-            "Adjust media volume or switch Normal / Vibrate / Silent",
-            true, v -> showAudioRingerSheet());
-        addListRow(ctrlCard, "Infrared (IR) Blaster",
-            mEngine.hasIrEmitter()
-                ? "Transmit 38 kHz / custom IR pulse frames"
-                : "No built-in IR emitter reported on this device",
-            false, v -> promptTransmitIr());
-        col.addView(ctrlCard);
-
-        // Live Sensors Card
-        addSectionLabel(col, "LIVE SENSORS & TELEMETRY");
-        LinearLayout sensCard = createSurfaceCard();
-        sensCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-        mLiveSensorsTv = new TextView(mActivity);
-        mLiveSensorsTv.setTextColor(0xFFECEFF1);
-        mLiveSensorsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        mLiveSensorsTv.setTypeface(Typeface.MONOSPACE);
-        mLiveSensorsTv.setLineSpacing(dp(2), 1.15f);
-        mLiveSensorsTv.setTextIsSelectable(true);
-        sensCard.addView(mLiveSensorsTv);
-        col.addView(sensCard);
 
         return sv;
     }
@@ -409,87 +458,80 @@ public final class StudioHardwareSuiteDialog {
     /* Live Refreshers                                                                              */
     /* -------------------------------------------------------------------------------------------- */
 
-    private void refreshHeaderAndNfc() {
+    private void refreshNfcState() {
         if (mSubtitleTv == null || mStatusPillTv == null) return;
         boolean supported = mEngine.hasNfcHardware();
         boolean enabled = mEngine.isNfcEnabled();
         StudioNfcHardwareEngine.PendingTagAction pending = mEngine.getPendingAction();
 
         if (!supported) {
-            mSubtitleTv.setText("NFC CLI & Hardware Bridge Ready · Hold tag on NFC-capable devices");
+            mSubtitleTv.setText("No NFC radio detected on this device");
         } else if (!enabled) {
-            mSubtitleTv.setText("NFC Adapter Disabled · Tap Android NFC Settings below to turn ON");
+            mSubtitleTv.setText("NFC is OFF · Tap NFC Settings below to enable direct tag access");
         } else {
-            mSubtitleTv.setText("NFC Reader Active · Hold any tag against the back of your device");
+            mSubtitleTv.setText("Direct NFC Reader Active · Hold any tag against the back of your device");
         }
 
         if (pending != null) {
-            mStatusPillTv.setText("⚡ ARMED: " + pending.description + "  (Tap here to cancel)");
+            mStatusPillTv.setText("⚡ ARMED: " + pending.description + "  (Tap to cancel)");
             mStatusPillTv.setTextColor(0xFFFFB74D);
         } else {
-            JSONObject hw = mEngine.getFullHardwareStatusJson();
-            JSONObject batt = hw.optJSONObject("battery");
-            String battStr = batt != null ? (batt.optInt("percent") + "% · " + batt.optDouble("temp_c") + "°C") : "n/a";
-            mStatusPillTv.setText("NFC: " + (!supported ? "Ready" : (enabled ? "Active" : "Off"))
-                + "   ·   Task Rules: " + mEngine.listTaskRules().size()
-                + "   ·   Battery: " + battStr);
+            String lastAction = mEngine.getLastActionResult();
+            if (lastAction != null && !lastAction.isEmpty() && !lastAction.startsWith("Memory Dump")) {
+                mStatusPillTv.setText(lastAction);
+            } else {
+                mStatusPillTv.setText("NFC: " + (!supported ? "Unavailable" : (enabled ? "Active & Listening" : "Disabled"))
+                    + "   ·   Task Rules: " + mEngine.listTaskRules().size()
+                    + "   ·   Scans: " + mEngine.getTagHistoryJson().length());
+            }
             mStatusPillTv.setTextColor(StudioThemeEngine.getActivePalette(mActivity).primaryLight);
         }
 
         if (mLastTagSummaryTv != null) {
             JSONObject last = mEngine.getLastTagJson();
             if (last == null) {
-                mLastTagSummaryTv.setText("Waiting for NFC tag tap…\nTap here after scanning to inspect full NDEF records or copy UID.");
+                mLastTagSummaryTv.setText("Hold an NFC tag against the back of your phone to read it.\nTap here once scanned to inspect records, copy UID, or open in Byte Mixer.");
                 mLastTagSummaryTv.setTextColor(0xFF9AA4B2);
             } else {
                 String uid = last.optString("uid", "Unknown");
                 String primary = last.optString("primary_text", "");
                 int maxB = last.optInt("ndef_max_bytes", 0);
                 boolean writable = last.optBoolean("ndef_writable", false);
-                mLastTagSummaryTv.setText("UID: " + uid + (maxB > 0 ? ("  ·  " + maxB + " B") : "")
-                    + (writable ? "  ·  Writable" : "")
-                    + (primary.isEmpty() ? "\nTap to view full tag records" : ("\n" + primary)));
+                JSONArray techs = last.optJSONArray("techs");
+                StringBuilder techStr = new StringBuilder();
+                if (techs != null) {
+                    for (int i = 0; i < techs.length(); i++) {
+                        if (i > 0) techStr.append(", ");
+                        techStr.append(techs.optString(i));
+                    }
+                }
+                mLastTagSummaryTv.setText("UID: " + uid
+                    + (maxB > 0 ? ("  ·  " + maxB + " B") : "")
+                    + (writable ? "  ·  Writable" : "  ·  Read-Only")
+                    + (techStr.length() > 0 ? ("\nTech: " + techStr) : "")
+                    + (primary.isEmpty() ? "\nTap to inspect full tag payload" : ("\nData: " + primary)));
                 mLastTagSummaryTv.setTextColor(0xFFECEFF1);
             }
         }
-    }
 
-    private void refreshHardwareSwitches() {
+        if (mRfOutputTv != null && mRfOutputWrap != null) {
+            String txOut = mEngine.getLastTransceiveOutput();
+            if (txOut != null && !txOut.isEmpty()) {
+                mRfOutputTv.setText(txOut);
+                mRfOutputWrap.setVisibility(View.VISIBLE);
+            }
+        }
+
         mSyncingSwitches = true;
         try {
             if (mAutoRunSwitch != null) mAutoRunSwitch.setChecked(mEngine.isEmbeddedTaskAutoRunEnabled());
-            if (mTorchSwitch != null) mTorchSwitch.setChecked(mEngine.isTorchEnabled());
         } finally {
             mSyncingSwitches = false;
         }
     }
 
-    private void refreshSensorsCard() {
-        if (mLiveSensorsTv == null) return;
-        StringBuilder sb = new StringBuilder();
-        JSONObject hw = mEngine.getFullHardwareStatusJson();
-        JSONObject batt = hw.optJSONObject("battery");
-        if (batt != null) {
-            sb.append("Battery:  ").append(batt.optInt("percent")).append("% · ")
-                .append(batt.optDouble("temp_c")).append(" °C · ")
-                .append(String.format(Locale.US, "%.2f V", batt.optDouble("voltage_v"))).append('\n');
-        }
-        if (hw.has("thermal_status")) {
-            sb.append("Thermal:  ").append(hw.optString("thermal_status")).append('\n');
-        }
-        sb.append("MediaVol: ").append(hw.optString("media_volume", "n/a")).append('\n');
-        Map<String, String> readings = mEngine.getFormattedLiveSensorReadings();
-        if (!readings.isEmpty()) {
-            sb.append('\n');
-            for (Map.Entry<String, String> e : readings.entrySet()) {
-                sb.append(String.format(Locale.US, "%-14s %s\n", e.getKey() + ":", e.getValue()));
-            }
-        }
-        mLiveSensorsTv.setText(sb.toString().trim());
-    }
-
     /* -------------------------------------------------------------------------------------------- */
-    /* Clean Curved Material 3 Sub-Sheets                                                           */
+    /* Clean Curved Material 3 Sub-Sheets (100% NFC)                                                */
     /* -------------------------------------------------------------------------------------------- */
 
     private void showLastTagInspector() {
@@ -506,13 +548,7 @@ public final class StudioHardwareSuiteDialog {
             StudioDialogHelper.newThemedBuilder(mActivity)
                 .setTitle("NFC Tag · " + uid)
                 .setMessage(dump)
-                .setPositiveButton("Copy UID", (d, w) -> {
-                    ClipboardManager cm = (ClipboardManager) mActivity.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("NFC UID", uid));
-                        Toast.makeText(mActivity, "Copied UID " + uid, Toast.LENGTH_SHORT).show();
-                    }
-                })
+                .setPositiveButton("Copy UID", (d, w) -> copyToClipboard("NFC UID", uid))
                 .setNeutralButton("Byte Mixer", (d, w) -> {
                     mDialog.dismiss();
                     new StudioCodePreviewDialog(mActivity, StudioCodePreviewDialog.CodeType.JSON,
@@ -533,14 +569,14 @@ public final class StudioHardwareSuiteDialog {
                     String t = input.getText().toString().trim();
                     if (!t.isEmpty()) {
                         Toast.makeText(mActivity, mEngine.queueOrExecuteTextWrite(t).output, Toast.LENGTH_LONG).show();
-                        refreshHeaderAndNfc();
+                        refreshNfcState();
                     }
                 })
                 .setNeutralButton("Write URL", (d, w) -> {
                     String u = input.getText().toString().trim();
                     if (!u.isEmpty()) {
                         Toast.makeText(mActivity, mEngine.queueOrExecuteUriWrite(u).output, Toast.LENGTH_LONG).show();
-                        refreshHeaderAndNfc();
+                        refreshNfcState();
                     }
                 })
                 .setNegativeButton("Cancel", null));
@@ -554,7 +590,7 @@ public final class StudioHardwareSuiteDialog {
             StudioDialogHelper.newThemedBuilder(mActivity)
                 .setTitle("Write Wi-Fi Connect Tag")
                 .setView(wrapInputs(ssidIn, passIn))
-                .setPositiveButton("Arm / Write", (d, w) -> {
+                .setPositiveButton("Write / Arm", (d, w) -> {
                     String ssid = ssidIn.getText().toString().trim();
                     String pass = passIn.getText().toString();
                     if (ssid.isEmpty()) {
@@ -564,7 +600,7 @@ public final class StudioHardwareSuiteDialog {
                     Toast.makeText(mActivity,
                         mEngine.queueOrExecuteWifiTagWrite(ssid, pass, pass.isEmpty()).output,
                         Toast.LENGTH_LONG).show();
-                    refreshHeaderAndNfc();
+                    refreshNfcState();
                 })
                 .setNegativeButton("Cancel", null));
     }
@@ -576,24 +612,24 @@ public final class StudioHardwareSuiteDialog {
             StudioDialogHelper.newThemedBuilder(mActivity)
                 .setTitle("Write Termux Task Tag")
                 .setView(wrapInputs(labelIn, cmdIn))
-                .setPositiveButton("Arm / Write", (d, w) -> {
+                .setPositiveButton("Write / Arm", (d, w) -> {
                     String lbl = labelIn.getText().toString().trim();
                     String cmd = cmdIn.getText().toString().trim();
                     if (!cmd.isEmpty()) {
                         Toast.makeText(mActivity,
                             mEngine.queueOrExecuteTaskTagWrite(lbl.isEmpty() ? "NFC Task" : lbl, cmd).output,
                             Toast.LENGTH_LONG).show();
-                        refreshHeaderAndNfc();
+                        refreshNfcState();
                     }
                 })
                 .setNegativeButton("Cancel", null));
     }
 
-    private void promptWriteVcardOrMime() {
-        String[] choices = {"Contact Card (vCard)", "Custom MIME Payload"};
+    private void promptWriteStructuredOrRaw() {
+        String[] choices = {"Contact Card (vCard)", "Custom MIME Text Payload", "Raw Binary Hex Payload"};
         StudioDialogHelper.showThemedDialog(mActivity,
             StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Write Structured Record")
+                .setTitle("Write Structured or Raw Record")
                 .setItems(choices, (d, which) -> {
                     if (which == 0) {
                         EditText nameIn = makeInput("Full Name");
@@ -603,17 +639,17 @@ public final class StudioHardwareSuiteDialog {
                             StudioDialogHelper.newThemedBuilder(mActivity)
                                 .setTitle("Write Contact vCard Tag")
                                 .setView(wrapInputs(nameIn, phoneIn, emailIn))
-                                .setPositiveButton("Arm / Write", (d2, w2) -> {
+                                .setPositiveButton("Write / Arm", (d2, w2) -> {
                                     String n = nameIn.getText().toString().trim();
                                     if (!n.isEmpty()) {
                                         Toast.makeText(mActivity,
                                             mEngine.queueOrExecuteVcardWrite(n, phoneIn.getText().toString(), emailIn.getText().toString()).output,
                                             Toast.LENGTH_LONG).show();
-                                        refreshHeaderAndNfc();
+                                        refreshNfcState();
                                     }
                                 })
                                 .setNegativeButton("Cancel", null));
-                    } else {
+                    } else if (which == 1) {
                         EditText mimeIn = makeInput("MIME Type (e.g. application/json)");
                         mimeIn.setText("application/json");
                         EditText dataIn = makeInput("Payload");
@@ -622,33 +658,31 @@ public final class StudioHardwareSuiteDialog {
                             StudioDialogHelper.newThemedBuilder(mActivity)
                                 .setTitle("Write Custom MIME Record")
                                 .setView(wrapInputs(mimeIn, dataIn))
-                                .setPositiveButton("Arm / Write", (d2, w2) -> {
+                                .setPositiveButton("Write / Arm", (d2, w2) -> {
                                     String m = mimeIn.getText().toString().trim();
                                     if (!m.isEmpty()) {
                                         Toast.makeText(mActivity,
                                             mEngine.queueOrExecuteMimeWrite(m, dataIn.getText().toString()).output,
                                             Toast.LENGTH_LONG).show();
-                                        refreshHeaderAndNfc();
+                                        refreshNfcState();
                                     }
                                 })
                                 .setNegativeButton("Cancel", null));
-                    }
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    private void promptRawTransceive() {
-        EditText hexIn = makeInput("Hex APDU / RF bytes (e.g. 00 A4 04 00 00)");
-        hexIn.setText("00 A4 04 00 00");
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Raw RF / ISO-DEP APDU Transceive")
-                .setView(wrapInputs(hexIn))
-                .setPositiveButton("Arm / Transceive", (d, w) -> {
-                    String hex = hexIn.getText().toString().trim();
-                    if (!hex.isEmpty()) {
-                        Toast.makeText(mActivity, mEngine.queueOrExecuteRawTransceive(hex).output, Toast.LENGTH_LONG).show();
-                        refreshHeaderAndNfc();
+                    } else {
+                        EditText mimeIn = makeInput("MIME Type (e.g. application/octet-stream)");
+                        mimeIn.setText("application/octet-stream");
+                        EditText hexIn = makeInput("Hex Bytes (e.g. DE AD BE EF 01 02)");
+                        StudioDialogHelper.showThemedDialog(mActivity,
+                            StudioDialogHelper.newThemedBuilder(mActivity)
+                                .setTitle("Write Raw Hex NDEF Record")
+                                .setView(wrapInputs(mimeIn, hexIn))
+                                .setPositiveButton("Write / Arm", (d2, w2) -> {
+                                    Toast.makeText(mActivity,
+                                        mEngine.queueOrExecuteRawHexWrite(mimeIn.getText().toString(), hexIn.getText().toString()).output,
+                                        Toast.LENGTH_LONG).show();
+                                    refreshNfcState();
+                                })
+                                .setNegativeButton("Cancel", null));
                     }
                 })
                 .setNegativeButton("Cancel", null));
@@ -662,7 +696,7 @@ public final class StudioHardwareSuiteDialog {
                 .setItems(ops, (d, which) -> {
                     if (which == 0) {
                         Toast.makeText(mActivity, mEngine.queueOrExecuteEraseTag().output, Toast.LENGTH_LONG).show();
-                        refreshHeaderAndNfc();
+                        refreshNfcState();
                     } else {
                         StudioDialogHelper.showThemedDialog(mActivity,
                             StudioDialogHelper.newThemedBuilder(mActivity)
@@ -670,7 +704,7 @@ public final class StudioHardwareSuiteDialog {
                                 .setMessage("Setting read-only lock bits is irreversible on NFC tag hardware.")
                                 .setPositiveButton("Lock Read-Only", (d2, w2) -> {
                                     Toast.makeText(mActivity, mEngine.queueOrExecuteLockReadOnly().output, Toast.LENGTH_LONG).show();
-                                    refreshHeaderAndNfc();
+                                    refreshNfcState();
                                 })
                                 .setNegativeButton("Cancel", null));
                     }
@@ -704,7 +738,7 @@ public final class StudioHardwareSuiteDialog {
                                 })
                                 .setNeutralButton("Remove", (d2, w2) -> {
                                     mEngine.removeTaskRule(chosen.uidHex);
-                                    refreshHeaderAndNfc();
+                                    refreshNfcState();
                                 })
                                 .setNegativeButton("Close", null));
                     }
@@ -729,7 +763,7 @@ public final class StudioHardwareSuiteDialog {
                     if (!uid.isEmpty() && !cmd.isEmpty()) {
                         mEngine.upsertTaskRule(new StudioNfcHardwareEngine.NfcTaskRule(
                             uid, lbl.isEmpty() ? uid : lbl, cmd, true));
-                        refreshHeaderAndNfc();
+                        refreshNfcState();
                     }
                 })
                 .setNegativeButton("Cancel", null));
@@ -756,86 +790,34 @@ public final class StudioHardwareSuiteDialog {
             StudioDialogHelper.newThemedBuilder(mActivity)
                 .setTitle("Recent NFC Scans (" + hist.length() + ")")
                 .setMessage(sb.toString().trim())
-                .setPositiveButton("Clear History", (d, w) -> mEngine.clearTagHistory())
-                .setNegativeButton("Close", null));
-    }
-
-    private void showHapticsSheet() {
-        String[] presets = {"Crisp Click", "Double Pulse", "Heavy Impact", "SOS Vibration", "Custom Pulse…"};
-        String[] keys = {"click", "double", "heavy", "sos", "custom"};
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Haptics & Vibration Studio")
-                .setItems(presets, (d, which) -> {
-                    if (!"custom".equals(keys[which])) {
-                        Toast.makeText(mActivity, mEngine.triggerHapticPreset(keys[which]).output, Toast.LENGTH_SHORT).show();
-                    } else {
-                        EditText durIn = makeInput("Duration ms (10-5000)");
-                        durIn.setInputType(InputType.TYPE_CLASS_NUMBER);
-                        durIn.setText("140");
-                        EditText ampIn = makeInput("Amplitude (1-255)");
-                        ampIn.setInputType(InputType.TYPE_CLASS_NUMBER);
-                        ampIn.setText("220");
-                        StudioDialogHelper.showThemedDialog(mActivity,
-                            StudioDialogHelper.newThemedBuilder(mActivity)
-                                .setTitle("Custom Haptic Pulse")
-                                .setView(wrapInputs(durIn, ampIn))
-                                .setPositiveButton("Vibrate", (d2, w2) -> {
-                                    long ms = StudioUsbOtgBridge.parseIntFlex(durIn.getText().toString(), 140);
-                                    int amp = StudioUsbOtgBridge.parseIntFlex(ampIn.getText().toString(), 220);
-                                    Toast.makeText(mActivity, mEngine.triggerCustomVibration(ms, amp).output, Toast.LENGTH_SHORT).show();
-                                })
-                                .setNegativeButton("Cancel", null));
-                    }
+                .setPositiveButton("Clear History", (d, w) -> {
+                    mEngine.clearTagHistory();
+                    refreshNfcState();
                 })
                 .setNegativeButton("Close", null));
     }
 
-    private void showAudioRingerSheet() {
-        String[] opts = {
-            "Media Volume: 100%",
-            "Media Volume: 50%",
-            "Media Volume: Mute (0%)",
-            "Ringer: Normal",
-            "Ringer: Vibrate",
-            "Ringer: Silent"
-        };
+    private void showMonospaceModal(@NonNull String title, @NonNull String content) {
+        TextView tv = new TextView(mActivity);
+        tv.setText(content);
+        tv.setTextColor(0xFFECEFF1);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF101318);
+        bg.setCornerRadius(dp(14));
+        tv.setBackground(bg);
+        ScrollView sv = new ScrollView(mActivity);
+        sv.setPadding(dp(18), dp(10), dp(18), dp(6));
+        sv.addView(tv);
         StudioDialogHelper.showThemedDialog(mActivity,
             StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Audio & Ringer Control")
-                .setItems(opts, (d, which) -> {
-                    StudioUsbOtgBridge.CommandResult r;
-                    switch (which) {
-                        case 0: r = mEngine.setMediaVolumePercent(100); break;
-                        case 1: r = mEngine.setMediaVolumePercent(50); break;
-                        case 2: r = mEngine.setMediaVolumePercent(0); break;
-                        case 3: r = mEngine.setRingerMode(AudioManager.RINGER_MODE_NORMAL); break;
-                        case 4: r = mEngine.setRingerMode(AudioManager.RINGER_MODE_VIBRATE); break;
-                        default: r = mEngine.setRingerMode(AudioManager.RINGER_MODE_SILENT); break;
-                    }
-                    Toast.makeText(mActivity, r.output, Toast.LENGTH_SHORT).show();
-                    refreshSensorsCard();
-                })
+                .setTitle(title)
+                .setView(sv)
+                .setPositiveButton("Copy", (d, w) -> copyToClipboard(title, content))
                 .setNegativeButton("Close", null));
-    }
-
-    private void promptTransmitIr() {
-        EditText hzIn = makeInput("Carrier Frequency Hz (default 38000)");
-        hzIn.setInputType(InputType.TYPE_CLASS_NUMBER);
-        hzIn.setText("38000");
-        EditText patIn = makeInput("Pulse durations µs (comma-separated)");
-        patIn.setText("9000,4500,560,560,560,1690,560");
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Infrared (IR) Transmitter")
-                .setView(wrapInputs(hzIn, patIn))
-                .setPositiveButton("Transmit", (d, w) -> {
-                    int hz = StudioUsbOtgBridge.parseIntFlex(hzIn.getText().toString(), 38000);
-                    Toast.makeText(mActivity,
-                        mEngine.transmitInfrared(hz, patIn.getText().toString()).output,
-                        Toast.LENGTH_LONG).show();
-                })
-                .setNegativeButton("Cancel", null));
     }
 
     private void openNfcSystemSettings() {
@@ -846,10 +828,19 @@ public final class StudioHardwareSuiteDialog {
         }
     }
 
-    private void openTelemetryInByteMixer() {
+    private void openNfcJsonInByteMixer() {
         try {
-            JSONObject payload = mEngine.getFullHardwareStatusJson();
-            payload.put("live_sensors", mEngine.sampleSensorsJsonBlocking(120));
+            JSONObject payload = new JSONObject();
+            payload.put("nfc_hardware", mEngine.hasNfcHardware());
+            payload.put("nfc_enabled", mEngine.isNfcEnabled());
+            payload.put("reader_mode_active", mEngine.isReaderModeActive());
+            payload.put("auto_run_embedded_tasks", mEngine.isEmbeddedTaskAutoRunEnabled());
+            if (mEngine.getLastTagJson() != null) payload.put("last_tag", mEngine.getLastTagJson());
+            if (mEngine.getLastTransceiveOutput() != null) payload.put("last_rf_transceive", mEngine.getLastTransceiveOutput());
+            if (mEngine.getLastMemoryDumpOutput() != null) payload.put("last_memory_dump", mEngine.getLastMemoryDumpOutput());
+            JSONArray rules = new JSONArray();
+            for (StudioNfcHardwareEngine.NfcTaskRule r : mEngine.listTaskRules()) rules.put(r.toJson());
+            payload.put("uid_task_rules", rules);
             payload.put("tag_history", mEngine.getTagHistoryJson());
             mDialog.dismiss();
             new StudioCodePreviewDialog(
@@ -858,21 +849,28 @@ public final class StudioHardwareSuiteDialog {
                 payload.toString(2),
                 null,
                 null,
-                "nfc-hardware-status.json").preRenderAndShow(null, null);
+                "nfc-suite-status.json").preRenderAndShow(null, null);
         } catch (Throwable ignored) {}
     }
 
+    private void copyToClipboard(@NonNull String label, @NonNull String text) {
+        ClipboardManager cm = (ClipboardManager) mActivity.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            Toast.makeText(mActivity, "Copied", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     /* -------------------------------------------------------------------------------------------- */
-    /* Clean Material 3 Curved UI Builders (Unified with Proxy Dashboard & Settings)                */
+    /* Clean Material 3 Curved UI Builders                                                          */
     /* -------------------------------------------------------------------------------------------- */
 
     private void selectPage(@NonNull Page page, int accent) {
         mPage = page;
-        mNfcScroll.setVisibility(page == Page.NFC ? View.VISIBLE : View.GONE);
-        mHwScroll.setVisibility(page == Page.HARDWARE ? View.VISIBLE : View.GONE);
-        styleSegmentPill(mPillNfc, page == Page.NFC, accent);
-        styleSegmentPill(mPillHw, page == Page.HARDWARE, accent);
-        if (page == Page.HARDWARE) refreshSensorsCard();
+        mStudioScroll.setVisibility(page == Page.TAG_STUDIO ? View.VISIBLE : View.GONE);
+        mRfScroll.setVisibility(page == Page.RAW_RF_TASKS ? View.VISIBLE : View.GONE);
+        styleSegmentPill(mPillStudio, page == Page.TAG_STUDIO, accent);
+        styleSegmentPill(mPillRf, page == Page.RAW_RF_TASKS, accent);
     }
 
     private void applyCurvedWindowBounds() {
@@ -998,7 +996,7 @@ public final class StudioHardwareSuiteDialog {
             new int[]{accent, 0xFF8B949E}));
         sw.setTrackTintList(new ColorStateList(
             new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-            new int[]{(accent & 0x00FFFFFF) | 0x55000000, 0xFF30363D}));
+            new int[]{(accent & 0x00FFFFFF) | 0x66000000, 0xFF30363D}));
         row.addView(sw);
         card.addView(row);
         if (addDivider) addHairlineDivider(card);
@@ -1011,23 +1009,17 @@ public final class StudioHardwareSuiteDialog {
         tv.setText(label);
         tv.setGravity(Gravity.CENTER);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         return tv;
     }
 
-    private void styleSegmentPill(@NonNull TextView tv, boolean active, int accent) {
+    private void styleSegmentPill(@NonNull TextView pill, boolean active, int accent) {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(999));
-        if (active) {
-            bg.setColor(accent);
-            tv.setTextColor(0xFF101318);
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
-        } else {
-            bg.setColor(Color.TRANSPARENT);
-            tv.setTextColor(0xFF9AA4B2);
-            tv.setTypeface(Typeface.DEFAULT);
-        }
-        tv.setBackground(bg);
+        bg.setColor(active ? accent : Color.TRANSPARENT);
+        pill.setBackground(bg);
+        pill.setTextColor(active ? 0xFF101318 : 0xFF9AA4B2);
     }
 
     @NonNull
@@ -1048,6 +1040,29 @@ public final class StudioHardwareSuiteDialog {
         bg.setCornerRadius(dp(999));
         b.setBackground(bg);
         return b;
+    }
+
+    @NonNull
+    private TextView makeMiniPill(@NonNull String label, int textColor, int bgColor) {
+        TextView tv = new TextView(mActivity);
+        tv.setText(label);
+        tv.setTextColor(textColor);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(999));
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    private void styleMiniPill(@NonNull TextView tv, boolean active, int accent) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(999));
+        bg.setColor(active ? accent : 0xFF252A30);
+        tv.setTextColor(active ? 0xFF101318 : 0xFFECEFF1);
+        tv.setBackground(bg);
     }
 
     @NonNull

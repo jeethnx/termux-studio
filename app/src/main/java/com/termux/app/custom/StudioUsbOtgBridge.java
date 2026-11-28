@@ -202,11 +202,42 @@ public final class StudioUsbOtgBridge {
     private final Map<Integer, SerialBridgeSession> mSerialBridges = new ConcurrentHashMap<>();
     private boolean mReceiverRegistered = false;
 
+    // Live cached state from system broadcasts for instant wired cable detection.
+    private volatile boolean mLiveUsbStateSeen = false;
+    private volatile boolean mLiveUsbConnected = false;
+    private volatile boolean mLiveUsbConfigured = false;
+    private volatile boolean mLiveUsbHost = false;
+    @NonNull private volatile List<String> mLiveUsbFunctions = Collections.emptyList();
+    private volatile boolean mLivePowerSeen = false;
+    private volatile boolean mLiveUsbPowerPlugged = false;
+
     private final BroadcastReceiver mUsbStateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null || intent.getAction() == null) return;
-            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(intent.getAction())) {
+            String action = intent.getAction();
+            if ("android.hardware.usb.action.USB_STATE".equals(action)) {
+                mLiveUsbStateSeen = true;
+                mLiveUsbConnected = intent.getBooleanExtra("connected", false);
+                mLiveUsbConfigured = intent.getBooleanExtra("configured", false);
+                mLiveUsbHost = intent.getBooleanExtra("host_connected", false);
+                List<String> fns = new ArrayList<>();
+                for (String fn : new String[]{"adb", "mtp", "ptp", "rndis", "midi", "ncm", "accessory", "mass_storage"}) {
+                    if (intent.getBooleanExtra(fn, false)) fns.add(fn);
+                }
+                mLiveUsbFunctions = fns;
+            } else if (Intent.ACTION_BATTERY_CHANGED.equals(action)) {
+                int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                mLivePowerSeen = true;
+                mLiveUsbPowerPlugged = (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0;
+            } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+                mLivePowerSeen = true;
+                mLiveUsbPowerPlugged = false;
+                if (!mLiveUsbHost) {
+                    mLiveUsbConnected = false;
+                    mLiveUsbConfigured = false;
+                }
+            } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice detached = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                 if (detached != null) {
                     stopSerialBridgesForDevice(detached.getDeviceName());
@@ -242,9 +273,13 @@ public final class StudioUsbOtgBridge {
             filter.addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED);
             filter.addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
             filter.addAction("android.hardware.usb.action.USB_STATE");
+            filter.addAction(Intent.ACTION_POWER_CONNECTED);
+            filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            filter.addAction(Intent.ACTION_BATTERY_CHANGED);
             filter.addAction(Intent.ACTION_MEDIA_MOUNTED);
             filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
-            ContextCompat.registerReceiver(mContext, mUsbStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+            // System USB & Power broadcasts require RECEIVER_EXPORTED on Android 13+/14+.
+            ContextCompat.registerReceiver(mContext, mUsbStateReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
             mReceiverRegistered = true;
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed registering USB state receiver: " + t.getMessage());
@@ -312,17 +347,46 @@ public final class StudioUsbOtgBridge {
         return s.role;
     }
 
+    /** Pure, unit-testable helper determining if a physical wired USB link is currently active. */
+    public static boolean isWiredConnectionActive(int otgDeviceCount,
+                                                  int accessoryCount,
+                                                  boolean usbConnected,
+                                                  boolean usbConfigured,
+                                                  boolean usbPowerPlugged,
+                                                  @Nullable String udcState,
+                                                  @Nullable String typecDataRole) {
+        if (otgDeviceCount > 0 || accessoryCount > 0) return true;
+        if (usbConnected || usbConfigured || usbPowerPlugged) return true;
+        if (udcState != null) {
+            String st = udcState.trim().toLowerCase(Locale.ROOT);
+            if ("configured".equals(st) || "attached".equals(st) || "addressed".equals(st)) {
+                return true;
+            }
+        }
+        if (typecDataRole != null) {
+            String r = typecDataRole.trim().toLowerCase(Locale.ROOT);
+            if (r.contains("[device]") || "device".equals(r) || r.contains("[host]") || "host".equals(r)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @NonNull
     public CollectionSummary getQuickSummary() {
         int devCount = 0;
         int accCount = 0;
         boolean hasOtgAdbPeer = false;
-        boolean usbConnected = false;
-        boolean usbConfigured = false;
-        boolean usbHost = false;
-        boolean usbPowerPlugged = false;
+        boolean usbConnected = mLiveUsbStateSeen && mLiveUsbConnected;
+        boolean usbConfigured = mLiveUsbStateSeen && mLiveUsbConfigured;
+        boolean usbHost = mLiveUsbStateSeen && mLiveUsbHost;
+        boolean usbPowerPlugged = mLivePowerSeen && mLiveUsbPowerPlugged;
         boolean usbAdb = false;
         List<String> functions = new ArrayList<>();
+        if (mLiveUsbStateSeen && !mLiveUsbFunctions.isEmpty()) {
+            functions.addAll(mLiveUsbFunctions);
+        }
+        String udcState = null;
         try {
             UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
             if (um != null) {
@@ -344,49 +408,52 @@ public final class StudioUsbOtgBridge {
                 usbConnected = usb.getBooleanExtra("connected", false);
                 usbConfigured = usb.getBooleanExtra("configured", false);
                 usbHost = usb.getBooleanExtra("host_connected", false);
+                functions.clear();
                 for (String fn : new String[]{"adb", "mtp", "ptp", "rndis", "midi", "ncm", "accessory", "mass_storage"}) {
                     if (usb.getBooleanExtra(fn, false)) functions.add(fn);
                 }
             }
-            String sysUsbState = getSystemProp("sys.usb.state");
-            if (functions.isEmpty() && !sysUsbState.isEmpty() && !"none".equalsIgnoreCase(sysUsbState)) {
-                for (String tok : sysUsbState.split(",")) {
-                    String f = tok.trim();
-                    if (!f.isEmpty() && !functions.contains(f)) functions.add(f);
+            String udcCtrl = getSystemProp("sys.usb.controller");
+            if (!udcCtrl.isEmpty() && !"none".equalsIgnoreCase(udcCtrl)) {
+                udcState = readFirstSysfsLine("/sys/class/udc/" + udcCtrl + "/state");
+                if (udcState != null) {
+                    String st = udcState.trim().toLowerCase(Locale.ROOT);
+                    if ("configured".equals(st) || "attached".equals(st)) {
+                        usbConfigured = true;
+                    }
                 }
             }
-            String udcCtrl = getSystemProp("sys.usb.controller");
-            String udcState = (!udcCtrl.isEmpty() && !"none".equalsIgnoreCase(udcCtrl))
-                ? readFirstSysfsLine("/sys/class/udc/" + udcCtrl + "/state")
-                : null;
-            String adbdSvc = getSystemProp("init.svc.adbd");
-            if (udcState != null && "configured".equalsIgnoreCase(udcState.trim())) {
-                usbConfigured = true;
-            } else if ("running".equalsIgnoreCase(adbdSvc)
-                && functions.contains("adb")
-                && !udcCtrl.isEmpty()
-                && !"none".equalsIgnoreCase(udcCtrl)) {
-                // Modern Android 14-17 ConfigFS / virtual UDC link where USB_STATE sticky broadcast is @SystemApi
-                usbConfigured = true;
-            }
-
             Intent batt = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (batt != null) {
                 int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
                 usbPowerPlugged = (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0;
             }
+            // Only populate gadget functions from sys.usb.state when an actual wired link is present
+            // (prevents false-positive "adb" badges when unplugged or using Wireless ADB).
+            boolean wiredSignal = usbConnected || usbConfigured || usbPowerPlugged;
+            if (wiredSignal && functions.isEmpty()) {
+                String sysUsbState = getSystemProp("sys.usb.state");
+                if (!sysUsbState.isEmpty() && !"none".equalsIgnoreCase(sysUsbState)) {
+                    for (String tok : sysUsbState.split(",")) {
+                        String f = tok.trim();
+                        if (!f.isEmpty() && !functions.contains(f)) functions.add(f);
+                    }
+                }
+            }
             int adbGlobal = Settings.Global.getInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 0);
-            usbAdb = hasOtgAdbPeer || (adbGlobal == 1 && (usbConnected || usbConfigured || usbPowerPlugged || functions.contains("adb")));
+            usbAdb = hasOtgAdbPeer || (wiredSignal && adbGlobal == 1);
         } catch (Throwable ignored) {}
 
         String typecRole = readFirstSysfsLine(
             "/sys/class/typec/port0/data_role",
             "/sys/class/dual_role_usb/otg_default/data_role");
+        boolean wiredActive = isWiredConnectionActive(
+            devCount, accCount, usbConnected, usbConfigured, usbPowerPlugged, udcState, typecRole);
         ConnectionRole role = classifyConnectionRole(
             devCount, hasOtgAdbPeer, accCount, usbConnected || usbConfigured, usbPowerPlugged, typecRole);
 
         return new CollectionSummary(devCount, accCount, mSerialBridges.size(),
-            usbConnected || usbConfigured || usbPowerPlugged,
+            wiredActive,
             usbHost || devCount > 0,
             usbAdb,
             hasOtgAdbPeer,
@@ -2293,8 +2360,8 @@ public final class StudioUsbOtgBridge {
                 if (fgActivity == null || fgActivity.isFinishing()) {
                     return new CommandResult(false, 1, "Foreground Termux Studio window required to open UI");
                 }
-                fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.showAdb(fgActivity));
-                return new CommandResult(true, 0, "Opened Wired ADB Suite");
+                fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.showUsbOtg(fgActivity));
+                return new CommandResult(true, 0, "Opened USB & OTG Suite");
             }
             if ("wireless-settings".equals(lower)) {
                 if (fgActivity == null || fgActivity.isFinishing()) {

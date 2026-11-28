@@ -273,6 +273,13 @@ public final class RemoteServerManager {
 
     private void pollOnce() {
         try {
+            // Prune dead sessions from memory so finished TerminalSession objects can be GC'd.
+            for (Map.Entry<String, TerminalSession> entry : mActiveSessions.entrySet()) {
+                TerminalSession s = entry.getValue();
+                if (s == null || !s.isRunning()) {
+                    mActiveSessions.remove(entry.getKey(), s);
+                }
+            }
             List<Server> connected = new ArrayList<>();
             for (Server server : getServers()) {
                 boolean alive = server.isSftp() ? isSftpAlive(server) : isFtpAlive(server);
@@ -1336,6 +1343,7 @@ public final class RemoteServerManager {
                     if (upgrades != null) upgrades.hideLoadingOverlay();
                     Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
                     StudioErrorLogManager.getInstance(mContext).pollNow();
+                    refreshNow();
                     //noinspection ResultOfMethodCallIgnored
                     statusFile.delete();
                     return;
@@ -1343,6 +1351,7 @@ public final class RemoteServerManager {
                 if ("READY".equals(status)) {
                     if (upgrades != null) upgrades.hideLoadingOverlay();
                     StudioErrorLogManager.getInstance(mContext).pollNow();
+                    refreshNow();
                     //noinspection ResultOfMethodCallIgnored
                     statusFile.delete();
                     return;
@@ -1364,6 +1373,7 @@ public final class RemoteServerManager {
                 }
                 if (upgrades != null) upgrades.hideLoadingOverlay();
                 StudioErrorLogManager.getInstance(mContext).pollNow();
+                refreshNow();
                 //noinspection ResultOfMethodCallIgnored
                 statusFile.delete();
                 return;

@@ -25,10 +25,16 @@ import com.google.android.material.button.MaterialButton;
 import com.termux.R;
 import com.termux.app.TermuxActivity;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * The universal OpenSSH / SFTP / FTP server hub: a 32dp Material 3 bottom sheet (palette tinted,
@@ -45,8 +51,15 @@ import java.util.Set;
  */
 public final class RemoteServerSheet {
 
+    private static final ExecutorService sDiscoveryExecutor = Executors.newSingleThreadExecutor();
+    @Nullable private static WeakReference<BottomSheetDialog> sActiveDialog = null;
+
     public static void show(@NonNull TermuxActivity activity, boolean quickSwitchOnly) {
-        if (activity.isFinishing()) return;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        BottomSheetDialog existing = sActiveDialog == null ? null : sActiveDialog.get();
+        if (existing != null && existing.isShowing()) {
+            return;
+        }
         new RemoteServerSheet(activity, quickSwitchOnly).open();
     }
 
@@ -62,6 +75,13 @@ public final class RemoteServerSheet {
     private LinearLayout mSshConfigContainer;
     private TextView mSshConfigLabel;
     private ScrollView mScroll;
+
+    // Async-cached discovery state so Vault decryption & disk scans never block the UI thread.
+    private volatile List<NativeSecretSafeStore.SafeEntry> mCachedVaultKeys = Collections.emptyList();
+    private volatile Map<String, String> mCachedVaultKeyNames = Collections.emptyMap();
+    private volatile List<String> mCachedLocalKeys = Collections.emptyList();
+    private volatile List<RemoteServerManager.SshConfigEntry> mCachedSshConfigEntries = Collections.emptyList();
+    private volatile Map<String, String> mCachedActiveNotes = Collections.emptyMap();
 
     // Form state
     private String mProtocol = RemoteServerManager.PROTOCOL_SFTP;
@@ -81,7 +101,13 @@ public final class RemoteServerSheet {
     private MaterialButton mConnectButton;
     private MaterialButton mConnectSftpButton;
 
-    private final RemoteServerManager.Listener mListener = connected -> rebuildLists();
+    private final RemoteServerManager.Listener mListener = this::onConnectedServersUpdated;
+
+    private void onConnectedServersUpdated(@NonNull List<RemoteServerManager.Server> connected) {
+        if (mDialog == null || !mDialog.isShowing() || mActivity.isFinishing() || mActivity.isDestroyed()) return;
+        rebuildLists();
+        refreshDiscoveryAsync();
+    }
 
     private RemoteServerSheet(@NonNull TermuxActivity activity, boolean quickSwitchOnly) {
         mActivity = activity;
@@ -150,7 +176,13 @@ public final class RemoteServerSheet {
         mManager.addListener(mListener);
         mManager.startPolling();
         mManager.refreshNow();
-        mDialog.setOnDismissListener(d -> mManager.removeListener(mListener));
+        sActiveDialog = new WeakReference<>(mDialog);
+        mDialog.setOnDismissListener(d -> {
+            mManager.removeListener(mListener);
+            if (sActiveDialog != null && sActiveDialog.get() == mDialog) {
+                sActiveDialog = null;
+            }
+        });
 
         if (mDialog.getWindow() != null) {
             mDialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -158,6 +190,58 @@ public final class RemoteServerSheet {
         mDialog.show();
         styleSheetSurface();
         StudioFontHelper.applyGlobalFont(mActivity, mScroll);
+        refreshDiscoveryAsync();
+    }
+
+    /** Loads Vault keys, local ~/.ssh keys, ~/.ssh/config hosts, and active meta notes off the UI thread. */
+    private void refreshDiscoveryAsync() {
+        final android.content.Context appCtx = mActivity.getApplicationContext();
+        final List<RemoteServerManager.Server> connectedSnapshot = mManager.getConnected();
+        sDiscoveryExecutor.execute(() -> {
+            List<NativeSecretSafeStore.SafeEntry> vaultKeys = mQuickSwitchOnly
+                ? Collections.emptyList()
+                : NativeSecretSafeStore.listByType(appCtx, NativeSecretSafeStore.EntryType.KEY);
+            Map<String, String> vaultNames = new HashMap<>();
+            for (NativeSecretSafeStore.SafeEntry e : vaultKeys) {
+                vaultNames.put(e.id, e.name);
+            }
+            List<String> localKeys = mQuickSwitchOnly
+                ? Collections.emptyList()
+                : RemoteServerManager.discoverLocalSshKeys();
+            List<RemoteServerManager.SshConfigEntry> sshConfigs = mQuickSwitchOnly
+                ? Collections.emptyList()
+                : RemoteServerManager.discoverSshConfigHosts();
+            Map<String, String> activeNotes = new HashMap<>();
+            for (RemoteServerManager.Server s : connectedSnapshot) {
+                if (s.isSftp()) {
+                    String note = RemoteServerManager.getActiveConnectionNote(s);
+                    if (note != null) activeNotes.put(s.id, note);
+                }
+            }
+            mCachedVaultKeys = vaultKeys;
+            mCachedVaultKeyNames = vaultNames;
+            mCachedLocalKeys = localKeys;
+            mCachedSshConfigEntries = sshConfigs;
+            mCachedActiveNotes = activeNotes;
+            mActivity.runOnUiThread(() -> {
+                if (mDialog == null || !mDialog.isShowing() || mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                rebuildLists();
+                refreshKeyChips();
+            });
+        });
+    }
+
+    @NonNull
+    private String formatKeyLabelFast(@Nullable String keyRef) {
+        if (keyRef == null || keyRef.trim().isEmpty()) return "Password auth (no key)";
+        String trimmed = keyRef.trim();
+        if (NativeSecretSafeStore.isVaultKeyRef(trimmed)) {
+            String id = trimmed.substring(NativeSecretSafeStore.VAULT_KEY_PREFIX.length());
+            String name = mCachedVaultKeyNames.get(id);
+            return name != null ? ("Vault key: " + name) : "Vault key";
+        }
+        String shortName = trimmed.startsWith("~/.ssh/") ? trimmed.substring(7) : trimmed;
+        return "Key: " + shortName;
     }
 
     /** 32dp top corners on the #1B1E23 surface; expanded straight away. */
@@ -211,7 +295,7 @@ public final class RemoteServerSheet {
     private void rebuildSshConfigList(@NonNull List<RemoteServerManager.Server> existingServers) {
         if (mSshConfigContainer == null || mSshConfigLabel == null) return;
         mSshConfigContainer.removeAllViews();
-        List<RemoteServerManager.SshConfigEntry> entries = RemoteServerManager.discoverSshConfigHosts();
+        List<RemoteServerManager.SshConfigEntry> entries = mCachedSshConfigEntries;
         if (entries.isEmpty()) {
             mSshConfigLabel.setVisibility(View.GONE);
             return;
@@ -274,7 +358,7 @@ public final class RemoteServerSheet {
         detailView.setPadding(0, dp(2), 0, 0);
         card.addView(detailView);
 
-        String note = server.isSftp() ? RemoteServerManager.getActiveConnectionNote(server) : null;
+        String note = server.isSftp() ? mCachedActiveNotes.get(server.id) : null;
         if (note != null) {
             TextView noteView = text(note, 11f, false, color(R.color.text_secondary_charcoal));
             noteView.setPadding(0, dp(2), 0, 0);
@@ -322,7 +406,7 @@ public final class RemoteServerSheet {
                 String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
                 effectiveKey = NativeSecretSafeStore.getServerKeyBinding(mActivity, serverKey);
             }
-            info.append(" \u00b7 ").append(NativeSecretSafeStore.formatKeyDisplayLabel(mActivity, effectiveKey));
+            info.append(" \u00b7 ").append(formatKeyLabelFast(effectiveKey));
         }
         TextView details = text(info.toString(), 12f, false, color(R.color.text_secondary_charcoal));
         details.setPadding(0, dp(2), 0, 0);
@@ -434,9 +518,8 @@ public final class RemoteServerSheet {
     private void refreshKeyChips() {
         if (mKeyChipsRow == null || mKeyChipsSection == null) return;
         mKeyChipsRow.removeAllViews();
-        List<NativeSecretSafeStore.SafeEntry> vaultKeys =
-            NativeSecretSafeStore.listByType(mActivity, NativeSecretSafeStore.EntryType.KEY);
-        List<String> localKeys = RemoteServerManager.discoverLocalSshKeys();
+        List<NativeSecretSafeStore.SafeEntry> vaultKeys = mCachedVaultKeys;
+        List<String> localKeys = mCachedLocalKeys;
 
         String current = mKeyInput == null ? "" : mKeyInput.getText().toString().trim();
         mKeyChipsRow.addView(chipButton("No Key (Password)", current.isEmpty(), () -> {

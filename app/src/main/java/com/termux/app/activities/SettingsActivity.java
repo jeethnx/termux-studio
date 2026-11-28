@@ -165,6 +165,32 @@ public class SettingsActivity extends AppCompatActivity {
         private final SharedPreferences.OnSharedPreferenceChangeListener mStudioPrefsListener =
             (sharedPreferences, key) -> onStudioPreferenceCommitted(key);
 
+        private final com.termux.app.custom.StudioUsbOtgBridge.StateListener mUsbStateListener = () -> {
+            Activity activity = getActivity();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+            activity.runOnUiThread(() -> {
+                Preference usbPref = findPreference("studio_usb_otg_suite");
+                if (usbPref != null) updateUsbOtgSummary(usbPref, activity);
+            });
+        };
+
+        private final android.content.BroadcastReceiver mLiveStatusReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                Activity activity = getActivity();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+                String action = intent == null ? "" : intent.getAction();
+                if (WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED.equals(action)) {
+                    Preference wirelessPref = findPreference("studio_wireless_adb_pair");
+                    if (wirelessPref != null) updateWirelessAdbSummary(wirelessPref, activity);
+                } else if (com.termux.app.custom.StudioAdminPrivilegeController.ACTION_ADMIN_STATE_CHANGED.equals(action)) {
+                    Preference adminPref = findPreference("studio_one_tap_admin");
+                    if (adminPref != null) updateOneTapAdminSummary(adminPref, activity);
+                }
+            }
+        };
+        private boolean mLiveStatusReceiverRegistered = false;
+
         @Override
         public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
             super.onViewCreated(view, savedInstanceState);
@@ -182,16 +208,37 @@ public class SettingsActivity extends AppCompatActivity {
             Context context = getContext();
             if (context != null) {
                 StudioPrefsManager.getSharedPreferences(context).registerOnSharedPreferenceChangeListener(mStudioPrefsListener);
+                com.termux.app.custom.StudioUsbOtgBridge.getInstance(context).addListener(mUsbStateListener);
+                try {
+                    android.content.IntentFilter filter = new android.content.IntentFilter();
+                    filter.addAction(WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED);
+                    filter.addAction(com.termux.app.custom.StudioAdminPrivilegeController.ACTION_ADMIN_STATE_CHANGED);
+                    androidx.core.content.ContextCompat.registerReceiver(
+                        context, mLiveStatusReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
+                    mLiveStatusReceiverRegistered = true;
+                } catch (Throwable ignored) {}
                 Preference adminPref = findPreference("studio_one_tap_admin");
                 if (adminPref != null) updateOneTapAdminSummary(adminPref, context);
+                Preference usbPref = findPreference("studio_usb_otg_suite");
+                if (usbPref != null) updateUsbOtgSummary(usbPref, context);
+                Preference nfcPref = findPreference("studio_nfc_hardware_suite");
+                if (nfcPref != null) updateNfcSummary(nfcPref, context);
+                Preference wirelessPref = findPreference("studio_wireless_adb_pair");
+                if (wirelessPref != null) updateWirelessAdbSummary(wirelessPref, context);
             }
         }
 
         @Override
         public void onPause() {
             Context context = getContext();
-            if (context != null)
+            if (context != null) {
                 StudioPrefsManager.getSharedPreferences(context).unregisterOnSharedPreferenceChangeListener(mStudioPrefsListener);
+                com.termux.app.custom.StudioUsbOtgBridge.getInstance(context).removeListener(mUsbStateListener);
+                if (mLiveStatusReceiverRegistered) {
+                    try { context.unregisterReceiver(mLiveStatusReceiver); } catch (Throwable ignored) {}
+                    mLiveStatusReceiverRegistered = false;
+                }
+            }
             super.onPause();
         }
 
@@ -483,12 +530,7 @@ public class SettingsActivity extends AppCompatActivity {
 
             Preference usbOtgPref = findPreference("studio_usb_otg_suite");
             if (usbOtgPref != null) {
-                com.termux.app.custom.StudioUsbOtgBridge bridge =
-                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
-                com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum = bridge.getQuickSummary();
-                com.termux.app.custom.StudioUsbOtgBridge.ConnectionRole role = bridge.detectConnectionRole();
-                usbOtgPref.setSummary(role.badge + " · OTG: " + sum.otgDeviceCount
-                    + " · Serial: " + sum.activeSerialBridges + " · SD/USB Formatter");
+                updateUsbOtgSummary(usbOtgPref, context);
                 usbOtgPref.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
@@ -498,31 +540,9 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }
 
-            Preference wiredAdbPref = findPreference("studio_wired_adb_suite");
-            if (wiredAdbPref != null) {
-                com.termux.app.custom.StudioUsbOtgBridge bridge =
-                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
-                com.termux.app.custom.StudioUsbOtgBridge.ConnectionRole role = bridge.detectConnectionRole();
-                wiredAdbPref.setSummary(role.badge + " · "
-                    + (bridge.isAdbBinaryInstalled() ? "ADB Ready" : "Native USB Probe")
-                    + " · Wired Shell, Tunnels & Push/Pull");
-                wiredAdbPref.setOnPreferenceClickListener(p -> {
-                    Activity activity = getActivity();
-                    if (activity != null && !activity.isFinishing()) {
-                        com.termux.app.custom.StudioUsbAdbDialog.showAdb(activity);
-                    }
-                    return true;
-                });
-            }
-
             Preference nfcHwPref = findPreference("studio_nfc_hardware_suite");
             if (nfcHwPref != null) {
-                com.termux.app.custom.StudioNfcHardwareEngine nfc =
-                    com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
-                String nfcState = !nfc.hasNfcHardware() ? "NFC: Ready (CLI)"
-                    : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
-                nfcHwPref.setSummary(nfcState + " · Tasks: " + nfc.listTaskRules().size()
-                    + " · Torch, Sensors, Haptics & IR");
+                updateNfcSummary(nfcHwPref, context);
                 nfcHwPref.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
@@ -538,9 +558,15 @@ public class SettingsActivity extends AppCompatActivity {
                 wirelessAdbPref.setOnPreferenceChangeListener((p, newValue) -> {
                     Activity activity = getActivity();
                     if (activity != null) {
-                        boolean checked = (Boolean) newValue;
+                        boolean checked = Boolean.TRUE.equals(newValue);
                         if (checked) {
-                            WirelessAdbEngine.openWirelessDebuggingSettings(activity);
+                            WirelessAdbEngine.setToggleEnabled(activity, true);
+                            boolean wirelessOn = com.termux.app.custom.SystemTelemetryHelper.isWirelessDebuggingEnabled(activity);
+                            if (WirelessAdbEngine.isPaired(activity) && wirelessOn) {
+                                WirelessAdbEngine.enableAndConnect(activity, true);
+                            } else {
+                                WirelessAdbEngine.openWirelessDebuggingSettings(activity);
+                            }
                         } else {
                             WirelessAdbEngine.setToggleEnabled(activity, false);
                             WirelessAdbEngine.disconnect(activity);
@@ -891,6 +917,28 @@ public class SettingsActivity extends AppCompatActivity {
             pref.setSummary(active
                 ? "Active · Tap to inspect or revoke Admin privileges inside Termux Studio"
                 : "Inactive · Tap once to grant Device Admin authority (can be revoked in-app anytime)");
+        }
+
+        private void updateUsbOtgSummary(@NonNull Preference pref, @NonNull Context context) {
+            com.termux.app.custom.StudioUsbOtgBridge bridge =
+                com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
+            com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum = bridge.getQuickSummary();
+            if (sum.usbCableConnected || sum.otgDeviceCount > 0) {
+                pref.setSummary("CONNECTED · " + sum.role.badge
+                    + (sum.otgDeviceCount > 0 ? " · OTG: " + sum.otgDeviceCount : "")
+                    + (sum.activeSerialBridges > 0 ? " · Serial: " + sum.activeSerialBridges : ""));
+            } else {
+                pref.setSummary("NOT CONNECTED · Plug in USB cable or OTG device · SD/USB Formatter");
+            }
+        }
+
+        private void updateNfcSummary(@NonNull Preference pref, @NonNull Context context) {
+            com.termux.app.custom.StudioNfcHardwareEngine nfc =
+                com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
+            String nfcState = !nfc.hasNfcHardware() ? "NFC: Not Available"
+                : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
+            pref.setSummary(nfcState + " · Direct Tag Read, Write, Clone & Raw RF · Tasks: "
+                + nfc.listTaskRules().size());
         }
 
         private void updateWirelessAdbSummary(@NonNull Preference pref, @NonNull Context context) {

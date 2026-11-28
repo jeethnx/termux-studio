@@ -333,21 +333,14 @@
         <Preference
             app:key="studio_usb_otg_suite"
             app:title="USB &amp; OTG Suite"
-            app:summary="Adaptive Host/Peripheral USB telemetry, OTG hardware, Serial bridge &amp; SD/USB formatter"
-            app:persistent="false"
-            app:iconSpaceReserved="false" />
-
-        <Preference
-            app:key="studio_wired_adb_suite"
-            app:title="Wired ADB Suite"
-            app:summary="Bidirectional wired ADB commands, port tunnels, file push/pull, APK install &amp; logcat"
+            app:summary="Instant wired USB connection status, OTG hardware, Serial bridge &amp; SD/USB formatter"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 
         <Preference
             app:key="studio_nfc_hardware_suite"
-            app:title="NFC &amp; Hardware Suite"
-            app:summary="Read, write, clone &amp; automate NFC tags, plus Torch, Haptics, IR &amp; Live Sensors"
+            app:title="NFC Suite"
+            app:summary="Direct NFC tag read, write, clone, memory dump, raw APDU/RF transceive &amp; task rules"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

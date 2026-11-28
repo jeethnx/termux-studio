@@ -94,7 +94,8 @@ public final class StudioNfcHardwareEngine {
         WRITE_NDEF,
         ERASE_NDEF,
         LOCK_READ_ONLY,
-        RAW_TRANSCEIVE
+        RAW_TRANSCEIVE,
+        DUMP_MEMORY
     }
 
     public static final class PendingTagAction {
@@ -102,15 +103,25 @@ public final class StudioNfcHardwareEngine {
         @NonNull public final String description;
         @Nullable public final NdefMessage messageToWrite;
         @Nullable public final String rawHexPayload;
+        @Nullable public final String preferredTech;
 
         public PendingTagAction(@NonNull PendingOpKind kind,
                                 @NonNull String description,
                                 @Nullable NdefMessage messageToWrite,
                                 @Nullable String rawHexPayload) {
+            this(kind, description, messageToWrite, rawHexPayload, null);
+        }
+
+        public PendingTagAction(@NonNull PendingOpKind kind,
+                                @NonNull String description,
+                                @Nullable NdefMessage messageToWrite,
+                                @Nullable String rawHexPayload,
+                                @Nullable String preferredTech) {
             this.kind = kind;
             this.description = description;
             this.messageToWrite = messageToWrite;
             this.rawHexPayload = rawHexPayload;
+            this.preferredTech = preferredTech;
         }
     }
 
@@ -162,6 +173,8 @@ public final class StudioNfcHardwareEngine {
 
     private final Context mContext;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService mNfcExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
     private final CopyOnWriteArrayList<Listener> mListeners = new CopyOnWriteArrayList<>();
     private final Map<Integer, float[]> mLiveSensorValues = new ConcurrentHashMap<>();
 
@@ -170,6 +183,8 @@ public final class StudioNfcHardwareEngine {
     @Nullable private volatile NdefMessage mLastNdefMessage;
     @Nullable private volatile PendingTagAction mPendingAction;
     @Nullable private volatile String mLastActionResult;
+    @Nullable private volatile String mLastTransceiveOutput;
+    @Nullable private volatile String mLastMemoryDumpOutput;
     private volatile boolean mReaderModeActive = false;
     private static final String KEY_TAG_HISTORY_JSON = "nfc_tag_history_v1";
     public static final String MIME_WIFI_WSC = "application/vnd.wfa.wsc";
@@ -260,6 +275,20 @@ public final class StudioNfcHardwareEngine {
     @Nullable
     public String getLastActionResult() {
         return mLastActionResult;
+    }
+
+    @Nullable
+    public String getLastTransceiveOutput() {
+        return mLastTransceiveOutput;
+    }
+
+    @Nullable
+    public String getLastMemoryDumpOutput() {
+        return mLastMemoryDumpOutput;
+    }
+
+    public void clearLastTransceiveOutput() {
+        mLastTransceiveOutput = null;
     }
 
     public void clearPendingAction() {
@@ -805,18 +834,76 @@ public final class StudioNfcHardwareEngine {
     }
 
     @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteRawHexWrite(@NonNull String mimeType,
+                                                                      @NonNull String hexPayload) {
+        byte[] raw = StudioUsbOtgBridge.parseHexBytes(hexPayload);
+        if (raw.length == 0) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Enter valid hex bytes (e.g. DE AD BE EF)");
+        }
+        String cleanMime = mimeType.trim().isEmpty() ? "application/octet-stream" : mimeType.trim();
+        NdefRecord rec = NdefRecord.createMime(cleanMime, raw);
+        return queueOrExecuteAction(new PendingTagAction(
+            PendingOpKind.WRITE_NDEF,
+            "Write Raw Hex NDEF (" + raw.length + " B · " + cleanMime + ")",
+            new NdefMessage(new NdefRecord[]{rec}),
+            null));
+    }
+
+    @NonNull
     public StudioUsbOtgBridge.CommandResult queueOrExecuteRawTransceive(@NonNull String hexCommand) {
+        return queueOrExecuteRawTransceive(hexCommand, null);
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteRawTransceive(@NonNull String hexCommand,
+                                                                        @Nullable String preferredTech) {
+        String cleanHex = hexCommand.trim();
+        if (StudioUsbOtgBridge.parseHexBytes(cleanHex).length == 0) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Invalid hex bytes (use e.g. 00 A4 04 00 00)");
+        }
+        String techTag = (preferredTech == null || preferredTech.trim().isEmpty() || "AUTO".equalsIgnoreCase(preferredTech.trim()))
+            ? null : preferredTech.trim();
         return queueOrExecuteAction(new PendingTagAction(
             PendingOpKind.RAW_TRANSCEIVE,
-            "Transceive Raw RF/APDU (" + hexCommand.trim() + ")",
+            "Transceive " + (techTag != null ? techTag : "RF/APDU") + " (" + cleanHex + ")",
             null,
-            hexCommand.trim()));
+            cleanHex,
+            techTag));
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteDumpMemoryPages() {
+        return queueOrExecuteAction(new PendingTagAction(
+            PendingOpKind.DUMP_MEMORY,
+            "Dump Tag Memory Pages (NTAG / Ultralight / NfcV)",
+            null,
+            null));
     }
 
     @NonNull
     private StudioUsbOtgBridge.CommandResult queueOrExecuteAction(@NonNull PendingTagAction action) {
         Tag live = mLastTagRef != null ? mLastTagRef.get() : null;
         if (live != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                // Never run blocking NFC Binder/RF I/O on the UI thread: execute asynchronously
+                // on our dedicated NFC worker and fall back to arming if the tag moved away.
+                String pendingMsg = "Executing on tag: " + action.description + "…";
+                mLastActionResult = pendingMsg;
+                mNfcExecutor.execute(() -> {
+                    StudioUsbOtgBridge.CommandResult immediate = executeActionOnTag(live, action);
+                    if (immediate.ok) {
+                        mLastActionResult = immediate.output;
+                        mLastTagJson = inspectTagToJson(live);
+                        notifyListeners(immediate.output);
+                    } else {
+                        mPendingAction = action;
+                        String armed = "Armed: " + action.description + " — tap tag against the back of the device.";
+                        mLastActionResult = armed;
+                        notifyListeners(armed);
+                    }
+                });
+                return new StudioUsbOtgBridge.CommandResult(true, 0, pendingMsg);
+            }
             StudioUsbOtgBridge.CommandResult immediate = executeActionOnTag(live, action);
             if (immediate.ok) {
                 mLastActionResult = immediate.output;
@@ -830,6 +917,41 @@ public final class StudioNfcHardwareEngine {
         mLastActionResult = msg;
         notifyListeners(msg);
         return new StudioUsbOtgBridge.CommandResult(true, 0, msg);
+    }
+
+    /** Formats a raw byte reply as both hex and printable ASCII for the interactive RF console. */
+    @NonNull
+    public static String formatBytesWithAscii(@Nullable byte[] data) {
+        if (data == null || data.length == 0) return "(0 B)";
+        String hex = formatUidHex(data);
+        StringBuilder ascii = new StringBuilder(data.length);
+        for (byte b : data) {
+            int v = b & 0xFF;
+            ascii.append((v >= 0x20 && v <= 0x7E) ? (char) v : '.');
+        }
+        return hex + "\nASCII: " + ascii;
+    }
+
+    /** Formats raw tag memory bytes into clean page-by-page hex + ASCII rows. */
+    @NonNull
+    public static String formatMemoryPagesDump(@NonNull byte[] rawMemory, int bytesPerPage) {
+        int step = Math.max(1, bytesPerPage);
+        StringBuilder sb = new StringBuilder();
+        int totalPages = (rawMemory.length + step - 1) / step;
+        for (int p = 0; p < totalPages; p++) {
+            int start = p * step;
+            int end = Math.min(rawMemory.length, start + step);
+            sb.append(String.format(Locale.US, "P%03d: ", p));
+            StringBuilder ascii = new StringBuilder();
+            for (int i = start; i < end; i++) {
+                int v = rawMemory[i] & 0xFF;
+                sb.append(String.format(Locale.US, "%02X ", v));
+                ascii.append((v >= 0x20 && v <= 0x7E) ? (char) v : '.');
+            }
+            for (int pad = end - start; pad < step; pad++) sb.append("   ");
+            sb.append(" | ").append(ascii).append('\n');
+        }
+        return sb.toString().trim();
     }
 
     @NonNull
@@ -892,10 +1014,19 @@ public final class StudioNfcHardwareEngine {
                 case RAW_TRANSCEIVE: {
                     byte[] tx = StudioUsbOtgBridge.parseHexBytes(action.rawHexPayload);
                     if (tx.length == 0) return new StudioUsbOtgBridge.CommandResult(false, 1, "Invalid hex bytes");
-                    byte[] rx = transceiveRaw(tag, tx);
+                    String[] usedTech = new String[1];
+                    byte[] rx = transceiveRaw(tag, tx, action.preferredTech, usedTech);
                     triggerHapticPreset("tick");
-                    return new StudioUsbOtgBridge.CommandResult(true, 0,
-                        "Tag RX (" + rx.length + " B): " + formatUidHex(rx));
+                    String formatted = "TX (" + usedTech[0] + ", " + tx.length + " B): " + formatUidHex(tx)
+                        + "\nRX (" + rx.length + " B): " + formatBytesWithAscii(rx);
+                    mLastTransceiveOutput = formatted;
+                    return new StudioUsbOtgBridge.CommandResult(true, 0, formatted);
+                }
+                case DUMP_MEMORY: {
+                    String dump = dumpTagMemoryPages(tag);
+                    mLastMemoryDumpOutput = dump;
+                    triggerHapticPreset("double");
+                    return new StudioUsbOtgBridge.CommandResult(true, 0, dump);
                 }
                 default:
                     return new StudioUsbOtgBridge.CommandResult(false, 1, "Unsupported NFC action");
@@ -906,9 +1037,125 @@ public final class StudioNfcHardwareEngine {
     }
 
     @NonNull
-    private static byte[] transceiveRaw(@NonNull Tag tag, @NonNull byte[] tx) throws Exception {
+    private static String dumpTagMemoryPages(@NonNull Tag tag) throws Exception {
+        String uid = formatUidHex(tag.getId());
+        MifareUltralight mu = MifareUltralight.get(tag);
+        if (mu != null) {
+            mu.connect();
+            try {
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                // Read up to 48 pages (192 bytes: covers Ultralight, NTAG213, and starts of NTAG215/216)
+                for (int page = 0; page < 48; page += 4) {
+                    try {
+                        byte[] chunk = mu.readPages(page);
+                        if (chunk == null || chunk.length == 0) break;
+                        baos.write(chunk);
+                    } catch (Throwable e) {
+                        if (page == 0) throw e;
+                        break;
+                    }
+                }
+                byte[] mem = baos.toByteArray();
+                return "Memory Dump · " + uid + " (" + (mem.length / 4) + " pages · " + mem.length + " B)\n"
+                    + formatMemoryPagesDump(mem, 4);
+            } finally {
+                try { mu.close(); } catch (Throwable ignored) {}
+            }
+        }
+        NfcV nfcv = NfcV.get(tag);
+        if (nfcv != null) {
+            nfcv.connect();
+            try {
+                byte[] id = tag.getId();
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                for (int block = 0; block < 32; block++) {
+                    byte[] cmd = new byte[2 + id.length + 1];
+                    cmd[0] = 0x22; // addressed, high data rate
+                    cmd[1] = 0x20; // READ_SINGLE_BLOCK
+                    System.arraycopy(id, 0, cmd, 2, id.length);
+                    cmd[2 + id.length] = (byte) block;
+                    try {
+                        byte[] resp = nfcv.transceive(cmd);
+                        if (resp == null || resp.length <= 1 || resp[0] != 0x00) break;
+                        baos.write(resp, 1, resp.length - 1);
+                    } catch (Throwable e) {
+                        if (block == 0) throw e;
+                        break;
+                    }
+                }
+                byte[] mem = baos.toByteArray();
+                return "NfcV Block Dump · " + uid + " (" + mem.length + " B)\n"
+                    + formatMemoryPagesDump(mem, 4);
+            } finally {
+                try { nfcv.close(); } catch (Throwable ignored) {}
+            }
+        }
+        Ndef ndef = Ndef.get(tag);
+        if (ndef != null) {
+            ndef.connect();
+            try {
+                NdefMessage msg = ndef.getNdefMessage();
+                byte[] raw = msg != null ? msg.toByteArray() : new byte[0];
+                return "NDEF Raw Bytes · " + uid + " (" + raw.length + " / " + ndef.getMaxSize() + " B)\n"
+                    + formatMemoryPagesDump(raw, 8);
+            } finally {
+                try { ndef.close(); } catch (Throwable ignored) {}
+            }
+        }
+        throw new IllegalStateException("Tag does not expose readable Ultralight, NfcV, or NDEF memory");
+    }
+
+    @NonNull
+    private static byte[] transceiveRaw(@NonNull Tag tag,
+                                        @NonNull byte[] tx,
+                                        @Nullable String preferredTech,
+                                        @NonNull String[] usedTechOut) throws Exception {
+        String pref = preferredTech == null ? "" : preferredTech.trim().toLowerCase(Locale.ROOT);
+        if ("isodep".equals(pref)) {
+            IsoDep iso = IsoDep.get(tag);
+            if (iso == null) throw new IllegalStateException("Tag does not support IsoDep");
+            usedTechOut[0] = "IsoDep";
+            iso.connect();
+            try { iso.setTimeout(2500); return iso.transceive(tx); } finally { try { iso.close(); } catch (Throwable ignored) {} }
+        }
+        if ("nfca".equals(pref)) {
+            NfcA nfca = NfcA.get(tag);
+            if (nfca == null) throw new IllegalStateException("Tag does not support NfcA");
+            usedTechOut[0] = "NfcA";
+            nfca.connect();
+            try { return nfca.transceive(tx); } finally { try { nfca.close(); } catch (Throwable ignored) {} }
+        }
+        if ("mifareultralight".equals(pref) || "ultralight".equals(pref)) {
+            MifareUltralight mu = MifareUltralight.get(tag);
+            if (mu == null) throw new IllegalStateException("Tag does not support MifareUltralight");
+            usedTechOut[0] = "MifareUltralight";
+            mu.connect();
+            try { return mu.transceive(tx); } finally { try { mu.close(); } catch (Throwable ignored) {} }
+        }
+        if ("nfcv".equals(pref)) {
+            NfcV nfcv = NfcV.get(tag);
+            if (nfcv == null) throw new IllegalStateException("Tag does not support NfcV");
+            usedTechOut[0] = "NfcV";
+            nfcv.connect();
+            try { return nfcv.transceive(tx); } finally { try { nfcv.close(); } catch (Throwable ignored) {} }
+        }
+        if ("nfcf".equals(pref)) {
+            NfcF nfcf = NfcF.get(tag);
+            if (nfcf == null) throw new IllegalStateException("Tag does not support NfcF");
+            usedTechOut[0] = "NfcF";
+            nfcf.connect();
+            try { return nfcf.transceive(tx); } finally { try { nfcf.close(); } catch (Throwable ignored) {} }
+        }
+        if ("nfcb".equals(pref)) {
+            NfcB nfcb = NfcB.get(tag);
+            if (nfcb == null) throw new IllegalStateException("Tag does not support NfcB");
+            usedTechOut[0] = "NfcB";
+            nfcb.connect();
+            try { return nfcb.transceive(tx); } finally { try { nfcb.close(); } catch (Throwable ignored) {} }
+        }
         IsoDep iso = IsoDep.get(tag);
         if (iso != null) {
+            usedTechOut[0] = "IsoDep";
             iso.connect();
             try {
                 iso.setTimeout(2500);
@@ -919,6 +1166,7 @@ public final class StudioNfcHardwareEngine {
         }
         NfcA nfca = NfcA.get(tag);
         if (nfca != null) {
+            usedTechOut[0] = "NfcA";
             nfca.connect();
             try {
                 return nfca.transceive(tx);
@@ -928,6 +1176,7 @@ public final class StudioNfcHardwareEngine {
         }
         MifareUltralight mu = MifareUltralight.get(tag);
         if (mu != null) {
+            usedTechOut[0] = "MifareUltralight";
             mu.connect();
             try {
                 return mu.transceive(tx);
@@ -937,6 +1186,7 @@ public final class StudioNfcHardwareEngine {
         }
         NfcV nfcv = NfcV.get(tag);
         if (nfcv != null) {
+            usedTechOut[0] = "NfcV";
             nfcv.connect();
             try {
                 return nfcv.transceive(tx);
@@ -946,6 +1196,7 @@ public final class StudioNfcHardwareEngine {
         }
         NfcF nfcf = NfcF.get(tag);
         if (nfcf != null) {
+            usedTechOut[0] = "NfcF";
             nfcf.connect();
             try {
                 return nfcf.transceive(tx);
@@ -955,6 +1206,7 @@ public final class StudioNfcHardwareEngine {
         }
         NfcB nfcb = NfcB.get(tag);
         if (nfcb != null) {
+            usedTechOut[0] = "NfcB";
             nfcb.connect();
             try {
                 return nfcb.transceive(tx);

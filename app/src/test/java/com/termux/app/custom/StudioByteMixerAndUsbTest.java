@@ -284,4 +284,35 @@ public class StudioByteMixerAndUsbTest {
         assertTrue(RemoteServerManager.isValidKeyPath(""));
         assertEquals("vault:MyKey_01", RemoteServerManager.normalizeKeyPath("vault:MyKey_01"));
     }
+
+    @Test
+    public void instantWiredUsbConnectionDetectorHasZeroFalsePositives() {
+        // Completely unplugged / idle / suspended UDC -> NOT CONNECTED
+        assertFalse(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, "not attached", "none"));
+        assertFalse(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, "suspended", null));
+        assertFalse(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, null, null));
+
+        // Real wired links -> CONNECTED immediately
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, true, false, false, null, null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, true, false, null, null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, true, null, null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, "configured", null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, "attached", null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(1, 0, false, false, false, null, null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 1, false, false, false, null, null));
+        assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, null, "host [device]"));
+    }
+
+    @Test
+    public void nfcDirectRfAndMemoryPageFormattersRenderHexAndAsciiCleanly() {
+        byte[] apduResp = new byte[]{'O', 'K', (byte) 0x90, 0x00};
+        String formatted = StudioNfcHardwareEngine.formatBytesWithAscii(apduResp);
+        assertTrue(formatted.contains("4F:4B:90:00"));
+        assertTrue(formatted.contains("ASCII: OK.."));
+
+        byte[] mem = new byte[]{0x04, 0x11, 0x22, 0x33, 'T', 'E', 'S', 'T'};
+        String dump = StudioNfcHardwareEngine.formatMemoryPagesDump(mem, 4);
+        assertTrue(dump.contains("P000: 04 11 22 33  | ..\"3"));
+        assertTrue(dump.contains("P001: 54 45 53 54  | TEST"));
+    }
 }

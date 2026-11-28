@@ -31,60 +31,42 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
-import androidx.annotation.Nullable;
-
-import com.termux.app.TermuxActivity;
-import com.termux.terminal.TerminalSession;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.File;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Simple, curved Material 3 suites matching {@link StudioProxyDialog} for two completely separate
- * entry points:
- * <ul>
- *   <li>{@link #showUsbOtg(Activity)} — <b>USB &amp; OTG Suite</b>: Adaptive Host/Peripheral source
- *       telemetry, OTG device explorer, raw descriptors/control transfers, USB-Serial TCP bridge
- *       with quick AT/Hex send, and removable SD Card / USB drive formatting.</li>
- *   <li>{@link #showAdb(Activity)} — <b>Wired ADB Suite</b>: Bidirectional wired ADB (outbound host
- *       or inbound receiver), live wired shell runner, port forward/reverse, push/pull, APK install
- *       &amp; package list, screenshot capture to Byte Mixer, logcat, reboot/recovery/bootloader,
- *       and native zero-root USB CNXN probe (strictly wired — no wireless ADB clutter).</li>
- * </ul>
+ * Simple, curved Material 3 <b>USB &amp; OTG Suite</b> matching {@link StudioProxyDialog}.
+ *
+ * <p>Provides instant wired connection status (immediately reporting CONNECTED vs NOT CONNECTED
+ * on cable plug/unplug), adaptive Host/Peripheral source telemetry, OTG device explorer, raw USB
+ * descriptors &amp; control transfers, USB-Serial TCP bridge, and removable SD Card / USB drive
+ * formatting.</p>
  */
 public final class StudioUsbAdbDialog {
 
-    public enum Mode {
-        USB_OTG,
-        WIRED_ADB
-    }
-
     private final Activity mActivity;
-    private final Mode mMode;
     private final StudioUsbOtgBridge mBridge;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService mWorker = Executors.newSingleThreadExecutor();
 
     private Dialog mDialog;
     private TextView mSubtitleTv;
+    private LinearLayout mConnectionBanner;
+    private TextView mConnectionTitleTv;
+    private TextView mConnectionDetailTv;
     private TextView mStatsPillTv;
     private LinearLayout mBodyCol;
-    @Nullable private TextView mConsoleTv;
-    @Nullable private View mConsoleContainer;
-    @Nullable private EditText mQuickShellInput;
 
-    private final StudioUsbOtgBridge.StateListener mUsbListener = () -> mHandler.post(this::refreshUi);
+    private final StudioUsbOtgBridge.StateListener mUsbListener = () -> mHandler.post(this::refreshUiAsync);
 
-    private StudioUsbAdbDialog(@NonNull Activity activity, @NonNull Mode mode) {
+    private StudioUsbAdbDialog(@NonNull Activity activity) {
         mActivity = activity;
-        mMode = mode;
         mBridge = StudioUsbOtgBridge.getInstance(activity);
     }
 
@@ -94,12 +76,7 @@ public final class StudioUsbAdbDialog {
 
     public static void showUsbOtg(@NonNull Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        new StudioUsbAdbDialog(activity, Mode.USB_OTG).present();
-    }
-
-    public static void showAdb(@NonNull Activity activity) {
-        if (activity.isFinishing() || activity.isDestroyed()) return;
-        new StudioUsbAdbDialog(activity, Mode.WIRED_ADB).present();
+        new StudioUsbAdbDialog(activity).present();
     }
 
     private void present() {
@@ -122,49 +99,68 @@ public final class StudioUsbAdbDialog {
 
         // Clean M3 Header (matches Proxy Dashboard)
         TextView titleTv = new TextView(mActivity);
-        titleTv.setText(mMode == Mode.USB_OTG ? "USB & OTG" : "Wired ADB");
+        titleTv.setText("USB & OTG");
         titleTv.setTextColor(accent);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(titleTv);
 
         mSubtitleTv = new TextView(mActivity);
+        mSubtitleTv.setText("Live wired USB port monitor, OTG peripherals & removable storage");
         mSubtitleTv.setTextColor(0xFF9AA4B2);
         mSubtitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         mSubtitleTv.setPadding(0, dp(3), 0, dp(10));
         root.addView(mSubtitleTv);
 
+        // Instant Wired Connection Status Banner (prominently shows CONNECTED vs NOT CONNECTED)
+        mConnectionBanner = new LinearLayout(mActivity);
+        mConnectionBanner.setOrientation(LinearLayout.VERTICAL);
+        mConnectionBanner.setPadding(dp(14), dp(11), dp(14), dp(11));
+        mConnectionTitleTv = new TextView(mActivity);
+        mConnectionTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        mConnectionTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        mConnectionBanner.addView(mConnectionTitleTv);
+
+        mConnectionDetailTv = new TextView(mActivity);
+        mConnectionDetailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        mConnectionDetailTv.setPadding(0, dp(2), 0, 0);
+        mConnectionBanner.addView(mConnectionDetailTv);
+        root.addView(mConnectionBanner);
+
         // Live Summary Pill
         mStatsPillTv = new TextView(mActivity);
         mStatsPillTv.setTextColor(palette.primaryLight);
         mStatsPillTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        mStatsPillTv.setPadding(dp(14), dp(10), dp(14), dp(10));
+        mStatsPillTv.setPadding(dp(14), dp(9), dp(14), dp(9));
         GradientDrawable statBg = new GradientDrawable();
         statBg.setColor(0xFF1D232A);
         statBg.setCornerRadius(dp(16));
         statBg.setStroke(dp(1), 0xFF2D333B);
         mStatsPillTv.setBackground(statBg);
-        root.addView(mStatsPillTv);
+        LinearLayout.LayoutParams statLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statLp.topMargin = dp(8);
+        root.addView(mStatsPillTv, statLp);
 
         // Scrollable Clean Material 3 List Cards
         ScrollView sv = new ScrollView(mActivity);
         sv.setVerticalScrollBarEnabled(false);
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        svLp.topMargin = dp(12);
+        svLp.topMargin = dp(10);
         svLp.bottomMargin = dp(12);
         mBodyCol = new LinearLayout(mActivity);
         mBodyCol.setOrientation(LinearLayout.VERTICAL);
         sv.addView(mBodyCol);
         root.addView(sv, svLp);
 
-        // Clean Footer Pill Row (matches Proxy Dashboard)
+        // Clean Footer Pill Row
         LinearLayout footer = new LinearLayout(mActivity);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
 
         Button refreshBtn = createFooterPill("Refresh", 0xFF252A30, accent);
-        refreshBtn.setOnClickListener(v -> refreshUi());
+        refreshBtn.setOnClickListener(v -> refreshUiAsync());
 
         Button jsonBtn = createFooterPill("Inspect JSON", 0xFF252A30, accent);
         jsonBtn.setOnClickListener(v -> openTelemetryInByteMixer());
@@ -187,58 +183,75 @@ public final class StudioUsbAdbDialog {
         });
 
         mBridge.addListener(mUsbListener);
-        refreshUi();
-
         StudioFontHelper.applyGlobalFont(mActivity, root);
         mDialog.show();
         applyCurvedWindowBounds();
+        refreshUiAsync();
     }
 
-    private void refreshUi() {
-        if (mDialog == null || mBodyCol == null) return;
-        StudioThemeEngine.Palette palette = StudioThemeEngine.getActivePalette(mActivity);
-        int accent = palette.primary;
-        StudioUsbOtgBridge.CollectionSummary sum = mBridge.getQuickSummary();
+    private void refreshUiAsync() {
+        if (mDialog == null || mActivity.isFinishing() || mActivity.isDestroyed()) return;
+        try {
+            mWorker.execute(() -> {
+                StudioUsbOtgBridge.CollectionSummary sum = mBridge.getQuickSummary();
+                List<StudioUsbOtgBridge.RemovableStorageItem> drives = mBridge.listRemovableStorageItems();
+                mHandler.post(() -> {
+                    if (mDialog == null || !mDialog.isShowing() || mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                    renderUi(sum, drives);
+                });
+            });
+        } catch (Throwable ignored) {}
+    }
 
-        if (mMode == Mode.USB_OTG) {
-            List<StudioUsbOtgBridge.RemovableStorageItem> drives = mBridge.listRemovableStorageItems();
-            mSubtitleTv.setText(sum.role.badge + " · " + sum.role.summary);
-            mStatsPillTv.setText("OTG Devices: " + sum.otgDeviceCount
-                + "   ·   Drives: " + drives.size()
-                + "   ·   Serial Bridges: " + sum.activeSerialBridges);
-            populateUsbOtgBody(accent, sum, drives);
+    private void renderUi(@NonNull StudioUsbOtgBridge.CollectionSummary sum,
+                          @NonNull List<StudioUsbOtgBridge.RemovableStorageItem> drives) {
+        if (mBodyCol == null) return;
+        boolean connected = sum.usbCableConnected || sum.otgDeviceCount > 0 || sum.accessoryCount > 0;
+
+        GradientDrawable bannerBg = new GradientDrawable();
+        bannerBg.setCornerRadius(dp(18));
+        if (connected) {
+            bannerBg.setColor(0xFF132D24);
+            bannerBg.setStroke(dp(1), 0xFF34D399);
+            mConnectionTitleTv.setTextColor(0xFF6EE7B7);
+            mConnectionDetailTv.setTextColor(0xFFD1FAE5);
+            String modeSuffix = "";
+            if (!sum.activeGadgetFunctions.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < sum.activeGadgetFunctions.size(); i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(sum.activeGadgetFunctions.get(i).toUpperCase(java.util.Locale.ROOT));
+                }
+                modeSuffix = " · " + sb;
+            }
+            if (sum.otgDeviceCount > 0) {
+                mConnectionTitleTv.setText("● CONNECTED — USB OTG Host (" + sum.otgDeviceCount + " device"
+                    + (sum.otgDeviceCount == 1 ? "" : "s") + ")");
+                mConnectionDetailTv.setText(sum.role.summary);
+            } else {
+                mConnectionTitleTv.setText("● CONNECTED — Wired USB Link" + modeSuffix);
+                mConnectionDetailTv.setText(sum.role.badge + " · " + sum.role.summary);
+            }
         } else {
-            boolean adbReady = mBridge.isAdbBinaryInstalled();
-            mSubtitleTv.setText(sum.role.badge + " · " + describeAdbDirection(sum.role));
-            mStatsPillTv.setText("ADB Binary: " + (adbReady ? "Ready" : "Not Installed")
-                + "   ·   OTG ADB Peer: " + (sum.hasOtgAdbPeer ? "Connected" : "None")
-                + "   ·   Wired Only");
-            populateWiredAdbBody(accent, sum);
+            bannerBg.setColor(0xFF1E222A);
+            bannerBg.setStroke(dp(1), 0xFF47505E);
+            mConnectionTitleTv.setTextColor(0xFFE2E8F0);
+            mConnectionDetailTv.setTextColor(0xFF9AA4B2);
+            mConnectionTitleTv.setText("○ NOT CONNECTED");
+            mConnectionDetailTv.setText("No wired USB cable or OTG device detected · Updates instantly on plug-in");
         }
+        mConnectionBanner.setBackground(bannerBg);
+
+        mSubtitleTv.setText(sum.role.badge + " · Instant wired cable & OTG hardware monitor");
+        mStatsPillTv.setText("OTG Devices: " + sum.otgDeviceCount
+            + "   ·   Drives: " + drives.size()
+            + "   ·   Serial Bridges: " + sum.activeSerialBridges);
+
+        populateUsbOtgBody(sum, drives);
         StudioFontHelper.applyGlobalFont(mActivity, mBodyCol);
-        if (mConsoleTv != null) mConsoleTv.setTypeface(Typeface.MONOSPACE);
     }
 
-    @NonNull
-    private String describeAdbDirection(@NonNull StudioUsbOtgBridge.ConnectionRole role) {
-        switch (role) {
-            case HOSTING_OTG_ADB:
-                return "Outbound Host · Sending commands to OTG target (-d)";
-            case CONNECTED_TO_HOST_MACHINE:
-                return "Inbound Receiver · Connected to upstream host machine";
-            case HOSTING_OTG_PERIPHERAL:
-                return "USB Host active · Attach an Android ADB peer or run local shell";
-            default:
-                return "Connect to a host computer or attach a target phone via OTG";
-        }
-    }
-
-    /* -------------------------------------------------------------------------------------------- */
-    /* Mode 1: USB & OTG Suite Body (Clean Material 3 Grouped Cards)                                */
-    /* -------------------------------------------------------------------------------------------- */
-
-    private void populateUsbOtgBody(int accent,
-                                    @NonNull StudioUsbOtgBridge.CollectionSummary sum,
+    private void populateUsbOtgBody(@NonNull StudioUsbOtgBridge.CollectionSummary sum,
                                     @NonNull List<StudioUsbOtgBridge.RemovableStorageItem> drives) {
         mBodyCol.removeAllViews();
 
@@ -276,178 +289,45 @@ public final class StudioUsbAdbDialog {
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* Mode 2: Wired ADB Suite Body (Clean Material 3 Grouped Cards + Inline Quick Runner)          */
-    /* -------------------------------------------------------------------------------------------- */
-
-    private void populateWiredAdbBody(int accent, @NonNull StudioUsbOtgBridge.CollectionSummary sum) {
-        String prevCmd = mQuickShellInput != null ? mQuickShellInput.getText().toString() : "getprop ro.product.model";
-        String prevOut = mConsoleTv != null ? mConsoleTv.getText().toString() : "";
-        boolean hadOut = mConsoleContainer != null && mConsoleContainer.getVisibility() == View.VISIBLE;
-
-        mBodyCol.removeAllViews();
-
-        // Card 1: Quick Wired Command Runner
-        addSectionLabel("WIRED COMMAND RUNNER");
-        LinearLayout runnerCard = createSurfaceCard();
-        runnerCard.setPadding(dp(12), dp(10), dp(12), dp(10));
-
-        LinearLayout row = new LinearLayout(mActivity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-
-        mQuickShellInput = makeInput("Wired shell command…");
-        mQuickShellInput.setSingleLine(true);
-        mQuickShellInput.setText(prevCmd);
-        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        inLp.rightMargin = dp(8);
-        inLp.bottomMargin = 0;
-        row.addView(mQuickShellInput, inLp);
-
-        Button runBtn = createFooterPill("Run", accent, 0xFF101318);
-        runBtn.setOnClickListener(v -> {
-            String cmd = mQuickShellInput.getText().toString().trim();
-            if (!cmd.isEmpty()) {
-                runWiredInline("$ " + cmd, () -> mBridge.runAdaptiveWiredShell(cmd, 20));
-            }
-        });
-        row.addView(runBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
-        runnerCard.addView(row);
-
-        // Collapsible Console Output (only visible once a command runs!)
-        LinearLayout outWrap = new LinearLayout(mActivity);
-        outWrap.setOrientation(LinearLayout.VERTICAL);
-        outWrap.setVisibility(hadOut ? View.VISIBLE : View.GONE);
-        outWrap.setPadding(0, dp(10), 0, 0);
-        mConsoleContainer = outWrap;
-
-        mConsoleTv = new TextView(mActivity);
-        mConsoleTv.setText(prevOut);
-        mConsoleTv.setTextColor(0xFFA5E6A1);
-        mConsoleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        mConsoleTv.setTypeface(Typeface.MONOSPACE);
-        mConsoleTv.setTextIsSelectable(true);
-        mConsoleTv.setPadding(dp(12), dp(10), dp(12), dp(10));
-        GradientDrawable cBg = new GradientDrawable();
-        cBg.setColor(0xFF101318);
-        cBg.setCornerRadius(dp(14));
-        mConsoleTv.setBackground(cBg);
-        outWrap.addView(mConsoleTv);
-
-        LinearLayout cBtns = new LinearLayout(mActivity);
-        cBtns.setOrientation(LinearLayout.HORIZONTAL);
-        cBtns.setGravity(Gravity.END);
-        cBtns.setPadding(0, dp(6), 0, 0);
-        TextView copyTv = makeMiniPill("Copy", 0xFFECEFF1, 0xFF252A30);
-        copyTv.setOnClickListener(v -> copyToClipboard("Wired ADB Output", mConsoleTv.getText().toString()));
-        TextView clearTv = makeMiniPill("Clear", 0xFF9AA4B2, 0xFF252A30);
-        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clLp.leftMargin = dp(6);
-        clearTv.setLayoutParams(clLp);
-        clearTv.setOnClickListener(v -> {
-            mConsoleTv.setText("");
-            outWrap.setVisibility(View.GONE);
-        });
-        cBtns.addView(copyTv);
-        cBtns.addView(clearTv);
-        outWrap.addView(cBtns);
-        runnerCard.addView(outWrap);
-        mBodyCol.addView(runnerCard);
-
-        // Card 2: Wired ADB Tools
-        addSectionLabel("WIRED ADB ACTIONS");
-        LinearLayout actionsCard = createSurfaceCard();
-        addListRow(actionsCard, "Inspect Wired Transports & Peer",
-            "List wired USB targets, upstream host & native USB handshake",
-            true, v -> runWiredInline("Checking wired ADB transports…", () -> {
-                StudioUsbOtgBridge.CommandResult t = mBridge.inspectWiredAdbTransports();
-                String extra = "\n\n" + mBridge.fetchConnectedSourceReport(true);
-                return new StudioUsbOtgBridge.CommandResult(t.ok, t.exitCode, t.output + extra);
-            }));
-        addListRow(actionsCard, "Port Forward & Reverse",
-            "Tunnel local/remote TCP ports over wired USB (-d)",
-            true, v -> promptPortTunnel());
-        addListRow(actionsCard, "Push / Pull Files",
-            "Transfer files directly over wired ADB connection",
-            true, v -> promptPushOrPull());
-        addListRow(actionsCard, "Install APK & Packages",
-            "Sideload APK (-r) or list installed third-party apps",
-            true, v -> showPackagesAndApkSheet());
-        addListRow(actionsCard, "Capture Screenshot to Byte Mixer",
-            "Grab wired target screen PNG & inspect in Byte Mixer",
-            true, v -> captureAndOpenScreenshot());
-        addListRow(actionsCard, "Logcat Tail Snapshot",
-            "Capture latest 80 lines of device logcat",
-            true, v -> runWiredInline("Capturing logcat…", () -> mBridge.captureWiredLogcatSnapshot(80)));
-        addListRow(actionsCard, "Power & Boot Controls",
-            "Wake screen, Reboot, Recovery, or Bootloader over wired ADB",
-            true, v -> showPowerBootSheet());
-        addListRow(actionsCard, "Native USB CNXN Probe",
-            "Zero-root raw USB ADB handshake without adb binary",
-            true, v -> runWiredInline("Probing native USB ADB interface…", () -> {
-                if (mBridge.getQuickSummary().hasOtgAdbPeer) {
-                    return mBridge.probeNativeUsbAdbPeer("first");
-                }
-                return new StudioUsbOtgBridge.CommandResult(true, 0, mBridge.fetchConnectedSourceReport(true));
-            }));
-        addListRow(actionsCard, "Android Tools & Developer Options",
-            mBridge.isAdbBinaryInstalled()
-                ? "Open Developer Options or reinstall android-tools"
-                : "Install android-tools (adb & fastboot) or open Developer Options",
-            false, v -> showToolsAndDevOptionsSheet());
-        mBodyCol.addView(actionsCard);
-    }
-
-    private interface TaskSupplier {
-        @NonNull StudioUsbOtgBridge.CommandResult get();
-    }
-
-    private void runWiredInline(@NonNull String pendingHeader, @NonNull TaskSupplier supplier) {
-        if (mConsoleContainer != null) mConsoleContainer.setVisibility(View.VISIBLE);
-        if (mConsoleTv != null) mConsoleTv.setText(pendingHeader + "\n…");
-        mWorker.execute(() -> {
-            StudioUsbOtgBridge.CommandResult res = supplier.get();
-            mHandler.post(() -> {
-                if (mConsoleTv != null) mConsoleTv.setText(res.output);
-                if (mConsoleContainer != null) mConsoleContainer.setVisibility(View.VISIBLE);
-            });
-        });
-    }
-
-    /* -------------------------------------------------------------------------------------------- */
     /* Clean Curved M3 Sub-Sheets (USB/OTG)                                                         */
     /* -------------------------------------------------------------------------------------------- */
 
     private void showConnectedSourceSheet() {
-        final TextView reportTv = new TextView(mActivity);
-        reportTv.setText(mBridge.fetchConnectedSourceReport(false));
-        reportTv.setTextColor(0xFFECEFF1);
-        reportTv.setTypeface(Typeface.MONOSPACE);
-        reportTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        reportTv.setTextIsSelectable(true);
-        reportTv.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF101318);
-        bg.setCornerRadius(dp(16));
-        reportTv.setBackground(bg);
+        mWorker.execute(() -> {
+            String quick = mBridge.fetchConnectedSourceReport(false);
+            mHandler.post(() -> {
+                if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                final TextView reportTv = new TextView(mActivity);
+                reportTv.setText(quick);
+                reportTv.setTextColor(0xFFECEFF1);
+                reportTv.setTypeface(Typeface.MONOSPACE);
+                reportTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                reportTv.setTextIsSelectable(true);
+                reportTv.setPadding(dp(14), dp(12), dp(14), dp(12));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(0xFF101318);
+                bg.setCornerRadius(dp(16));
+                reportTv.setBackground(bg);
 
-        ScrollView sv = new ScrollView(mActivity);
-        sv.setPadding(dp(20), dp(10), dp(20), dp(6));
-        sv.addView(reportTv);
+                ScrollView sv = new ScrollView(mActivity);
+                sv.setPadding(dp(20), dp(10), dp(20), dp(6));
+                sv.addView(reportTv);
 
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Connected Source Telemetry")
-                .setView(sv)
-                .setPositiveButton("Deep-Fetch", (d, w) -> {
-                    Toast.makeText(mActivity, "Probing connected source…", Toast.LENGTH_SHORT).show();
-                    mWorker.execute(() -> {
-                        String deep = mBridge.fetchConnectedSourceReport(true);
-                        mHandler.post(() -> showTextModal("Deep Source Report", deep));
-                    });
-                })
-                .setNeutralButton("Copy", (d, w) -> copyToClipboard("USB Source", reportTv.getText().toString()))
-                .setNegativeButton("Close", null));
+                StudioDialogHelper.showThemedDialog(mActivity,
+                    StudioDialogHelper.newThemedBuilder(mActivity)
+                        .setTitle("Connected Source Telemetry")
+                        .setView(sv)
+                        .setPositiveButton("Deep-Fetch", (d, w) -> {
+                            Toast.makeText(mActivity, "Probing connected source…", Toast.LENGTH_SHORT).show();
+                            mWorker.execute(() -> {
+                                String deep = mBridge.fetchConnectedSourceReport(true);
+                                mHandler.post(() -> showTextModal("Deep Source Report", deep));
+                            });
+                        })
+                        .setNeutralButton("Copy", (d, w) -> copyToClipboard("USB Source", reportTv.getText().toString()))
+                        .setNegativeButton("Close", null));
+            });
+        });
     }
 
     private void showOtgDevicesSheet() {
@@ -456,7 +336,7 @@ public final class StudioUsbAdbDialog {
         if (um != null && um.getDeviceList() != null) devices.addAll(um.getDeviceList().values());
         if (devices.isEmpty()) {
             showTextModal("Attached OTG Devices",
-                "No downstream USB OTG device detected right now.\n\nPlug in a USB-C OTG flash drive, SD reader, ESP32/Arduino/FTDI/CH340 UART adapter, or target Android phone.");
+                "No downstream USB OTG device detected right now.\n\nPlug in a USB-C OTG flash drive, SD reader, ESP32/Arduino/FTDI/CH340 UART adapter, or USB peripheral.");
             return;
         }
         String[] labels = new String[devices.size()];
@@ -496,7 +376,7 @@ public final class StudioUsbAdbDialog {
                                 boolean ok = mBridge.requestPermissionBlocking(dev, 30);
                                 mHandler.post(() -> {
                                     Toast.makeText(mActivity, ok ? "USB permission granted" : "Permission denied", Toast.LENGTH_SHORT).show();
-                                    refreshUi();
+                                    refreshUiAsync();
                                 });
                             });
                             break;
@@ -562,7 +442,7 @@ public final class StudioUsbAdbDialog {
                 .setItems(ops, (d, which) -> {
                     if (which == 2) {
                         Toast.makeText(mActivity, mBridge.stopSerialBridge(port).output, Toast.LENGTH_SHORT).show();
-                        refreshUi();
+                        refreshUiAsync();
                         return;
                     }
                     boolean hex = (which == 1);
@@ -586,27 +466,32 @@ public final class StudioUsbAdbDialog {
     }
 
     private void showRemovableStorageSheet() {
-        List<StudioUsbOtgBridge.RemovableStorageItem> drives = mBridge.listRemovableStorageItems();
-        if (drives.isEmpty()) {
-            StudioDialogHelper.showThemedDialog(mActivity,
-                StudioDialogHelper.newThemedBuilder(mActivity)
-                    .setTitle("Removable SD & USB Storage")
-                    .setMessage("No removable SD card or USB OTG drive detected.\n\nInsert a microSD card or plug a USB flash drive / reader into the USB-C port. Internal device storage is hardware-locked and never shown.")
-                    .setPositiveButton("Storage Settings", (d, w) -> openSystemStorageSettings())
-                    .setNegativeButton("Close", null));
-            return;
-        }
-        String[] labels = new String[drives.size()];
-        for (int i = 0; i < drives.size(); i++) {
-            StudioUsbOtgBridge.RemovableStorageItem item = drives.get(i);
-            String cap = item.totalBytes > 0 ? (" · " + StudioCodePreviewDialog.formatBytes(item.totalBytes)) : "";
-            labels[i] = item.title + " [" + ("USB_OTG".equals(item.kind) ? "USB" : "SD") + "]" + cap;
-        }
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Select Removable Drive to Format")
-                .setItems(labels, (d, which) -> promptFormatRemovableVolume(drives.get(which)))
-                .setNegativeButton("Cancel", null));
+        mWorker.execute(() -> {
+            List<StudioUsbOtgBridge.RemovableStorageItem> drives = mBridge.listRemovableStorageItems();
+            mHandler.post(() -> {
+                if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                if (drives.isEmpty()) {
+                    StudioDialogHelper.showThemedDialog(mActivity,
+                        StudioDialogHelper.newThemedBuilder(mActivity)
+                            .setTitle("Removable SD & USB Storage")
+                            .setMessage("No removable SD card or USB OTG drive detected.\n\nInsert a microSD card or plug a USB flash drive / reader into the USB-C port. Internal device storage is hardware-locked and never shown.")
+                            .setPositiveButton("Storage Settings", (d, w) -> openSystemStorageSettings())
+                            .setNegativeButton("Close", null));
+                    return;
+                }
+                String[] labels = new String[drives.size()];
+                for (int i = 0; i < drives.size(); i++) {
+                    StudioUsbOtgBridge.RemovableStorageItem item = drives.get(i);
+                    String cap = item.totalBytes > 0 ? (" · " + StudioCodePreviewDialog.formatBytes(item.totalBytes)) : "";
+                    labels[i] = item.title + " [" + ("USB_OTG".equals(item.kind) ? "USB" : "SD") + "]" + cap;
+                }
+                StudioDialogHelper.showThemedDialog(mActivity,
+                    StudioDialogHelper.newThemedBuilder(mActivity)
+                        .setTitle("Select Removable Drive to Format")
+                        .setItems(labels, (d, which) -> promptFormatRemovableVolume(drives.get(which)))
+                        .setNegativeButton("Cancel", null));
+            });
+        });
     }
 
     private void promptFormatRemovableVolume(@NonNull StudioUsbOtgBridge.RemovableStorageItem item) {
@@ -663,149 +548,9 @@ public final class StudioUsbAdbDialog {
                             mBridge.formatRemovableStorage(item.id, selectedFs[0], lbl);
                         mHandler.post(() -> {
                             showTextModal(res.ok ? "Format Complete" : "Formatter Output", res.output);
-                            refreshUi();
+                            refreshUiAsync();
                         });
                     });
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    /* -------------------------------------------------------------------------------------------- */
-    /* Clean Curved M3 Sub-Sheets (Wired ADB)                                                       */
-    /* -------------------------------------------------------------------------------------------- */
-
-    private void promptPortTunnel() {
-        EditText localIn = makeInput("Local TCP Port (e.g. 8080)");
-        localIn.setInputType(InputType.TYPE_CLASS_NUMBER);
-        localIn.setText("8080");
-        EditText remoteIn = makeInput("Remote TCP Port (e.g. 8080)");
-        remoteIn.setInputType(InputType.TYPE_CLASS_NUMBER);
-        remoteIn.setText("8080");
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Wired ADB Port Tunnel")
-                .setView(wrapInputs(localIn, remoteIn))
-                .setPositiveButton("Forward ->", (d, w) -> {
-                    String lp = localIn.getText().toString().trim();
-                    String rp = remoteIn.getText().toString().trim();
-                    if (!lp.isEmpty() && !rp.isEmpty()) {
-                        runWiredInline("adb -d forward tcp:" + lp + " tcp:" + rp,
-                            () -> mBridge.runAdbCommand(Arrays.asList("-d", "forward", "tcp:" + lp, "tcp:" + rp), 12));
-                    }
-                })
-                .setNeutralButton("<- Reverse", (d, w) -> {
-                    String lp = localIn.getText().toString().trim();
-                    String rp = remoteIn.getText().toString().trim();
-                    if (!lp.isEmpty() && !rp.isEmpty()) {
-                        runWiredInline("adb -d reverse tcp:" + lp + " tcp:" + rp,
-                            () -> mBridge.runAdbCommand(Arrays.asList("-d", "reverse", "tcp:" + lp, "tcp:" + rp), 12));
-                    }
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    private void promptPushOrPull() {
-        EditText srcIn = makeInput("Source Path (e.g. ~/file.txt or /sdcard/file.txt)");
-        EditText dstIn = makeInput("Destination Path (e.g. /sdcard/Download/ or ~/)");
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Wired ADB File Transfer")
-                .setView(wrapInputs(srcIn, dstIn))
-                .setPositiveButton("Push -> Target", (d, w) -> {
-                    String s = srcIn.getText().toString().trim();
-                    String dst = dstIn.getText().toString().trim();
-                    if (!s.isEmpty() && !dst.isEmpty()) {
-                        runWiredInline("Pushing " + s + "…",
-                            () -> mBridge.runAdbCommand(Arrays.asList("-d", "push", s, dst), 60));
-                    }
-                })
-                .setNeutralButton("Pull <- Target", (d, w) -> {
-                    String s = srcIn.getText().toString().trim();
-                    String dst = dstIn.getText().toString().trim();
-                    if (!s.isEmpty() && !dst.isEmpty()) {
-                        runWiredInline("Pulling " + s + "…",
-                            () -> mBridge.runAdbCommand(Arrays.asList("-d", "pull", s, dst), 60));
-                    }
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    private void showPackagesAndApkSheet() {
-        String[] ops = {"Install APK (-r) over Wired ADB", "List Installed Third-Party Packages"};
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("APK & Package Manager")
-                .setItems(ops, (d, which) -> {
-                    if (which == 0) {
-                        EditText apkIn = makeInput("Local APK Path (e.g. ~/app-debug.apk)");
-                        StudioDialogHelper.showThemedDialog(mActivity,
-                            StudioDialogHelper.newThemedBuilder(mActivity)
-                                .setTitle("Install APK over Wired ADB")
-                                .setView(wrapInputs(apkIn))
-                                .setPositiveButton("Install (-r)", (d2, w2) -> {
-                                    String path = apkIn.getText().toString().trim();
-                                    if (!path.isEmpty()) {
-                                        runWiredInline("Installing " + path + "…",
-                                            () -> mBridge.runAdbCommand(Arrays.asList("-d", "install", "-r", path), 90));
-                                    }
-                                })
-                                .setNegativeButton("Cancel", null));
-                    } else {
-                        runWiredInline("Listing packages…", mBridge::listWiredThirdPartyPackages);
-                    }
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    private void captureAndOpenScreenshot() {
-        runWiredInline("Capturing screenshot…", () -> {
-            StudioUsbOtgBridge.CommandResult r = mBridge.captureWiredScreenshotToFile();
-            if (r.ok) {
-                File f = new File(r.output.trim());
-                if (f.isFile()) {
-                    mHandler.post(() -> {
-                        mDialog.dismiss();
-                        new StudioCodePreviewDialog(mActivity, StudioCodePreviewDialog.CodeType.PNG,
-                            null, null, f, f.getName()).preRenderAndShow(null, null);
-                    });
-                    return new StudioUsbOtgBridge.CommandResult(true, 0, "Opened screenshot in Byte Mixer: " + f.getName());
-                }
-            }
-            return r;
-        });
-    }
-
-    private void showPowerBootSheet() {
-        String[] ops = {"Wake Screen", "Reboot Target Device", "Reboot to Recovery", "Reboot to Bootloader / Fastboot"};
-        String[] modes = {"wake", "reboot", "recovery", "bootloader"};
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Wired Power & Boot Actions")
-                .setItems(ops, (d, which) -> {
-                    String mode = modes[which];
-                    if ("wake".equals(mode)) {
-                        runWiredInline("Sending wake event…", () -> mBridge.runWiredPowerAction(mode));
-                    } else {
-                        StudioDialogHelper.showThemedDialog(mActivity,
-                            StudioDialogHelper.newThemedBuilder(mActivity)
-                                .setTitle("Confirm " + ops[which] + "?")
-                                .setMessage("Send wired `adb -d reboot" + ("reboot".equals(mode) ? "" : " " + mode) + "` to the connected USB target?")
-                                .setPositiveButton("Execute", (d2, w2) ->
-                                    runWiredInline("Running " + ops[which] + "…", () -> mBridge.runWiredPowerAction(mode)))
-                                .setNegativeButton("Cancel", null));
-                    }
-                })
-                .setNegativeButton("Cancel", null));
-    }
-
-    private void showToolsAndDevOptionsSheet() {
-        String[] ops = {"Open Android Developer Options", "Install android-tools (adb & fastboot) in Terminal"};
-        StudioDialogHelper.showThemedDialog(mActivity,
-            StudioDialogHelper.newThemedBuilder(mActivity)
-                .setTitle("Tools & System Settings")
-                .setItems(ops, (d, which) -> {
-                    if (which == 0) openDeveloperOptions();
-                    else installAdbToolsInTerminal();
                 })
                 .setNegativeButton("Cancel", null));
     }
@@ -828,7 +573,7 @@ public final class StudioUsbAdbDialog {
                         StudioUsbOtgBridge.CommandResult r = mBridge.startSerialBridge(devName, baud, port);
                         mHandler.post(() -> {
                             Toast.makeText(mActivity, r.ok ? "Serial Bridge running on 127.0.0.1:" + port : r.output, Toast.LENGTH_LONG).show();
-                            refreshUi();
+                            refreshUiAsync();
                         });
                     });
                 })
@@ -866,20 +611,6 @@ public final class StudioUsbAdbDialog {
     /* System Intents & Helpers                                                                     */
     /* -------------------------------------------------------------------------------------------- */
 
-    private void installAdbToolsInTerminal() {
-        String installCmd = "pkg update -y && pkg install -y android-tools && adb version\n";
-        if (mActivity instanceof TermuxActivity) {
-            TerminalSession s = ((TermuxActivity) mActivity).getCurrentSession();
-            if (s != null && s.isRunning()) {
-                mDialog.dismiss();
-                s.write(installCmd);
-                Toast.makeText(mActivity, "Installing android-tools in terminal…", Toast.LENGTH_LONG).show();
-                return;
-            }
-        }
-        Toast.makeText(mActivity, "Run in terminal: pkg install -y android-tools", Toast.LENGTH_LONG).show();
-    }
-
     private void openSystemUsbSettings() {
         String[] actions = {
             "android.settings.USB_SETTINGS",
@@ -907,27 +638,27 @@ public final class StudioUsbAdbDialog {
         }
     }
 
-    private void openDeveloperOptions() {
-        try {
-            mActivity.startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-        } catch (Throwable ignored) {
-            Toast.makeText(mActivity, "Enable Developer Options in Settings -> About Phone first", Toast.LENGTH_LONG).show();
-        }
-    }
-
     private void openTelemetryInByteMixer() {
-        try {
-            String json = mBridge.getPortStatusJson().toString(2);
-            mDialog.dismiss();
-            new StudioCodePreviewDialog(
-                mActivity,
-                StudioCodePreviewDialog.CodeType.JSON,
-                json,
-                null,
-                null,
-                mMode == Mode.USB_OTG ? "usb-otg-status.json" : "wired-adb-status.json")
-                .preRenderAndShow(null, null);
-        } catch (Throwable ignored) {}
+        mWorker.execute(() -> {
+            String json;
+            try {
+                json = mBridge.getPortStatusJson().toString(2);
+            } catch (Throwable t) {
+                return;
+            }
+            mHandler.post(() -> {
+                if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                if (mDialog != null && mDialog.isShowing()) mDialog.dismiss();
+                new StudioCodePreviewDialog(
+                    mActivity,
+                    StudioCodePreviewDialog.CodeType.JSON,
+                    json,
+                    null,
+                    null,
+                    "usb-otg-status.json")
+                    .preRenderAndShow(null, null);
+            });
+        });
     }
 
     private void copyToClipboard(@NonNull String label, @NonNull String text) {
@@ -939,6 +670,7 @@ public final class StudioUsbAdbDialog {
     }
 
     private void showTextModal(@NonNull String title, @NonNull String content) {
+        if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
         StudioDialogHelper.showThemedDialog(mActivity,
             StudioDialogHelper.newThemedBuilder(mActivity)
                 .setTitle(title)

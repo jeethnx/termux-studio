@@ -71,8 +71,6 @@ public class NativeUpgradeController {
     private View mStatusIconsRow;
     private ImageView mIconWifi;
     private ImageView mIconAdb;
-    private ImageView mIconUsb;
-    private ImageView mIconNfc;
     private ImageView mIconShizuku;
     private ImageView mIconVpn;
     private ImageView mIconServer;
@@ -83,15 +81,13 @@ public class NativeUpgradeController {
     private View mAiIconContainer;
     private ImageView mIconAi;
     private View mIconAiDot;
-    private View mBlankAdminBtn;
-    private View mBlankAdminPill;
-    private final android.content.BroadcastReceiver mAdminStateReceiver = new android.content.BroadcastReceiver() {
+    private final android.content.BroadcastReceiver mWirelessAdbStateReceiver = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, Intent intent) {
-            refreshStatusIcons();
+            refreshAdbStatusIcon();
         }
     };
-    private boolean mAdminReceiverRegistered = false;
+    private boolean mWirelessAdbReceiverRegistered = false;
     private StudioAiPanelController mAiPanelController;
     private StudioAiCopilotEngine mAiCopilotEngine;
     private StudioCodePreviewEngine mCodePreviewEngine;
@@ -107,7 +103,6 @@ public class NativeUpgradeController {
     private FloatingServerPill mServerPill;
     private final RemoteServerManager.Listener mServerListener = this::onConnectedServersChanged;
     private final StudioErrorLogManager.Listener mErrorLogListener = this::refreshErrorLogIcon;
-    private final StudioUsbOtgBridge.StateListener mUsbBridgeListener = () -> mMainHandler.post(this::refreshStatusIcons);
     private TextView mTvTerminalFact;
 
     // Cached preference state
@@ -195,13 +190,12 @@ public class NativeUpgradeController {
         registerNetworkCallbacks();
         registerAdbSettingsObserver();
         registerShizukuListeners();
-        StudioUsbOtgBridge.getInstance(mActivity).addListener(mUsbBridgeListener);
         try {
-            android.content.IntentFilter adminFilter =
-                new android.content.IntentFilter(StudioAdminPrivilegeController.ACTION_ADMIN_STATE_CHANGED);
+            android.content.IntentFilter adbFilter =
+                new android.content.IntentFilter(WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED);
             androidx.core.content.ContextCompat.registerReceiver(
-                mActivity, mAdminStateReceiver, adminFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
-            mAdminReceiverRegistered = true;
+                mActivity, mWirelessAdbStateReceiver, adbFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
+            mWirelessAdbReceiverRegistered = true;
         } catch (Throwable ignored) {}
 
         // The terminal colors were already loaded by TermuxTerminalSessionActivityClient.onCreate()
@@ -260,10 +254,9 @@ public class NativeUpgradeController {
         RemoteServerManager.getInstance(mActivity).removeListener(mServerListener);
         StudioErrorLogManager.getInstance(mActivity).stopWatching();
         StudioErrorLogManager.getInstance(mActivity).removeListener(mErrorLogListener);
-        StudioUsbOtgBridge.getInstance(mActivity).removeListener(mUsbBridgeListener);
-        if (mAdminReceiverRegistered) {
-            try { mActivity.unregisterReceiver(mAdminStateReceiver); } catch (Throwable ignored) {}
-            mAdminReceiverRegistered = false;
+        if (mWirelessAdbReceiverRegistered) {
+            try { mActivity.unregisterReceiver(mWirelessAdbStateReceiver); } catch (Throwable ignored) {}
+            mWirelessAdbReceiverRegistered = false;
         }
         NativeSecretSafeMonitor.getInstance().detach(mActivity);
         if (mErrorLogPanel != null) mErrorLogPanel.detach();
@@ -382,8 +375,6 @@ public class NativeUpgradeController {
         mStatusIconsRow = mWelcomeHud.findViewById(R.id.layout_status_icons);
         mIconWifi = mWelcomeHud.findViewById(R.id.iv_status_wifi);
         mIconAdb = mWelcomeHud.findViewById(R.id.iv_status_adb);
-        mIconUsb = mWelcomeHud.findViewById(R.id.iv_status_usb);
-        mIconNfc = mWelcomeHud.findViewById(R.id.iv_status_nfc);
         mIconShizuku = mWelcomeHud.findViewById(R.id.iv_status_shizuku);
         mIconVpn = mWelcomeHud.findViewById(R.id.iv_status_vpn);
         mIconServer = mWelcomeHud.findViewById(R.id.icon_status_server);
@@ -394,8 +385,6 @@ public class NativeUpgradeController {
         mAiIconContainer = mWelcomeHud.findViewById(R.id.icon_status_ai_container);
         mIconAi = mWelcomeHud.findViewById(R.id.icon_status_ai);
         mIconAiDot = mWelcomeHud.findViewById(R.id.icon_status_ai_dot);
-        mBlankAdminBtn = mWelcomeHud.findViewById(R.id.btn_hud_blank_admin);
-        mBlankAdminPill = mWelcomeHud.findViewById(R.id.view_hud_blank_admin_pill);
         mTvTerminalFact = mWelcomeHud.findViewById(R.id.tv_terminal_fact);
         TextView welcomeTitle = mWelcomeHud.findViewById(R.id.tv_welcome_title);
         if (welcomeTitle != null) {
@@ -417,12 +406,6 @@ public class NativeUpgradeController {
                 refreshAdbStatusIcon();
                 return true;
             });
-        }
-        if (mIconUsb != null) {
-            mIconUsb.setOnClickListener(v -> onUsbIconClicked());
-        }
-        if (mIconNfc != null) {
-            mIconNfc.setOnClickListener(v -> onNfcIconClicked());
         }
         if (mIconShizuku != null) mIconShizuku.setOnClickListener(v -> onShizukuIconClicked());
         if (mIconVpn != null) {
@@ -476,15 +459,6 @@ public class NativeUpgradeController {
                 boolean nowOn = StudioErrorLogManager.getInstance(mActivity).toggleEnabled();
                 mActivity.showToast(nowOn ? "Error log recording on" : "Error log recording off", true);
                 refreshErrorLogIcon();
-                return true;
-            });
-        }
-        if (mBlankAdminBtn != null) {
-            mBlankAdminBtn.setOnClickListener(v ->
-                StudioAdminPrivilegeController.onBlankAdminButtonClicked(mActivity, this::refreshStatusIcons));
-            mBlankAdminBtn.setOnLongClickListener(v -> {
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-                StudioAdminPrivilegeController.showAdminControlDialog(mActivity, this::refreshStatusIcons);
                 return true;
             });
         }
@@ -1004,34 +978,8 @@ public class NativeUpgradeController {
         if (!aiActivated && mAiPanelController != null && mAiPanelController.isOpen()) {
             mAiPanelController.setMode(StudioAiPanelController.Mode.CLOSED);
         }
-        refreshBlankAdminPill();
-        StudioUsbOtgBridge.CollectionSummary usbSummary = StudioUsbOtgBridge.getInstance(mActivity).getQuickSummary();
-        boolean usbActive = usbSummary.role != StudioUsbOtgBridge.ConnectionRole.IDLE_STANDALONE
-            || usbSummary.otgDeviceCount > 0 || usbSummary.activeSerialBridges > 0;
-        tintStatusIcon(mIconUsb, usbActive);
-        boolean nfcActive = StudioNfcHardwareEngine.getInstance(mActivity).isNfcEnabled();
-        tintStatusIcon(mIconNfc, nfcActive);
         updateRightEdgeGestureExclusion();
         refreshErrorLogIcon();
-    }
-
-    private void refreshBlankAdminPill() {
-        if (mBlankAdminPill == null) return;
-        boolean adminActive = StudioAdminPrivilegeController.isAdminActive(mActivity);
-        StudioThemeEngine.Palette palette = StudioThemeEngine.getActivePalette(mActivity);
-        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(StudioThemeEngine.dpToPx(mActivity, 999));
-        if (adminActive) {
-            bg.setColor(palette.primary);
-            bg.setStroke(StudioThemeEngine.dpToPx(mActivity, 1), 0xFFFFFFFF);
-            mBlankAdminPill.setAlpha(1.0f);
-        } else {
-            bg.setColor(0xFF1F242B);
-            bg.setStroke(StudioThemeEngine.dpToPx(mActivity, 1.2f), 0xFF7B8594);
-            mBlankAdminPill.setAlpha(0.90f);
-        }
-        mBlankAdminPill.setBackground(bg);
     }
 
     /**
@@ -1075,18 +1023,17 @@ public class NativeUpgradeController {
             android.content.IntentFilter filter = new android.content.IntentFilter("android.hardware.usb.action.USB_STATE");
             android.content.Intent usbState = mActivity.registerReceiver(null, filter);
             int enabled = android.provider.Settings.Global.getInt(mActivity.getContentResolver(), android.provider.Settings.Global.ADB_ENABLED, 0);
-            if (usbState != null && (usbState.getBooleanExtra("connected", false) || usbState.getBooleanExtra("adb", false)) && enabled == 1) {
+            if (usbState != null && usbState.getBooleanExtra("connected", false) && enabled == 1) {
                 isWired = true;
             }
         } catch (Throwable ignored) {}
-        boolean hasOtg = StudioUsbOtgBridge.getInstance(mActivity).hasActiveOtgOrBridgeActivity();
         int whiteColor = android.graphics.Color.parseColor("#FFFFFF");
         int inactiveColor = android.graphics.Color.parseColor("#888888");
-        if ((isWired || hasOtg) && isWirelessConnected) {
+        if (isWired && isWirelessConnected) {
             mIconAdb.setImageResource(R.drawable.ic_status_adb);
             androidx.core.widget.ImageViewCompat.setImageTintList(mIconAdb, android.content.res.ColorStateList.valueOf(whiteColor));
             mIconAdb.setAlpha(1.0f);
-        } else if (isWired || hasOtg) {
+        } else if (isWired) {
             mIconAdb.setImageResource(R.drawable.ic_adb_usb);
             androidx.core.widget.ImageViewCompat.setImageTintList(mIconAdb, android.content.res.ColorStateList.valueOf(whiteColor));
             mIconAdb.setAlpha(1.0f);
@@ -1262,18 +1209,8 @@ public class NativeUpgradeController {
     }
 
     private void onAdbIconClicked() {
-        StudioUsbAdbDialog.showAdb(mActivity);
-        refreshStatusIcons();
-    }
-
-    private void onUsbIconClicked() {
-        StudioUsbAdbDialog.showUsbOtg(mActivity);
-        refreshStatusIcons();
-    }
-
-    private void onNfcIconClicked() {
-        StudioHardwareSuiteDialog.show(mActivity);
-        refreshStatusIcons();
+        WirelessAdbEngine.onButtonClicked(mActivity);
+        refreshAdbStatusIcon();
     }
 
     private void onShizukuIconClicked() {
@@ -1650,7 +1587,24 @@ public class NativeUpgradeController {
             }
 
             // Wi-Fi specifically: still tracked while a VPN is the default network.
-            mWifiNetworkCallback = newRefreshingNetworkCallback();
+            mWifiNetworkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(@NonNull Network network) {
+                    WirelessAdbEngine.onEnvironmentChanged(mActivity);
+                    refreshStatusIcons();
+                }
+
+                @Override
+                public void onLost(@NonNull Network network) {
+                    WirelessAdbEngine.onEnvironmentChanged(mActivity);
+                    refreshStatusIcons();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
+                    refreshStatusIcons();
+                }
+            };
             cm.registerNetworkCallback(new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build(), mWifiNetworkCallback);
@@ -1678,6 +1632,7 @@ public class NativeUpgradeController {
             mAdbSettingsObserver = new ContentObserver(mMainHandler) {
                 @Override
                 public void onChange(boolean selfChange) {
+                    WirelessAdbEngine.onEnvironmentChanged(mActivity);
                     refreshStatusIcons();
                 }
             };

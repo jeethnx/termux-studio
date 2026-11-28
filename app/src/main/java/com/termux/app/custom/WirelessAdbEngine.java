@@ -369,9 +369,34 @@ public final class WirelessAdbEngine {
         enableAndConnect(context, false);
     }
 
+    /**
+     * Keeps Wireless ADB state synchronized with live Wi-Fi &amp; system Wireless Debugging toggles
+     * so stale CONNECTED/ERROR states clear immediately and auto-reconnect kicks in cleanly.
+     */
+    public static synchronized void onEnvironmentChanged(@NonNull Context context) {
+        Context appContext = context.getApplicationContext();
+        boolean wifiOn = SystemTelemetryHelper.isWifiActive(appContext);
+        boolean wirelessSettingOn = SystemTelemetryHelper.isWirelessDebuggingEnabled(appContext);
+        if (!wifiOn || !wirelessSettingOn) {
+            if (sState == State.CONNECTED || sState == State.CONNECTING || sState == State.SCANNING_BEACONS) {
+                cancelDiscoveryTimeout();
+                stopNsdDiscovery();
+                sConnectedTarget = null;
+                sLastErrorReason = !wifiOn ? "Wi-Fi is off" : "Wireless debugging is off";
+                sState = State.IDLE;
+                notifyStateChanged(appContext);
+            }
+            return;
+        }
+        if (isToggleEnabled(appContext) && (sState == State.IDLE || sState == State.ERROR)) {
+            enableAndConnect(appContext, false);
+        }
+    }
+
     private static synchronized void startNsdDiscovery(@NonNull Context context) {
+        final Context appContext = context.getApplicationContext();
         if (sNsdManager == null) {
-            sNsdManager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
+            sNsdManager = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
         }
         if (sNsdManager == null) return;
 
@@ -397,7 +422,7 @@ public final class WirelessAdbEngine {
             @Override
             public void onServiceFound(NsdServiceInfo serviceInfo) {
                 if (SERVICE_TYPE_PAIRING.contains(serviceInfo.getServiceType())) {
-                    resolveService(context, serviceInfo, true);
+                    resolveService(appContext, serviceInfo, true);
                 }
             }
 
@@ -425,7 +450,7 @@ public final class WirelessAdbEngine {
             @Override
             public void onServiceFound(NsdServiceInfo serviceInfo) {
                 if (SERVICE_TYPE_CONNECT.contains(serviceInfo.getServiceType())) {
-                    resolveService(context, serviceInfo, false);
+                    resolveService(appContext, serviceInfo, false);
                 }
             }
 
@@ -457,11 +482,97 @@ public final class WirelessAdbEngine {
         } catch (Throwable ignored) {}
     }
 
+    private static void handleResolvedEndpoint(@NonNull Context appContext,
+                                               @NonNull String host,
+                                               int port,
+                                               boolean isPairing) {
+        if (host.contains(":") || host.startsWith("fe80") || port <= 0) return;
+        Logger.logInfo(LOG_TAG, "Resolved " + (isPairing ? "Pairing" : "Connect") + " service: " + host + ":" + port);
+
+        if (isPairing) {
+            cancelDiscoveryTimeout();
+            sPairingHost = host;
+            sPairingPort = port;
+            savePairingInfo(appContext, host, port);
+            sState = State.PAIRING_CODE_NEEDED;
+            android.util.Log.d(LOG_TAG, "NSD_PAIRING_FOUND: " + host + ":" + port);
+            notifyStateChanged(appContext);
+            postPairingNotification(appContext, host, port);
+        } else {
+            String target = host + ":" + port;
+            if (sState == State.CONNECTED && target.equals(sConnectedTarget)) return;
+            cancelDiscoveryTimeout();
+            sConnectHost = host;
+            sConnectPort = port;
+            connectAdbAsync(appContext, host, port);
+        }
+    }
+
+    @Nullable
+    private static String pickIpv4Address(@NonNull NsdServiceInfo resolvedInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                for (java.net.InetAddress addr : resolvedInfo.getHostAddresses()) {
+                    if (addr instanceof java.net.Inet4Address) {
+                        String ip = addr.getHostAddress();
+                        if (ip != null && !ip.isEmpty()) return ip;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (resolvedInfo.getHost() != null) {
+            String ip = resolvedInfo.getHost().getHostAddress();
+            if (ip != null && !ip.contains(":") && !ip.startsWith("fe80")) return ip;
+        }
+        return null;
+    }
+
     private static void resolveService(@NonNull Context context, @NonNull NsdServiceInfo serviceInfo, boolean isPairing) {
-        if (sState == State.CONNECTED) { stopNsdDiscovery(); cancelNotification(context); return; }
+        final Context appContext = context.getApplicationContext();
+        if (sState == State.CONNECTED) { stopNsdDiscovery(); cancelNotification(appContext); return; }
         if (sNsdManager == null) return;
-        java.util.concurrent.atomic.AtomicBoolean flag = isPairing ? sIsResolvingPairing : sIsResolvingConnect;
+        final java.util.concurrent.atomic.AtomicBoolean flag = isPairing ? sIsResolvingPairing : sIsResolvingConnect;
         if (!flag.compareAndSet(false, true)) return;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                final NsdManager.ServiceInfoCallback[] holder = new NsdManager.ServiceInfoCallback[1];
+                holder[0] = new NsdManager.ServiceInfoCallback() {
+                    @Override
+                    public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
+                        flag.set(false);
+                        Logger.logWarn(LOG_TAG, "ServiceInfoCallback registration failed: " + errorCode);
+                    }
+
+                    @Override
+                    public void onServiceUpdated(@NonNull NsdServiceInfo updated) {
+                        String ipv4 = pickIpv4Address(updated);
+                        if (ipv4 != null && updated.getPort() > 0) {
+                            try { sNsdManager.unregisterServiceInfoCallback(this); } catch (Throwable ignored) {}
+                            flag.set(false);
+                            handleResolvedEndpoint(appContext, ipv4, updated.getPort(), isPairing);
+                        }
+                    }
+
+                    @Override
+                    public void onServiceLost() {
+                        try { sNsdManager.unregisterServiceInfoCallback(this); } catch (Throwable ignored) {}
+                        flag.set(false);
+                    }
+
+                    @Override
+                    public void onServiceInfoCallbackUnregistered() {
+                        flag.set(false);
+                    }
+                };
+                sNsdManager.registerServiceInfoCallback(serviceInfo, sExecutor, holder[0]);
+                return;
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "registerServiceInfoCallback fallback: " + t.getMessage());
+                // Fall through to legacy resolveService below
+            }
+        }
+
         try {
             sNsdManager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
                 @Override
@@ -473,33 +584,14 @@ public final class WirelessAdbEngine {
                 @Override
                 public void onServiceResolved(NsdServiceInfo resolvedInfo) {
                     flag.set(false);
-                    if (resolvedInfo.getHost() == null) return;
-                    String addr = resolvedInfo.getHost().getHostAddress();
-                    if (addr == null || addr.contains(":") || addr.startsWith("fe80")) return;
-                    String host = addr;
-                    int port = resolvedInfo.getPort();
-                    Logger.logInfo(LOG_TAG, "Resolved " + (isPairing ? "Pairing" : "Connect") + " service: " + host + ":" + port);
-
-                    if (isPairing) {
-                        cancelDiscoveryTimeout();
-                        sPairingHost = host;
-                        sPairingPort = port;
-                        savePairingInfo(context, host, port);
-                        sState = State.PAIRING_CODE_NEEDED;
-                        android.util.Log.d(LOG_TAG, "NSD_PAIRING_FOUND: " + host + ":" + port);
-                        notifyStateChanged(context);
-                        postPairingNotification(context, host, port);
-                    } else {
-                        String target = host + ":" + port;
-                        if (sState == State.CONNECTED && target.equals(sConnectedTarget)) return;
-                        cancelDiscoveryTimeout();
-                        sConnectHost = host;
-                        sConnectPort = port;
-                        connectAdbAsync(context, host, port);
+                    String ipv4 = pickIpv4Address(resolvedInfo);
+                    if (ipv4 != null && resolvedInfo.getPort() > 0) {
+                        handleResolvedEndpoint(appContext, ipv4, resolvedInfo.getPort(), isPairing);
                     }
                 }
             });
         } catch (Throwable t) {
+            flag.set(false);
             Logger.logWarn(LOG_TAG, "Error initiating resolveService: " + t.getMessage());
         }
     }
@@ -552,83 +644,124 @@ public final class WirelessAdbEngine {
         }
     }
 
+    /** Ensures {@code $PREFIX/bin/adb} exists (with a generous 90s install window if first-run). */
+    private static boolean ensureAdbBinaryInstalled() {
+        File adbBin = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb");
+        if (adbBin.canExecute()) return true;
+        try {
+            String installCmd = "DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH
+                + "/apt-get\" update -y && DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH
+                + "/apt-get\" install -y android-tools";
+            ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", installCmd);
+            configureTermuxProcessEnv(pb);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+            readStream(p.getInputStream());
+            waitForTimeout(p, 90);
+            return adbBin.canExecute();
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "ensureAdbBinaryInstalled failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static void configureTermuxProcessEnv(@NonNull ProcessBuilder pb) {
+        pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
+        pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
+        pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+        pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
+        pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
+    }
+
     public static void submitPairingCode(@NonNull Context context, @NonNull String code) {
+        final Context appContext = context.getApplicationContext();
         if (sPairingHost == null || sPairingPort <= 0) {
-            sPairingHost = StudioPrefsManager.getSharedPreferences(context).getString("wireless_adb_pairing_host", null);
-            sPairingPort = StudioPrefsManager.getSharedPreferences(context).getInt("wireless_adb_pairing_port", -1);
+            sPairingHost = StudioPrefsManager.getSharedPreferences(appContext).getString("wireless_adb_pairing_host", null);
+            sPairingPort = StudioPrefsManager.getSharedPreferences(appContext).getInt("wireless_adb_pairing_port", -1);
         }
         if (sPairingHost == null || sPairingPort <= 0) {
-            Toast.makeText(context, "Pairing beacon lost. Re-open Wireless Debugging pair screen.", Toast.LENGTH_SHORT).show();
+            sMainHandler.post(() -> Toast.makeText(appContext,
+                "Pairing beacon lost. Re-open Wireless Debugging pair screen.", Toast.LENGTH_SHORT).show());
             return;
         }
 
         sState = State.PAIRING;
-        String host = sPairingHost;
-        int port = sPairingPort;
-        cancelNotification(context);
-        notifySuccess(context, "Pairing with " + host + ":" + port + "...");
+        final String host = sPairingHost;
+        final int port = sPairingPort;
+        cancelNotification(appContext);
+        notifyStateChanged(appContext);
+        notifySuccess(appContext, "Pairing with " + host + ":" + port + "...");
 
         sExecutor.execute(() -> {
             try {
+                if (!ensureAdbBinaryInstalled()) {
+                    notifyError(appContext, "Failed installing android-tools (adb)");
+                    return;
+                }
                 android.util.Log.d(LOG_TAG, "PAIR_START: " + host + ":" + port);
-                String cmd = "[ -x \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" ] || (DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" update -y && DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" pair " + host + ":" + port + " " + code.trim();
+                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
+                    + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
+                    + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" pair " + host + ":" + port + " " + code.trim();
                 ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
-                pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
-                pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
-                pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
-                pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
-                pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
+                configureTermuxProcessEnv(pb);
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
                 try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
                 String out = readStream(proc.getInputStream());
-                boolean done = waitForTimeout(proc, 15);
+                boolean done = waitForTimeout(proc, 18);
                 int exitCode = done ? proc.exitValue() : -1;
                 boolean success = done && (exitCode == 0 || out.contains("Successfully paired"));
                 android.util.Log.d(LOG_TAG, "PAIR_RESULT: success=" + success + " detail=" + out.trim());
 
                 if (success) {
-                    setPaired(context, true);
-                    setToggleEnabled(context, true);
-                    notifySuccess(context, "Successfully paired with Wireless ADB!");
+                    setPaired(appContext, true);
+                    setToggleEnabled(appContext, true);
+                    notifySuccess(appContext, "Successfully paired with Wireless ADB!");
                     if (sConnectHost != null && sConnectPort > 0) {
-                        connectAdbAsync(context, sConnectHost, sConnectPort);
+                        connectAdbAsync(appContext, sConnectHost, sConnectPort);
                     } else {
-                        startNsdDiscovery(context);
+                        startNsdDiscovery(appContext);
                     }
                 } else {
-                    notifyError(context, out.trim().isEmpty() ? "Pairing failed" : out.trim());
+                    notifyError(appContext, out.trim().isEmpty() ? "Pairing failed" : out.trim());
                 }
             } catch (Throwable t) {
                 android.util.Log.e(LOG_TAG, "Pairing error", t);
-                notifyError(context, "Pairing error: " + t.getMessage());
+                notifyError(appContext, "Pairing error: " + t.getMessage());
             } finally {
-                cancelNotification(context);
+                cancelNotification(appContext);
             }
         });
     }
 
     private static void connectAdbAsync(@NonNull Context context, String host, int port) {
-        String target = host + ":" + port;
+        final Context appContext = context.getApplicationContext();
+        final String target = host + ":" + port;
         if (sState == State.CONNECTED && target.equals(sConnectedTarget)) return;
-        State prevState = sState;
+        final State prevState = sState;
         sState = State.CONNECTING;
-        notifyStateChanged(context);
+        notifyStateChanged(appContext);
         sExecutor.execute(() -> {
             try {
+                if (!ensureAdbBinaryInstalled()) {
+                    sLastErrorReason = "android-tools (adb) not installed";
+                    sState = State.ERROR;
+                    notifyStateChanged(appContext);
+                    notifyError(appContext, "Wireless ADB: " + sLastErrorReason);
+                    return;
+                }
                 android.util.Log.d(LOG_TAG, "CONNECT_START: " + host + ":" + port);
-                String cmd = "[ -x \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" ] || (DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" update -y && DEBIAN_FRONTEND=noninteractive \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/apt-get\" install -y android-tools); unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" connect " + host + ":" + port;
+                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
+                    + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
+                    + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" connect " + host + ":" + port;
                 ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
-                pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
-                pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
-                pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
-                pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
-                pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
+                configureTermuxProcessEnv(pb);
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
                 try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
                 String out = readStream(proc.getInputStream());
-                boolean done = waitForTimeout(proc, 15);
+                boolean done = waitForTimeout(proc, 18);
                 String lowerOut = out.toLowerCase(java.util.Locale.ROOT);
                 boolean success = done && (lowerOut.contains("connected to ") || lowerOut.contains("already connected to ")) && !lowerOut.contains("failed to connect") && !lowerOut.contains("cannot connect") && !lowerOut.contains("refused");
                 android.util.Log.d(LOG_TAG, "CONNECT_RESULT: success=" + success + " detail=" + out.trim());
@@ -638,26 +771,22 @@ public final class WirelessAdbEngine {
                     sState = State.CONNECTED;
                     sLastErrorReason = "";
                     stopNsdDiscovery();
-                    cancelNotification(context);
-                    setPaired(context, true);
+                    cancelNotification(appContext);
+                    setPaired(appContext, true);
                     sConnectedTarget = target;
-                    writeTargetPort(context, target);
+                    writeTargetPort(appContext, target);
                     long now = System.currentTimeMillis();
                     if (prevState != State.CONNECTED && (now - sLastConnectedToastMs) > 10_000L) {
                         sLastConnectedToastMs = now;
-                        notifySuccess(context, "Wireless ADB: Connected (" + target + ")");
+                        notifySuccess(appContext, "Wireless ADB: Connected (" + target + ")");
                     }
-                    notifyStateChanged(context);
-                    com.termux.app.custom.StudioNativeAuthority.selfElevateAllPrivileges(context);
+                    notifyStateChanged(appContext);
+                    com.termux.app.custom.StudioNativeAuthority.selfElevateAllPrivileges(appContext);
 
                     // Auto-grant WRITE_SECURE_SETTINGS on connect
                     try {
-                        ProcessBuilder grantPb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -s " + target + " shell pm grant " + context.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
-                        grantPb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
-                        grantPb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
-                        grantPb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
-                        grantPb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
-                        grantPb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
+                        ProcessBuilder grantPb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -s " + target + " shell pm grant " + appContext.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
+                        configureTermuxProcessEnv(grantPb);
                         Process grantProc = grantPb.start();
                         try { grantProc.getOutputStream().close(); } catch (Throwable ignored) {}
                         waitForTimeout(grantProc, 10);
@@ -670,18 +799,18 @@ public final class WirelessAdbEngine {
                     else if (detail.length() > 100) detail = detail.substring(0, 100);
                     sLastErrorReason = detail;
                     sState = State.ERROR;
-                    StudioErrorLogManager.getInstance(context).record(
+                    StudioErrorLogManager.getInstance(appContext).record(
                         StudioErrorLogManager.Severity.MEDIUM, "adb", "Wireless ADB failed: " + detail);
-                    notifyStateChanged(context);
-                    notifyError(context, "Wireless ADB: Can't connect — " + detail);
+                    notifyStateChanged(appContext);
+                    notifyError(appContext, "Wireless ADB: Can't connect — " + detail);
                 }
             } catch (Throwable t) {
                 sLastErrorReason = t.getMessage() != null ? t.getMessage() : "unexpected error";
                 sState = State.ERROR;
-                notifyStateChanged(context);
-                notifyError(context, "Wireless ADB: Can't connect — " + sLastErrorReason);
+                notifyStateChanged(appContext);
+                notifyError(appContext, "Wireless ADB: Can't connect — " + sLastErrorReason);
             } finally {
-                cancelNotification(context);
+                cancelNotification(appContext);
             }
         });
     }
@@ -711,14 +840,14 @@ public final class WirelessAdbEngine {
     }
 
     private static void notifySuccess(@NonNull Context context, String msg) {
-        new Handler(Looper.getMainLooper()).post(() ->
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show());
+        Context appContext = context.getApplicationContext();
+        sMainHandler.post(() -> Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show());
     }
 
     private static void notifyError(@NonNull Context context, String msg) {
         sState = State.ERROR;
-        new Handler(Looper.getMainLooper()).post(() ->
-            Toast.makeText(context, msg, Toast.LENGTH_LONG).show());
+        Context appContext = context.getApplicationContext();
+        sMainHandler.post(() -> Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show());
     }
 
     public static void cancelNotification(@NonNull Context context) {
