@@ -75,6 +75,7 @@ public class NativeUpgradeController {
     private ImageView mIconVpn;
     private ImageView mIconServer;
     private ImageView mIconDistroUser;
+    private ImageView mIconVault;
     private View mErrorLogContainer;
     private ImageView mIconErrorLog;
     private View mIconErrorLogDot;
@@ -361,6 +362,7 @@ public class NativeUpgradeController {
         mIconVpn = mWelcomeHud.findViewById(R.id.iv_status_vpn);
         mIconServer = mWelcomeHud.findViewById(R.id.icon_status_server);
         mIconDistroUser = mWelcomeHud.findViewById(R.id.icon_welcome_distro_user);
+        mIconVault = mWelcomeHud.findViewById(R.id.icon_status_vault);
         mErrorLogContainer = mWelcomeHud.findViewById(R.id.icon_status_error_log_container);
         mIconErrorLog = mWelcomeHud.findViewById(R.id.icon_status_error_log);
         mIconErrorLogDot = mWelcomeHud.findViewById(R.id.icon_status_error_log_dot);
@@ -410,6 +412,9 @@ public class NativeUpgradeController {
                 NativeX11Launcher.launchXfceDesktop(mActivity);
                 return true;
             });
+        }
+        if (mIconVault != null) {
+            mIconVault.setOnClickListener(v -> StudioVaultActivity.launch(mActivity));
         }
         View aiTapTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
         if (aiTapTarget != null) {
@@ -936,6 +941,11 @@ public class NativeUpgradeController {
             : StudioPrefsManager.getSharedPreferences(mActivity).getString("active_distro_name", null);
         boolean distroActive = isSupportedDistroId(activeDistro);
         tintStatusIcon(mIconDistroUser, distroActive);
+        if (mIconVault != null) {
+            boolean vaultLocked = NativeSecretSafeStore.isAuthLockRequired(mActivity)
+                || NativeSecretSafeStore.isPanicSelfDestructArmed(mActivity);
+            tintStatusIcon(mIconVault, vaultLocked);
+        }
         boolean aiActivated = StudioAiConfig.isAiUiAvailable(mActivity);
         View aiVisTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
         if (aiVisTarget != null) {

@@ -12,6 +12,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
 import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -26,8 +27,10 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 import javax.crypto.Cipher;
@@ -40,24 +43,22 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Maximum-grade cryptographic store for **Native Secret Safe**.
+ * Maximum-grade cryptographic store for **Termux Studio Secret Vault** (formerly Native Secret Safe).
  * <p>
- * Security architecture (v3 defense-in-depth envelope):
+ * Security architecture (v4 defense-in-depth envelope, backwards-compatible with v2 &amp; v3):
  * <ul>
  *   <li>Master KEK: Non-exportable **AES-256-GCM** key inside Android Keystore backed by
- *       **StrongBox Hardware Security Module (HSM)** on API 28+ (gracefully falling back to
- *       Hardware TEE / TrustZone when StrongBox is unavailable).</li>
- *   <li>Envelope Encryption: A fresh 256-bit Data Encryption Key (DEK) is generated via CSPRNG
- *       on every save/rotation and wrapped by the StrongBox/TEE KEK with AES-256-GCM (128-bit tag).</li>
- *   <li>Per-Entry HKDF-SHA512 Subkeys: Every Key and Password record derives its own unique 256-bit
- *       AES key via {@code HKDF-SHA512(DEK, entrySalt || type || id)} and encrypts name, context, and
- *       secret under **AES-256-GCM** with a fresh 96-bit CSPRNG IV and 128-bit GCM AAD tag.</li>
+ *       **StrongBox Hardware Security Module (HSM)** on API 28+ (falling back to Hardware TEE).</li>
+ *   <li>Envelope Encryption: Fresh 256-bit DEK generated via CSPRNG on every save/rotation and
+ *       wrapped by the StrongBox/TEE KEK with AES-256-GCM (128-bit tag).</li>
+ *   <li>Per-Entry HKDF-SHA512 Subkeys: Every Password, PIN, Encryption Key, API Key, Script, and
+ *       Locked File derives its own unique 256-bit AES key via {@code HKDF-SHA512}.</li>
  *   <li>Whole-Safe HMAC-SHA512 Integrity Seal: Protects the entire serialized entry list against
  *       truncation, reordering, or substitution, verified in constant time on load.</li>
- *   <li>Optional Safe PIN &amp; Biometric Gate: Safe PIN is hardened with **PBKDF2-HMAC-SHA512**
- *       (310,000 iterations, 256-bit random salt) and constant-time comparison. When enabled, both
- *       opening the Safe and automatically using saved passwords/keys require PIN or Biometric auth.</li>
- *   <li>User Choice: Users can toggle encryption ON/OFF right from the Safe popup.</li>
+ *   <li>Master PIN + Biometric Gate &amp; Per-Item Custom PINs (PBKDF2-HMAC-SHA512, 310,000 iters).</li>
+ *   <li>Encrypted Backup Export/Import protected by a user-supplied backup PIN (PBKDF2 + AES-256-GCM).</li>
+ *   <li>AI Backup Passcode (recovery wake word) to remove locks via Atlas chat, and a manually-armed
+ *       Panic Wake Word for instant vault self-destruct.</li>
  * </ul>
  */
 public final class NativeSecretSafeStore {
@@ -75,6 +76,7 @@ public final class NativeSecretSafeStore {
     private static final int ENTRY_SALT_BYTES = 16; // 128-bit
     private static final int PIN_SALT_BYTES = 32; // 256-bit
     private static final int PIN_PBKDF2_ITERATIONS = 310_000;
+    private static final int BACKUP_PBKDF2_ITERATIONS = 200_000;
     private static final int PIN_HASH_BITS = 256;
 
     private static final String SAFE_FILE_NAME = "native_secret_safe.enc";
@@ -84,10 +86,65 @@ public final class NativeSecretSafeStore {
     private static final String PREF_PIN_SALT = "studio_native_safe_pin_salt_v1";
     private static final String PREF_PIN_ALGO = "studio_native_safe_pin_algo_v1";
     private static final String PREF_KEY_BACKEND = "studio_native_safe_key_backend";
+    private static final String PREF_VAULT_INITIALIZED = "studio_vault_initialized_v1";
+    private static final String PREF_VAULT_VIEW_MODE = "studio_vault_view_mode_v1";
+    private static final String PREF_VAULT_FLAG_ENABLED = "studio_vault_cli_flag_enabled_v1";
+    private static final String PREF_VAULT_FLAG_COMMANDS = "studio_vault_cli_flag_commands_v1";
+
+    // AI Backup Passcode (Recovery Wake Word)
+    private static final String PREF_AI_RECOVERY_HASH = "studio_vault_ai_recovery_hash_v1";
+    private static final String PREF_AI_RECOVERY_SALT = "studio_vault_ai_recovery_salt_v1";
+    private static final String PREF_AI_RECOVERY_ALGO = "studio_vault_ai_recovery_algo_v1";
+
+    // Panic Self-Destruct Wake Word (must be manually armed)
+    private static final String PREF_AI_PANIC_HASH = "studio_vault_ai_panic_hash_v1";
+    private static final String PREF_AI_PANIC_SALT = "studio_vault_ai_panic_salt_v1";
+    private static final String PREF_AI_PANIC_ALGO = "studio_vault_ai_panic_algo_v1";
+    private static final String PREF_AI_PANIC_ARMED = "studio_vault_ai_panic_armed_v1";
+
+    public static final String FOLDER_PASSWORDS = "Passwords";
+    public static final String FOLDER_PINS = "PINs";
+    public static final String FOLDER_KEYS = "Encryption Keys";
+    public static final String FOLDER_API_KEYS = "API Keys";
+    public static final String FOLDER_SCRIPTS = "Scripts";
+    public static final String FOLDER_FILES = "Locked Files";
+
+    public static final String DEFAULT_VAULT_FLAG_COMMANDS = "nano,vim,vi,micro,nvim,sh,bash,python3";
+
+    public static final String VIEW_MODE_GRID = "grid";
+    public static final String VIEW_MODE_LIST = "list";
+    public static final String VIEW_MODE_PREVIEW = "preview";
 
     public enum EntryType {
         KEY,
-        PASSWORD
+        PASSWORD,
+        PIN,
+        API_KEY,
+        SCRIPT,
+        FILE;
+
+        @NonNull
+        public String defaultFolder() {
+            switch (this) {
+                case PASSWORD: return FOLDER_PASSWORDS;
+                case PIN: return FOLDER_PINS;
+                case API_KEY: return FOLDER_API_KEYS;
+                case SCRIPT: return FOLDER_SCRIPTS;
+                case FILE: return FOLDER_FILES;
+                case KEY:
+                default: return FOLDER_KEYS;
+            }
+        }
+
+        @NonNull
+        public static EntryType fromString(@Nullable String raw) {
+            if (raw == null) return KEY;
+            String upper = raw.trim().toUpperCase(Locale.ROOT);
+            for (EntryType t : values()) {
+                if (t.name().equals(upper)) return t;
+            }
+            return KEY;
+        }
     }
 
     public static final class SafeEntry {
@@ -95,13 +152,36 @@ public final class NativeSecretSafeStore {
         @NonNull public final EntryType type;
         @NonNull public String name;
         @NonNull public String secretValue;
-        @NonNull public String contextKey; // sourcePath for KEY, normalized prompt/host for PASSWORD
+        @NonNull public String contextKey; // sourcePath for KEY/SCRIPT/FILE, prompt/host for PASSWORD/API_KEY
         @NonNull public String fingerprint;
         public long updatedAtMs;
+
+        // Extended Vault v4 metadata
+        @NonNull public String folder;
+        @NonNull public String filePath;
+        @NonNull public String mimeType;
+        public boolean isBinary;
+        public boolean useMasterPin;
+        @NonNull public String customPinHash;
+        @NonNull public String customPinSalt;
+        @NonNull public String customPinAlgo;
 
         public SafeEntry(@NonNull String id, @NonNull EntryType type, @NonNull String name,
                          @NonNull String secretValue, @NonNull String contextKey,
                          @NonNull String fingerprint, long updatedAtMs) {
+            this(id, type, name, secretValue, contextKey, fingerprint, updatedAtMs,
+                type.defaultFolder(),
+                defaultFilePathFor(type, name, contextKey),
+                defaultMimeFor(type),
+                false, true, "", "", "");
+        }
+
+        public SafeEntry(@NonNull String id, @NonNull EntryType type, @NonNull String name,
+                         @NonNull String secretValue, @NonNull String contextKey,
+                         @NonNull String fingerprint, long updatedAtMs,
+                         @NonNull String folder, @NonNull String filePath, @NonNull String mimeType,
+                         boolean isBinary, boolean useMasterPin,
+                         @NonNull String customPinHash, @NonNull String customPinSalt, @NonNull String customPinAlgo) {
             this.id = id;
             this.type = type;
             this.name = name;
@@ -109,6 +189,44 @@ public final class NativeSecretSafeStore {
             this.contextKey = contextKey;
             this.fingerprint = fingerprint;
             this.updatedAtMs = updatedAtMs;
+            this.folder = folder.trim().isEmpty() ? type.defaultFolder() : folder.trim();
+            this.filePath = filePath.trim().isEmpty() ? defaultFilePathFor(type, name, contextKey) : filePath.trim();
+            this.mimeType = mimeType.trim().isEmpty() ? defaultMimeFor(type) : mimeType.trim();
+            this.isBinary = isBinary;
+            this.useMasterPin = useMasterPin;
+            this.customPinHash = customPinHash;
+            this.customPinSalt = customPinSalt;
+            this.customPinAlgo = customPinAlgo;
+        }
+
+        public boolean hasCustomPin() {
+            return !useMasterPin && !customPinHash.isEmpty() && !customPinSalt.isEmpty();
+        }
+
+        @NonNull
+        public String getDisplayPath() {
+            if (!filePath.isEmpty()) return filePath;
+            return "vault://" + folder + "/" + name;
+        }
+    }
+
+    @NonNull
+    public static String defaultFilePathFor(@NonNull EntryType type, @NonNull String name, @NonNull String contextKey) {
+        if ((type == EntryType.SCRIPT || type == EntryType.FILE || type == EntryType.KEY)
+            && (contextKey.startsWith("/") || contextKey.startsWith("~/"))) {
+            return contextKey;
+        }
+        String safeName = name.trim().isEmpty() ? "untitled" : name.trim().replace(' ', '_');
+        return "vault://" + type.defaultFolder() + "/" + safeName;
+    }
+
+    @NonNull
+    private static String defaultMimeFor(@NonNull EntryType type) {
+        switch (type) {
+            case SCRIPT: return "text/x-shellscript";
+            case KEY: return "application/x-pem-file";
+            case FILE: return "application/octet-stream";
+            default: return "text/plain";
         }
     }
 
@@ -116,6 +234,136 @@ public final class NativeSecretSafeStore {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private NativeSecretSafeStore() {}
+
+    /* ------------------------------------------------------------------------------------ */
+    /* Vault Initialization, View Mode & CLI -v Flag Configuration                          */
+    /* ------------------------------------------------------------------------------------ */
+
+    public static boolean isVaultInitialized(@NonNull Context context) {
+        return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_VAULT_INITIALIZED, false)
+            || hasSafePin(context);
+    }
+
+    public static void markVaultInitialized(@NonNull Context context) {
+        setVaultInitialized(context, true);
+    }
+
+    public static void setVaultInitialized(@NonNull Context context, boolean initialized) {
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putBoolean(PREF_VAULT_INITIALIZED, initialized)
+            .apply();
+    }
+
+    @NonNull
+    public static List<String> getVaultFlagCommands(@NonNull Context context) {
+        return getVaultFlagCommandList(context);
+    }
+
+    @NonNull
+    public static byte[] decodeEntryBytes(@NonNull SafeEntry entry) {
+        if (entry.isBinary) {
+            try {
+                return Base64.decode(entry.secretValue, Base64.DEFAULT);
+            } catch (Throwable ignored) {}
+        }
+        return entry.secretValue.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @NonNull
+    public static String getViewMode(@NonNull Context context) {
+        String m = StudioPrefsManager.getSharedPreferences(context).getString(PREF_VAULT_VIEW_MODE, VIEW_MODE_GRID);
+        if (VIEW_MODE_LIST.equals(m) || VIEW_MODE_PREVIEW.equals(m)) return m;
+        return VIEW_MODE_GRID;
+    }
+
+    public static void setViewMode(@NonNull Context context, @NonNull String mode) {
+        String normalized = (VIEW_MODE_LIST.equals(mode) || VIEW_MODE_PREVIEW.equals(mode)) ? mode : VIEW_MODE_GRID;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putString(PREF_VAULT_VIEW_MODE, normalized)
+            .apply();
+    }
+
+    public static boolean isVaultFlagEnabled(@NonNull Context context) {
+        return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_VAULT_FLAG_ENABLED, true);
+    }
+
+    public static void setVaultFlagEnabled(@NonNull Context context, boolean enabled) {
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putBoolean(PREF_VAULT_FLAG_ENABLED, enabled)
+            .apply();
+        syncVaultCliStateToPrefix(context);
+    }
+
+    @NonNull
+    public static String getVaultFlagCommandsCsv(@NonNull Context context) {
+        String raw = StudioPrefsManager.getSharedPreferences(context)
+            .getString(PREF_VAULT_FLAG_COMMANDS, DEFAULT_VAULT_FLAG_COMMANDS);
+        return (raw == null || raw.trim().isEmpty()) ? DEFAULT_VAULT_FLAG_COMMANDS : raw.trim();
+    }
+
+    @NonNull
+    public static List<String> getVaultFlagCommandList(@NonNull Context context) {
+        String csv = getVaultFlagCommandsCsv(context);
+        List<String> out = new ArrayList<>();
+        for (String part : csv.split("[,\\s]+")) {
+            String clean = part.trim().replaceAll("[^A-Za-z0-9._-]", "");
+            if (!clean.isEmpty() && !out.contains(clean)) out.add(clean);
+        }
+        if (out.isEmpty()) {
+            out.addAll(Arrays.asList("nano", "vim", "vi", "sh", "bash", "python3"));
+        }
+        return out;
+    }
+
+    public static void setVaultFlagCommandsCsv(@NonNull Context context, @NonNull String csv) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : csv.split("[,\\s]+")) {
+            String clean = part.trim().replaceAll("[^A-Za-z0-9._-]", "");
+            if (!clean.isEmpty()) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(clean);
+            }
+        }
+        String finalCsv = sb.length() > 0 ? sb.toString() : DEFAULT_VAULT_FLAG_COMMANDS;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putString(PREF_VAULT_FLAG_COMMANDS, finalCsv)
+            .apply();
+        syncVaultCliStateToPrefix(context);
+    }
+
+    /** Writes live -v flag state and protected file path index to $PREFIX/tmp so shell wrappers check locally in <1ms. */
+    public static void syncVaultCliStateToPrefix(@NonNull Context context) {
+        try {
+            File tmp = StudioBridgeSupport.tmpDir();
+            if (!tmp.isDirectory()) return;
+            StringBuilder cfg = new StringBuilder();
+            cfg.append("VAULT_FLAG_ENABLED=").append(isVaultFlagEnabled(context) ? "1" : "0").append('\n');
+            cfg.append("VAULT_FLAG_CMDS='").append(getVaultFlagCommandsCsv(context).replace("'", "")).append("'\n");
+            StudioBridgeSupport.writeFile(
+                new File(tmp, ".studio_vault_flag_cfg"),
+                cfg.toString().getBytes(StandardCharsets.UTF_8),
+                0644);
+
+            // Also write list of vault-protected paths (filenames/paths only, never secrets!) for instant shell detection
+            StringBuilder paths = new StringBuilder();
+            synchronized (LOCK) {
+                for (SafeEntry e : loadAllInternal(context)) {
+                    if (e.type == EntryType.SCRIPT || e.type == EntryType.FILE) {
+                        if (!e.filePath.isEmpty() && !e.filePath.startsWith("vault://")) {
+                            paths.append(e.filePath).append('\n');
+                        }
+                        if (!e.contextKey.isEmpty() && !e.contextKey.startsWith("vault://")) {
+                            paths.append(e.contextKey).append('\n');
+                        }
+                    }
+                }
+            }
+            StudioBridgeSupport.writeFile(
+                new File(tmp, ".studio_vault_paths"),
+                paths.toString().getBytes(StandardCharsets.UTF_8),
+                0644);
+        } catch (Throwable ignored) {}
+    }
 
     /* ------------------------------------------------------------------------------------ */
     /* Encryption & PIN / Biometric Lock Configuration                                      */
@@ -137,8 +385,8 @@ public final class NativeSecretSafeStore {
     }
 
     /**
-     * Returns true when PIN or Biometric authentication is required to open the Safe
-     * or automatically use saved passwords/keys.
+     * Returns true when PIN or Biometric authentication is required to open the Vault
+     * or automatically use saved passwords/keys/scripts.
      */
     public static boolean isAuthLockRequired(@NonNull Context context) {
         return isPinLockEnabled(context) && hasSafePin(context);
@@ -157,55 +405,427 @@ public final class NativeSecretSafeStore {
 
     public static boolean setSafePin(@NonNull Context context, @NonNull String pin) {
         if (pin.length() < 4 || pin.length() > 8) return false;
-        byte[] salt = new byte[PIN_SALT_BYTES];
-        SECURE_RANDOM.nextBytes(salt);
-        char[] chars = pin.toCharArray();
-        try {
-            String[] algoOut = new String[1];
-            byte[] derived = derivePinHash(chars, salt, null, algoOut);
-            try {
-                StudioPrefsManager.getSharedPreferences(context).edit()
-                    .putString(PREF_PIN_HASH, Base64.encodeToString(derived, Base64.NO_WRAP))
-                    .putString(PREF_PIN_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
-                    .putString(PREF_PIN_ALGO, algoOut[0])
-                    .apply();
-                return true;
-            } finally {
-                Arrays.fill(derived, (byte) 0);
-            }
-        } catch (Throwable t) {
-            Logger.logStackTraceWithMessage(LOG_TAG, "Failed deriving Safe PIN hash", t);
-            return false;
-        } finally {
-            Arrays.fill(chars, '\0');
-        }
+        String[] hashOut = hashSecretPbkdf2(pin);
+        if (hashOut == null) return false;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putString(PREF_PIN_HASH, hashOut[0])
+            .putString(PREF_PIN_SALT, hashOut[1])
+            .putString(PREF_PIN_ALGO, hashOut[2])
+            .putBoolean(PREF_VAULT_INITIALIZED, true)
+            .apply();
+        return true;
     }
 
     public static boolean verifySafePin(@NonNull Context context, @NonNull String candidatePin) {
-        if (candidatePin.isEmpty()) return false;
         SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
-        String savedHashB64 = sp.getString(PREF_PIN_HASH, "");
-        String savedSaltB64 = sp.getString(PREF_PIN_SALT, "");
-        String savedAlgo = sp.getString(PREF_PIN_ALGO, "PBKDF2WithHmacSHA512");
-        if (savedHashB64 == null || savedHashB64.isEmpty() || savedSaltB64 == null || savedSaltB64.isEmpty()) {
-            return false;
-        }
-        char[] chars = candidatePin.toCharArray();
-        try {
-            byte[] expected = Base64.decode(savedHashB64, Base64.NO_WRAP);
-            byte[] salt = Base64.decode(savedSaltB64, Base64.NO_WRAP);
-            byte[] actual = derivePinHash(chars, salt, savedAlgo, new String[1]);
-            try {
-                return MessageDigest.isEqual(expected, actual);
-            } finally {
-                Arrays.fill(actual, (byte) 0);
-                Arrays.fill(expected, (byte) 0);
+        return verifySecretPbkdf2(
+            candidatePin,
+            sp.getString(PREF_PIN_HASH, ""),
+            sp.getString(PREF_PIN_SALT, ""),
+            sp.getString(PREF_PIN_ALGO, "PBKDF2WithHmacSHA512"));
+    }
+
+    /** Sets a dedicated 4-8 digit custom PIN on a specific vault entry (script/file). */
+    public static boolean setEntryCustomPin(@NonNull Context context, @NonNull String entryId, @NonNull String pin) {
+        if (pin.length() < 4 || pin.length() > 8) return false;
+        String[] hashOut = hashSecretPbkdf2(pin);
+        if (hashOut == null) return false;
+        synchronized (LOCK) {
+            List<SafeEntry> all = loadAllInternal(context);
+            for (SafeEntry e : all) {
+                if (e.id.equals(entryId)) {
+                    e.useMasterPin = false;
+                    e.customPinHash = hashOut[0];
+                    e.customPinSalt = hashOut[1];
+                    e.customPinAlgo = hashOut[2];
+                    e.updatedAtMs = System.currentTimeMillis();
+                    return saveAllInternal(context, all, isEncryptionEnabled(context));
+                }
             }
-        } catch (Throwable t) {
-            Logger.logWarn(LOG_TAG, "Safe PIN verification failed: " + t.getMessage());
-            return false;
-        } finally {
-            Arrays.fill(chars, '\0');
+        }
+        return false;
+    }
+
+    /** Switches a specific vault entry back to using the Vault Master PIN / Biometrics. */
+    public static boolean useMasterPinForEntry(@NonNull Context context, @NonNull String entryId) {
+        synchronized (LOCK) {
+            List<SafeEntry> all = loadAllInternal(context);
+            for (SafeEntry e : all) {
+                if (e.id.equals(entryId)) {
+                    e.useMasterPin = true;
+                    e.customPinHash = "";
+                    e.customPinSalt = "";
+                    e.customPinAlgo = "";
+                    e.updatedAtMs = System.currentTimeMillis();
+                    return saveAllInternal(context, all, isEncryptionEnabled(context));
+                }
+            }
+        }
+        return false;
+    }
+
+    public static boolean verifyEntryPin(@NonNull Context context, @NonNull SafeEntry entry, @NonNull String candidatePin) {
+        if (entry.hasCustomPin()) {
+            return verifySecretPbkdf2(candidatePin, entry.customPinHash, entry.customPinSalt,
+                entry.customPinAlgo.isEmpty() ? "PBKDF2WithHmacSHA512" : entry.customPinAlgo);
+        }
+        return verifySafePin(context, candidatePin);
+    }
+
+    /* ------------------------------------------------------------------------------------ */
+    /* AI Backup Passcode (Recovery Wake Word) & Manually-Armed Panic Self-Destruct         */
+    /* ------------------------------------------------------------------------------------ */
+
+    public static boolean setAiRecoveryWakeWord(@NonNull Context context, @NonNull String phrase) {
+        String clean = phrase.trim();
+        if (clean.length() < 3) return false;
+        String[] hashOut = hashSecretPbkdf2(clean);
+        if (hashOut == null) return false;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putString(PREF_AI_RECOVERY_HASH, hashOut[0])
+            .putString(PREF_AI_RECOVERY_SALT, hashOut[1])
+            .putString(PREF_AI_RECOVERY_ALGO, hashOut[2])
+            .apply();
+        return true;
+    }
+
+    public static boolean hasAiRecoveryWakeWord(@NonNull Context context) {
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+        String h = sp.getString(PREF_AI_RECOVERY_HASH, "");
+        String s = sp.getString(PREF_AI_RECOVERY_SALT, "");
+        return h != null && !h.isEmpty() && s != null && !s.isEmpty();
+    }
+
+    public static void clearAiRecoveryWakeWord(@NonNull Context context) {
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .remove(PREF_AI_RECOVERY_HASH)
+            .remove(PREF_AI_RECOVERY_SALT)
+            .remove(PREF_AI_RECOVERY_ALGO)
+            .apply();
+    }
+
+    public static boolean matchesAiRecoveryWakeWord(@NonNull Context context, @Nullable String candidate) {
+        if (candidate == null || candidate.trim().isEmpty() || !hasAiRecoveryWakeWord(context)) return false;
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+        return verifySecretPbkdf2(
+            candidate.trim(),
+            sp.getString(PREF_AI_RECOVERY_HASH, ""),
+            sp.getString(PREF_AI_RECOVERY_SALT, ""),
+            sp.getString(PREF_AI_RECOVERY_ALGO, "PBKDF2WithHmacSHA512"));
+    }
+
+    /**
+     * Executed when the user types their configured AI Backup Passcode into the Atlas chatbox:
+     * removes Vault Master PIN, biometric lock, per-item PIN locks, and App Lock PIN/password.
+     */
+    public static void executeAiRecoveryUnlock(@NonNull Context context) {
+        synchronized (LOCK) {
+            SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+            sp.edit()
+                .putBoolean(PREF_PIN_LOCK_ENABLED, false)
+                .remove(PREF_PIN_HASH)
+                .remove(PREF_PIN_SALT)
+                .remove(PREF_PIN_ALGO)
+                .putBoolean(StudioPrefsManager.KEY_STUDIO_APP_LOCK_ENABLED, false)
+                .remove(StudioPrefsManager.KEY_STUDIO_APP_LOCK_PIN_HASH)
+                .remove(StudioPrefsManager.KEY_STUDIO_APP_LOCK_PIN_SALT)
+                .putBoolean(StudioPrefsManager.KEY_STUDIO_APP_LOCK_USE_BIOMETRICS, false)
+                .putBoolean(CharcoalPreferences.KEY_BIOMETRIC_LOCK_ELEVATED, false)
+                .commit();
+
+            // Also strip custom per-entry PINs so locked scripts/files are unlocked
+            List<SafeEntry> all = loadAllInternal(context);
+            boolean modified = false;
+            for (SafeEntry e : all) {
+                if (e.hasCustomPin()) {
+                    e.useMasterPin = true;
+                    e.customPinHash = "";
+                    e.customPinSalt = "";
+                    e.customPinAlgo = "";
+                    modified = true;
+                }
+            }
+            if (modified) {
+                saveAllInternal(context, all, isEncryptionEnabled(context));
+            }
+            StudioPrefsManager.notifyConfigChanged();
+        }
+    }
+
+    public static boolean setAiPanicWakeWord(@NonNull Context context, @NonNull String phrase) {
+        String clean = phrase.trim();
+        if (clean.length() < 3) return false;
+        String[] hashOut = hashSecretPbkdf2(clean);
+        if (hashOut == null) return false;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putString(PREF_AI_PANIC_HASH, hashOut[0])
+            .putString(PREF_AI_PANIC_SALT, hashOut[1])
+            .putString(PREF_AI_PANIC_ALGO, hashOut[2])
+            .apply();
+        return true;
+    }
+
+    public static boolean hasAiPanicWakeWord(@NonNull Context context) {
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+        String h = sp.getString(PREF_AI_PANIC_HASH, "");
+        String s = sp.getString(PREF_AI_PANIC_SALT, "");
+        return h != null && !h.isEmpty() && s != null && !s.isEmpty();
+    }
+
+    public static void clearAiPanicWakeWord(@NonNull Context context) {
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .remove(PREF_AI_PANIC_HASH)
+            .remove(PREF_AI_PANIC_SALT)
+            .remove(PREF_AI_PANIC_ALGO)
+            .putBoolean(PREF_AI_PANIC_ARMED, false)
+            .apply();
+    }
+
+    public static boolean isPanicSelfDestructArmed(@NonNull Context context) {
+        return hasAiPanicWakeWord(context)
+            && StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_AI_PANIC_ARMED, false);
+    }
+
+    public static boolean setPanicSelfDestructArmed(@NonNull Context context, boolean armed) {
+        if (armed && !hasAiPanicWakeWord(context)) return false;
+        StudioPrefsManager.getSharedPreferences(context).edit()
+            .putBoolean(PREF_AI_PANIC_ARMED, armed)
+            .apply();
+        return true;
+    }
+
+    /** Returns true ONLY if Panic Self-Destruct is explicitly armed AND the phrase matches. */
+    public static boolean matchesArmedPanicWakeWord(@NonNull Context context, @Nullable String candidate) {
+        if (!isPanicSelfDestructArmed(context)) return false;
+        if (candidate == null || candidate.trim().isEmpty()) return false;
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+        return verifySecretPbkdf2(
+            candidate.trim(),
+            sp.getString(PREF_AI_PANIC_HASH, ""),
+            sp.getString(PREF_AI_PANIC_SALT, ""),
+            sp.getString(PREF_AI_PANIC_ALGO, "PBKDF2WithHmacSHA512"));
+    }
+
+    /**
+     * Permanently shreds the encrypted vault file, legacy vault entries, ephemeral temp files,
+     * PINs, and wake words when the armed Panic Wake Word is triggered.
+     */
+    public static void executePanicSelfDestruct(@NonNull Context context) {
+        synchronized (LOCK) {
+            try {
+                File safeFile = new File(context.getFilesDir(), SAFE_FILE_NAME);
+                secureShredFile(safeFile);
+                File tmpSafe = new File(context.getFilesDir(), SAFE_FILE_NAME + ".tmp");
+                secureShredFile(tmpSafe);
+
+                // Remove legacy HardwareSecretVault entries
+                for (String name : StudioPrefsManager.getVaultEntryNames(context)) {
+                    HardwareSecretVault.remove(context, name);
+                }
+
+                // Wipe ephemeral vault work files & index in $PREFIX/tmp
+                File tmp = StudioBridgeSupport.tmpDir();
+                if (tmp.isDirectory()) {
+                    File[] files = tmp.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            String n = f.getName();
+                            if (n.startsWith(".vault_work_") || ".studio_vault_paths".equals(n)) {
+                                secureShredFile(f);
+                            }
+                        }
+                    }
+                }
+
+                // Clear vault & app lock prefs + disarm panic
+                StudioPrefsManager.getSharedPreferences(context).edit()
+                    .putBoolean(PREF_PIN_LOCK_ENABLED, false)
+                    .remove(PREF_PIN_HASH)
+                    .remove(PREF_PIN_SALT)
+                    .remove(PREF_PIN_ALGO)
+                    .remove(PREF_AI_RECOVERY_HASH)
+                    .remove(PREF_AI_RECOVERY_SALT)
+                    .remove(PREF_AI_RECOVERY_ALGO)
+                    .remove(PREF_AI_PANIC_HASH)
+                    .remove(PREF_AI_PANIC_SALT)
+                    .remove(PREF_AI_PANIC_ALGO)
+                    .putBoolean(PREF_AI_PANIC_ARMED, false)
+                    .putBoolean(PREF_VAULT_INITIALIZED, false)
+                    .putBoolean(StudioPrefsManager.KEY_STUDIO_APP_LOCK_ENABLED, false)
+                    .remove(StudioPrefsManager.KEY_STUDIO_APP_LOCK_PIN_HASH)
+                    .remove(StudioPrefsManager.KEY_STUDIO_APP_LOCK_PIN_SALT)
+                    .putBoolean(StudioPrefsManager.KEY_STUDIO_APP_LOCK_USE_BIOMETRICS, false)
+                    .commit();
+
+                StudioPrefsManager.notifyConfigChanged();
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Panic self-destruct encountered error: " + t.getMessage());
+            }
+        }
+    }
+
+    private static void secureShredFile(@NonNull File file) {
+        if (!file.isFile()) return;
+        try {
+            long len = Math.min(file.length(), 1024L * 1024L);
+            if (len > 0) {
+                byte[] junk = new byte[(int) len];
+                SECURE_RANDOM.nextBytes(junk);
+                try (FileOutputStream fos = new FileOutputStream(file, false)) {
+                    fos.write(junk);
+                    fos.getFD().sync();
+                }
+            }
+        } catch (Throwable ignored) {}
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
+    }
+
+    /* ------------------------------------------------------------------------------------ */
+    /* Encrypted Backup Export & Restore (PIN-Protected Portable .tsvault File)             */
+    /* ------------------------------------------------------------------------------------ */
+
+    /**
+     * Exports the entire vault into a portable AES-256-GCM encrypted backup protected by {@code backupPin}.
+     */
+    @Nullable
+    public static byte[] exportEncryptedBackup(@NonNull Context context, @NonNull String backupPin) {
+        if (backupPin.length() < 4) return null;
+        synchronized (LOCK) {
+            byte[] key = null;
+            char[] pinChars = backupPin.toCharArray();
+            try {
+                List<SafeEntry> entries = loadAllInternal(context);
+                JSONObject payload = new JSONObject();
+                payload.put("exported_at", System.currentTimeMillis());
+                payload.put("app", "Termux Studio");
+                payload.put("count", entries.size());
+                JSONArray arr = new JSONArray();
+                for (SafeEntry e : entries) {
+                    JSONObject o = new JSONObject();
+                    o.put("id", e.id);
+                    o.put("type", e.type.name());
+                    o.put("name", e.name);
+                    o.put("secret", e.secretValue);
+                    o.put("ctx", e.contextKey);
+                    o.put("fp", e.fingerprint);
+                    o.put("ts", e.updatedAtMs);
+                    o.put("folder", e.folder);
+                    o.put("filePath", e.filePath);
+                    o.put("mime", e.mimeType);
+                    o.put("isBinary", e.isBinary);
+                    o.put("useMasterPin", e.useMasterPin);
+                    o.put("cPinHash", e.customPinHash);
+                    o.put("cPinSalt", e.customPinSalt);
+                    o.put("cPinAlgo", e.customPinAlgo);
+                    arr.put(o);
+                }
+                payload.put("entries", arr);
+
+                byte[] salt = new byte[PIN_SALT_BYTES];
+                SECURE_RANDOM.nextBytes(salt);
+                String[] algoOut = new String[1];
+                key = deriveBackupKey(pinChars, salt, null, BACKUP_PBKDF2_ITERATIONS, algoOut);
+
+                String aad = "termux-studio-vault-backup-v1|" + algoOut[0] + "|" + BACKUP_PBKDF2_ITERATIONS;
+                String blob = encryptWithKey(key, payload.toString(), aad);
+
+                JSONObject envelope = new JSONObject();
+                envelope.put("format", "termux-studio-vault-backup-v1");
+                envelope.put("kdf", algoOut[0]);
+                envelope.put("iterations", BACKUP_PBKDF2_ITERATIONS);
+                envelope.put("salt", Base64.encodeToString(salt, Base64.NO_WRAP));
+                envelope.put("cipher", "AES-256-GCM");
+                envelope.put("blob", blob);
+                return envelope.toString(2).getBytes(StandardCharsets.UTF_8);
+            } catch (Throwable t) {
+                Logger.logStackTraceWithMessage(LOG_TAG, "Failed exporting encrypted vault backup", t);
+                return null;
+            } finally {
+                Arrays.fill(pinChars, '\0');
+                if (key != null) Arrays.fill(key, (byte) 0);
+            }
+        }
+    }
+
+    /**
+     * Decrypts and restores entries from a portable {@code .tsvault} backup using {@code backupPin}.
+     * Returns number of restored entries, or {@code -1} if the PIN is incorrect or the file is invalid.
+     */
+    public static int importEncryptedBackup(@NonNull Context context, @NonNull byte[] backupBytes,
+                                            @NonNull String backupPin, boolean merge) {
+        if (backupPin.length() < 4 || backupBytes.length == 0) return -1;
+        synchronized (LOCK) {
+            byte[] key = null;
+            char[] pinChars = backupPin.toCharArray();
+            try {
+                JSONObject envelope = new JSONObject(new String(backupBytes, StandardCharsets.UTF_8));
+                if (!"termux-studio-vault-backup-v1".equals(envelope.optString("format"))) {
+                    return -1;
+                }
+                String kdf = envelope.optString("kdf", "PBKDF2WithHmacSHA256");
+                int iters = envelope.optInt("iterations", BACKUP_PBKDF2_ITERATIONS);
+                byte[] salt = Base64.decode(envelope.optString("salt", ""), Base64.NO_WRAP);
+                String blob = envelope.optString("blob", "");
+                if (salt.length == 0 || blob.isEmpty()) return -1;
+
+                key = deriveBackupKey(pinChars, salt, kdf, iters, new String[1]);
+                String aad = "termux-studio-vault-backup-v1|" + kdf + "|" + iters;
+                String jsonStr = decryptWithKey(key, blob, aad);
+                if (jsonStr == null) return -1;
+
+                JSONObject payload = new JSONObject(jsonStr);
+                JSONArray arr = payload.optJSONArray("entries");
+                if (arr == null) return 0;
+
+                List<SafeEntry> target = merge ? loadAllInternal(context) : new ArrayList<>();
+                int imported = 0;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    EntryType type = EntryType.fromString(o.optString("type", "KEY"));
+                    String id = o.optString("id", UUID.randomUUID().toString());
+                    String name = o.optString("name", "Untitled");
+                    String secret = o.optString("secret", "");
+                    String ctx = o.optString("ctx", "");
+                    String fp = o.optString("fp", sha256Short(secret));
+                    long ts = o.optLong("ts", System.currentTimeMillis());
+                    String folder = o.optString("folder", type.defaultFolder());
+                    String filePath = o.optString("filePath", defaultFilePathFor(type, name, ctx));
+                    String mime = o.optString("mime", defaultMimeFor(type));
+                    boolean isBin = o.optBoolean("isBinary", false);
+                    boolean useMaster = o.optBoolean("useMasterPin", true);
+                    String cHash = o.optString("cPinHash", "");
+                    String cSalt = o.optString("cPinSalt", "");
+                    String cAlgo = o.optString("cPinAlgo", "");
+
+                    SafeEntry restored = new SafeEntry(id, type, name, secret, ctx, fp, ts,
+                        folder, filePath, mime, isBin, useMaster, cHash, cSalt, cAlgo);
+
+                    boolean replaced = false;
+                    for (int j = 0; j < target.size(); j++) {
+                        if (target.get(j).id.equals(id)) {
+                            target.set(j, restored);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) target.add(0, restored);
+                    imported++;
+                }
+
+                if (saveAllInternal(context, target, isEncryptionEnabled(context))) {
+                    syncVaultCliStateToPrefix(context);
+                    return imported;
+                }
+                return -1;
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Failed importing encrypted vault backup: " + t.getMessage());
+                return -1;
+            } finally {
+                Arrays.fill(pinChars, '\0');
+                if (key != null) Arrays.fill(key, (byte) 0);
+            }
         }
     }
 
@@ -259,14 +879,22 @@ public final class NativeSecretSafeStore {
         }
     }
 
-    /** Forces a fresh 256-bit DEK rotation and re-encrypts every entry under v3 StrongBox/TEE envelope. */
+    /** Forces a fresh 256-bit DEK rotation and re-encrypts every entry under v4 StrongBox/TEE envelope. */
     public static boolean reEncryptAllNow(@NonNull Context context) {
         return setEncryptionEnabled(context, true);
     }
 
     /* ------------------------------------------------------------------------------------ */
-    /* Entry Queries & Mutations                                                            */
+    /* Entry Queries, Folder Listing, Path Search & Mutations                               */
     /* ------------------------------------------------------------------------------------ */
+
+    @NonNull
+    public static List<SafeEntry> listAll(@NonNull Context context) {
+        synchronized (LOCK) {
+            migrateLegacyVaultIfNeeded(context);
+            return new ArrayList<>(loadAllInternal(context));
+        }
+    }
 
     @NonNull
     public static List<SafeEntry> listByType(@NonNull Context context, @NonNull EntryType type) {
@@ -281,8 +909,105 @@ public final class NativeSecretSafeStore {
         }
     }
 
+    @NonNull
+    public static List<String> listFolders(@NonNull Context context) {
+        Set<String> folders = new LinkedHashSet<>();
+        folders.add(FOLDER_PASSWORDS);
+        folders.add(FOLDER_PINS);
+        folders.add(FOLDER_KEYS);
+        folders.add(FOLDER_API_KEYS);
+        folders.add(FOLDER_SCRIPTS);
+        folders.add(FOLDER_FILES);
+        for (SafeEntry e : listAll(context)) {
+            if (!e.folder.isEmpty()) folders.add(e.folder);
+        }
+        return new ArrayList<>(folders);
+    }
+
+    @NonNull
+    public static List<SafeEntry> listByFolder(@NonNull Context context, @NonNull String folder) {
+        List<SafeEntry> out = new ArrayList<>();
+        for (SafeEntry e : listAll(context)) {
+            if (e.folder.equalsIgnoreCase(folder)) out.add(e);
+        }
+        return out;
+    }
+
+    /**
+     * Searches across all vault entries supporting BOTH standard keyword searches (name, folder,
+     * context, MIME type) AND file-path searches (e.g. {@code /scripts/deploy.sh}, {@code ~/notes.txt},
+     * {@code vault://API Keys/...}, {@code .sh}).
+     */
+    @NonNull
+    public static List<SafeEntry> searchEntries(@NonNull Context context, @NonNull String query) {
+        String q = query.trim().toLowerCase(Locale.ROOT);
+        if (q.isEmpty()) return listAll(context);
+        boolean pathQuery = q.startsWith("/") || q.startsWith("~/") || q.startsWith("vault://") || q.contains("/");
+        String normalizedPathQuery = normalizePathForMatch(q);
+
+        List<SafeEntry> matches = new ArrayList<>();
+        for (SafeEntry e : listAll(context)) {
+            String nameL = e.name.toLowerCase(Locale.ROOT);
+            String folderL = e.folder.toLowerCase(Locale.ROOT);
+            String pathL = e.getDisplayPath().toLowerCase(Locale.ROOT);
+            String normEntryPath = normalizePathForMatch(pathL);
+            String ctxL = e.contextKey.toLowerCase(Locale.ROOT);
+            String typeL = e.type.name().toLowerCase(Locale.ROOT);
+
+            if (pathQuery) {
+                if (pathL.contains(q) || normEntryPath.contains(normalizedPathQuery)
+                    || ctxL.contains(q) || (folderL + "/" + nameL).contains(q.replace("vault://", ""))) {
+                    matches.add(e);
+                }
+            } else {
+                if (nameL.contains(q) || folderL.contains(q) || pathL.contains(q)
+                    || ctxL.contains(q) || typeL.contains(q)) {
+                    matches.add(e);
+                }
+            }
+        }
+        return matches;
+    }
+
+    @NonNull
+    private static String normalizePathForMatch(@NonNull String raw) {
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("~/")) {
+            s = TermuxConstants.TERMUX_HOME_DIR_PATH.toLowerCase(Locale.ROOT) + s.substring(1);
+        }
+        return s.replace("//", "/");
+    }
+
+    @Nullable
+    public static SafeEntry findById(@NonNull Context context, @NonNull String id) {
+        if (id.isEmpty()) return null;
+        for (SafeEntry e : listAll(context)) {
+            if (e.id.equals(id)) return e;
+        }
+        return null;
+    }
+
+    @Nullable
+    public static SafeEntry findByFilePath(@NonNull Context context, @NonNull String path) {
+        if (path.trim().isEmpty()) return null;
+        String norm = normalizePathForMatch(path);
+        String baseName = new File(path).getName().toLowerCase(Locale.ROOT);
+        SafeEntry nameFallback = null;
+        for (SafeEntry e : listAll(context)) {
+            if (e.type != EntryType.SCRIPT && e.type != EntryType.FILE) continue;
+            if (normalizePathForMatch(e.filePath).equals(norm)
+                || normalizePathForMatch(e.contextKey).equals(norm)) {
+                return e;
+            }
+            if (nameFallback == null && !baseName.isEmpty() && e.name.equalsIgnoreCase(baseName)) {
+                nameFallback = e;
+            }
+        }
+        return nameFallback;
+    }
+
     public static boolean hasAnySavedKeys(@NonNull Context context) {
-        return !listByType(context, EntryType.KEY).isEmpty();
+        return !listByType(context, EntryType.KEY).isEmpty() || !listByType(context, EntryType.API_KEY).isEmpty();
     }
 
     @Nullable
@@ -312,27 +1037,39 @@ public final class NativeSecretSafeStore {
         return null;
     }
 
-    /** Matches a saved Password entry against a live terminal prompt context or label. */
+    /** Matches a saved Password, PIN, or API Key entry against a live terminal prompt context or label. */
     @Nullable
     public static SafeEntry findPasswordForPrompt(@NonNull Context context, @NonNull String promptContext) {
         String norm = promptContext.trim().toLowerCase(Locale.ROOT);
         if (norm.isEmpty()) return null;
+        boolean wantsApi = norm.startsWith("api:") || norm.contains("api") || norm.contains("token");
+        boolean wantsPin = norm.startsWith("pin:");
         synchronized (LOCK) {
             List<SafeEntry> all = loadAllInternal(context);
-            // 1. Exact context match
+            // 1. Exact context match across eligible secret types
             for (SafeEntry e : all) {
-                if (e.type != EntryType.PASSWORD) continue;
+                if (!isAutofillSecretType(e.type, wantsApi, wantsPin)) continue;
                 String ec = e.contextKey.trim().toLowerCase(Locale.ROOT);
                 if (!ec.isEmpty() && ec.equals(norm)) return e;
             }
-            // 2. Host/user substring match (e.g. "jeethnx@192.168.0.15" inside prompt)
+            // 2. Host/user/service substring match (e.g. "jeethnx@192.168.0.15" or "openai" inside prompt)
             for (SafeEntry e : all) {
-                if (e.type != EntryType.PASSWORD) continue;
+                if (!isAutofillSecretType(e.type, wantsApi, wantsPin)) continue;
                 String ec = e.contextKey.trim().toLowerCase(Locale.ROOT);
-                if (ec.length() >= 4 && (norm.contains(ec) || ec.contains(norm))) return e;
+                String en = e.name.trim().toLowerCase(Locale.ROOT);
+                if (ec.length() >= 3 && (norm.contains(ec) || ec.contains(norm))) return e;
+                if (en.length() >= 3 && (norm.contains(en) || en.contains(norm.replaceFirst("^(pwd|api|pin|ssh|sudo):", "")))) {
+                    return e;
+                }
             }
         }
         return null;
+    }
+
+    private static boolean isAutofillSecretType(@NonNull EntryType type, boolean wantsApi, boolean wantsPin) {
+        if (wantsApi) return type == EntryType.API_KEY || type == EntryType.KEY;
+        if (wantsPin) return type == EntryType.PIN || type == EntryType.PASSWORD;
+        return type == EntryType.PASSWORD || type == EntryType.PIN || type == EntryType.API_KEY;
     }
 
     /** Inserts or updates an entry (by id or contextKey) and persists. Returns true if updated existing. */
@@ -352,7 +1089,15 @@ public final class NativeSecretSafeStore {
                         entry.secretValue,
                         entry.contextKey,
                         entry.fingerprint.isEmpty() ? sha256Short(entry.secretValue) : entry.fingerprint,
-                        System.currentTimeMillis()
+                        System.currentTimeMillis(),
+                        entry.folder.isEmpty() ? cur.folder : entry.folder,
+                        entry.filePath.isEmpty() ? cur.filePath : entry.filePath,
+                        entry.mimeType.isEmpty() ? cur.mimeType : entry.mimeType,
+                        entry.isBinary,
+                        entry.useMasterPin,
+                        entry.customPinHash.isEmpty() && !entry.useMasterPin ? cur.customPinHash : entry.customPinHash,
+                        entry.customPinSalt.isEmpty() && !entry.useMasterPin ? cur.customPinSalt : entry.customPinSalt,
+                        entry.customPinAlgo.isEmpty() && !entry.useMasterPin ? cur.customPinAlgo : entry.customPinAlgo
                     ));
                     updatedExisting = true;
                     break;
@@ -366,10 +1111,19 @@ public final class NativeSecretSafeStore {
                     entry.secretValue,
                     entry.contextKey,
                     entry.fingerprint.isEmpty() ? sha256Short(entry.secretValue) : entry.fingerprint,
-                    System.currentTimeMillis()
+                    System.currentTimeMillis(),
+                    entry.folder,
+                    entry.filePath,
+                    entry.mimeType,
+                    entry.isBinary,
+                    entry.useMasterPin,
+                    entry.customPinHash,
+                    entry.customPinSalt,
+                    entry.customPinAlgo
                 ));
             }
             saveAllInternal(context, all, isEncryptionEnabled(context));
+            syncVaultCliStateToPrefix(context);
             return updatedExisting;
         }
     }
@@ -386,6 +1140,7 @@ public final class NativeSecretSafeStore {
             }
             if (removed) {
                 saveAllInternal(context, all, isEncryptionEnabled(context));
+                syncVaultCliStateToPrefix(context);
             }
             return removed;
         }
@@ -407,7 +1162,7 @@ public final class NativeSecretSafeStore {
     }
 
     /* ------------------------------------------------------------------------------------ */
-    /* Internal v3 Cryptographic Storage (with transparent v2 read migration)               */
+    /* Internal v3/v4 Cryptographic Storage (with transparent v2/v3 read migration)         */
     /* ------------------------------------------------------------------------------------ */
 
     private static volatile boolean sLegacyMigrated = false;
@@ -429,9 +1184,12 @@ public final class NativeSecretSafeStore {
                 if (already) continue;
                 String val = HardwareSecretVault.get(context, name);
                 if (val != null && !val.isEmpty()) {
+                    EntryType t = name.toUpperCase(Locale.ROOT).contains("API")
+                        || name.toUpperCase(Locale.ROOT).contains("TOKEN")
+                        ? EntryType.API_KEY : EntryType.KEY;
                     existing.add(new SafeEntry(
                         UUID.randomUUID().toString(),
-                        EntryType.KEY,
+                        t,
                         name,
                         val,
                         ctxKey,
@@ -472,7 +1230,7 @@ public final class NativeSecretSafeStore {
                 JSONArray arr = root.optJSONArray("entries");
                 if (arr == null) return list;
 
-                // Verify whole-safe HMAC-SHA512 integrity seal for v3 encrypted envelopes
+                // Verify whole-safe HMAC-SHA512 integrity seal for v3+ encrypted envelopes
                 if (encrypted && version >= 3) {
                     String savedMac = root.optString("integrity_mac", "");
                     String expectedMac = computeEnvelopeMac(dek, version, arr.toString());
@@ -488,14 +1246,22 @@ public final class NativeSecretSafeStore {
                     JSONObject obj = arr.optJSONObject(i);
                     if (obj == null) continue;
                     String id = obj.optString("id", UUID.randomUUID().toString());
-                    EntryType type = "PASSWORD".equalsIgnoreCase(obj.optString("type"))
-                        ? EntryType.PASSWORD : EntryType.KEY;
+                    EntryType type = EntryType.fromString(obj.optString("type", "KEY"));
                     long ts = obj.optLong("ts", 0L);
 
                     String name;
                     String secret;
                     String ctx;
                     String fp;
+                    String folder = type.defaultFolder();
+                    String filePath = "";
+                    String mime = defaultMimeFor(type);
+                    boolean isBinary = false;
+                    boolean useMasterPin = true;
+                    String cHash = "";
+                    String cSalt = "";
+                    String cAlgo = "";
+
                     if (encrypted) {
                         if (version >= 3) {
                             String entrySalt = obj.optString("salt", "");
@@ -509,11 +1275,18 @@ public final class NativeSecretSafeStore {
                                 secret = payload.optString("secret", "");
                                 ctx = payload.optString("ctx", "");
                                 fp = payload.optString("fp", sha256Short(secret));
+                                folder = payload.optString("folder", type.defaultFolder());
+                                filePath = payload.optString("filePath", "");
+                                mime = payload.optString("mime", defaultMimeFor(type));
+                                isBinary = payload.optBoolean("isBinary", false);
+                                useMasterPin = payload.optBoolean("useMasterPin", true);
+                                cHash = payload.optString("cPinHash", "");
+                                cSalt = payload.optString("cPinSalt", "");
+                                cAlgo = payload.optString("cPinAlgo", "");
                             } finally {
                                 Arrays.fill(entryKey, (byte) 0);
                             }
                         } else {
-                            // Backwards-compatible v2 read
                             ctx = obj.optString("ctx", "");
                             fp = obj.optString("fp", "");
                             String aad = type.name() + "|" + id + "|" + ctx;
@@ -528,8 +1301,17 @@ public final class NativeSecretSafeStore {
                         secret = obj.optString("secret", "");
                         ctx = obj.optString("ctx", "");
                         fp = obj.optString("fp", sha256Short(secret));
+                        folder = obj.optString("folder", type.defaultFolder());
+                        filePath = obj.optString("filePath", "");
+                        mime = obj.optString("mime", defaultMimeFor(type));
+                        isBinary = obj.optBoolean("isBinary", false);
+                        useMasterPin = obj.optBoolean("useMasterPin", true);
+                        cHash = obj.optString("cPinHash", "");
+                        cSalt = obj.optString("cPinSalt", "");
+                        cAlgo = obj.optString("cPinAlgo", "");
                     }
-                    list.add(new SafeEntry(id, type, name, secret, ctx, fp, ts));
+                    list.add(new SafeEntry(id, type, name, secret, ctx, fp, ts,
+                        folder, filePath, mime, isBinary, useMasterPin, cHash, cSalt, cAlgo));
                 }
             } finally {
                 if (dek != null) Arrays.fill(dek, (byte) 0);
@@ -575,6 +1357,14 @@ public final class NativeSecretSafeStore {
                         payload.put("secret", e.secretValue);
                         payload.put("ctx", e.contextKey);
                         payload.put("fp", e.fingerprint);
+                        payload.put("folder", e.folder);
+                        payload.put("filePath", e.filePath);
+                        payload.put("mime", e.mimeType);
+                        payload.put("isBinary", e.isBinary);
+                        payload.put("useMasterPin", e.useMasterPin);
+                        payload.put("cPinHash", e.customPinHash);
+                        payload.put("cPinSalt", e.customPinSalt);
+                        payload.put("cPinAlgo", e.customPinAlgo);
                         String aad = "v3|" + e.type.name() + "|" + e.id + "|" + e.updatedAtMs + "|" + entrySalt;
                         obj.put("blob", encryptWithKey(entryKey, payload.toString(), aad));
                     } finally {
@@ -585,6 +1375,14 @@ public final class NativeSecretSafeStore {
                     obj.put("secret", e.secretValue);
                     obj.put("ctx", e.contextKey);
                     obj.put("fp", e.fingerprint);
+                    obj.put("folder", e.folder);
+                    obj.put("filePath", e.filePath);
+                    obj.put("mime", e.mimeType);
+                    obj.put("isBinary", e.isBinary);
+                    obj.put("useMasterPin", e.useMasterPin);
+                    obj.put("cPinHash", e.customPinHash);
+                    obj.put("cPinSalt", e.customPinSalt);
+                    obj.put("cPinAlgo", e.customPinAlgo);
                 }
                 arr.put(obj);
             }
@@ -619,9 +1417,66 @@ public final class NativeSecretSafeStore {
         }
     }
 
+    @Nullable
+    private static String[] hashSecretPbkdf2(@NonNull String secret) {
+        byte[] salt = new byte[PIN_SALT_BYTES];
+        SECURE_RANDOM.nextBytes(salt);
+        char[] chars = secret.toCharArray();
+        try {
+            String[] algoOut = new String[1];
+            byte[] derived = derivePinHash(chars, salt, null, algoOut);
+            try {
+                return new String[] {
+                    Base64.encodeToString(derived, Base64.NO_WRAP),
+                    Base64.encodeToString(salt, Base64.NO_WRAP),
+                    algoOut[0]
+                };
+            } finally {
+                Arrays.fill(derived, (byte) 0);
+            }
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "Failed deriving PBKDF2 hash", t);
+            return null;
+        } finally {
+            Arrays.fill(chars, '\0');
+        }
+    }
+
+    private static boolean verifySecretPbkdf2(@NonNull String candidate, @Nullable String savedHashB64,
+                                              @Nullable String savedSaltB64, @Nullable String savedAlgo) {
+        if (candidate.isEmpty() || savedHashB64 == null || savedHashB64.isEmpty()
+            || savedSaltB64 == null || savedSaltB64.isEmpty()) {
+            return false;
+        }
+        char[] chars = candidate.toCharArray();
+        try {
+            byte[] expected = Base64.decode(savedHashB64, Base64.NO_WRAP);
+            byte[] salt = Base64.decode(savedSaltB64, Base64.NO_WRAP);
+            byte[] actual = derivePinHash(chars, salt, savedAlgo, new String[1]);
+            try {
+                return MessageDigest.isEqual(expected, actual);
+            } finally {
+                Arrays.fill(actual, (byte) 0);
+                Arrays.fill(expected, (byte) 0);
+            }
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "PBKDF2 verification failed: " + t.getMessage());
+            return false;
+        } finally {
+            Arrays.fill(chars, '\0');
+        }
+    }
+
     @NonNull
     private static byte[] derivePinHash(@NonNull char[] pin, @NonNull byte[] salt,
                                         @Nullable String preferredAlgo, @NonNull String[] algoUsedOut) throws Exception {
+        return deriveBackupKey(pin, salt, preferredAlgo, PIN_PBKDF2_ITERATIONS, algoUsedOut);
+    }
+
+    @NonNull
+    private static byte[] deriveBackupKey(@NonNull char[] pin, @NonNull byte[] salt,
+                                          @Nullable String preferredAlgo, int iterations,
+                                          @NonNull String[] algoUsedOut) throws Exception {
         String[] candidates = preferredAlgo != null
             ? new String[] { preferredAlgo, "PBKDF2WithHmacSHA512", "PBKDF2WithHmacSHA256" }
             : new String[] { "PBKDF2WithHmacSHA512", "PBKDF2WithHmacSHA256" };
@@ -629,7 +1484,7 @@ public final class NativeSecretSafeStore {
         for (String algo : candidates) {
             try {
                 SecretKeyFactory skf = SecretKeyFactory.getInstance(algo);
-                PBEKeySpec spec = new PBEKeySpec(pin, salt, PIN_PBKDF2_ITERATIONS, PIN_HASH_BITS);
+                PBEKeySpec spec = new PBEKeySpec(pin, salt, iterations, PIN_HASH_BITS);
                 try {
                     byte[] out = skf.generateSecret(spec).getEncoded();
                     algoUsedOut[0] = algo;
@@ -752,7 +1607,6 @@ public final class NativeSecretSafeStore {
             }
         }
 
-        // Try StrongBox Hardware Security Module first (API 28+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
@@ -772,7 +1626,6 @@ public final class NativeSecretSafeStore {
             }
         }
 
-        // Hardware TEE / TrustZone AES-256-GCM fallback
         KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
         gen.init(new KeyGenParameterSpec.Builder(KEY_ALIAS_TEE,
             KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)

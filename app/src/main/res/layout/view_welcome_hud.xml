@@ -120,6 +120,20 @@
             android:scaleType="fitCenter"
             android:src="@drawable/ic_distro_user" />
 
+        <ImageView
+            android:id="@+id/icon_status_vault"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:layout_marginEnd="4dp"
+            android:layout_gravity="center_vertical"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:contentDescription="Secret Vault"
+            android:focusable="false"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_status_vault" />
+
         <FrameLayout
             android:id="@+id/icon_status_error_log_container"
             android:layout_width="30dp"

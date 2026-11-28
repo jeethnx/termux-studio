@@ -135,6 +135,9 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.termux_api, new File(binDir, ".termux-api.bash"));
             writePortableFromRaw(context, R.raw.rish, new File(binDir, ".rish.bash"));
             writePortableFromRaw(context, R.raw.saf_bridge, new File(binDir, ".saf-bridge.bash"));
+            writePortableFromRaw(context, R.raw.studio_vault_cli, new File(binDir, "studio-vault-cli"));
+            writePortableFromRaw(context, R.raw.studio_renew, new File(binDir, "renew"));
+            writePortableFromRaw(context, R.raw.studio_vault_flag, new File(binDir, ".studio_vault_flag.sh"));
             writeExec(new File(binDir, "termux-api"), buildPortableTermuxApiEntrypoint());
             writeExec(new File(binDir, "rish"), buildPortableRishEntrypoint());
             writeExec(new File(binDir, "saf-bridge"), buildPortableSafBridgeEntrypoint());
@@ -204,6 +207,9 @@ public final class StudioEnvironmentBridge {
             File envScript = new File(profileD, "studio_native_env.sh");
             String script = buildDistroNativeEnvScript(distro);
             StudioBridgeSupport.writeFile(envScript, script.getBytes(StandardCharsets.UTF_8), 0644);
+
+            // Set /etc/hostname to the distro environment name (e.g. debian, ubuntu, alpine) instead of localhost
+            StudioBridgeSupport.writeFile(new File(etcDir, "hostname"), (distro + "\n").getBytes(StandardCharsets.UTF_8), 0644);
 
             // Ensure interactive non-login bash shells (Debian/Ubuntu) and POSIX login shells (Alpine) load it
             ensureSourced(new File(etcDir, "bash.bashrc"), "/etc/profile.d/studio_native_env.sh");
@@ -302,6 +308,7 @@ public final class StudioEnvironmentBridge {
         return "# Termux Studio Native Cross-Environment Integration (" + distro + ")\n"
             + "# Auto-managed by " + TermuxConstants.TERMUX_PACKAGE_NAME + " StudioEnvironmentBridge\n"
             + "export STUDIO_ENV='" + distro + "'\n"
+            + "export HOSTNAME='" + distro + "'\n"
             + "export TMPDIR='/tmp'\n"
             + "export DISPLAY=\"${DISPLAY:-:0}\"\n"
             + "export PULSE_SERVER=\"${PULSE_SERVER:-127.0.0.1}\"\n"
@@ -313,9 +320,10 @@ public final class StudioEnvironmentBridge {
             + "fi\n"
             + "# Live Protective Proxy env sync from shared /tmp\n"
             + "[ -r /tmp/.studio_proxy_env ] && . /tmp/.studio_proxy_env\n"
-            + "# Interactive shell hooks: OSC 133 markers + Command Auto-Correct\n"
+            + "# Interactive shell hooks: user@" + distro + " prompt + OSC 133 markers + Vault -v + Command Auto-Correct\n"
             + "case \"$-\" in *i*)\n"
             + "  if [ -n \"$BASH_VERSION\" ]; then\n"
+            + "    [ -r /opt/termux-studio/bin/.studio_vault_flag.sh ] && . /opt/termux-studio/bin/.studio_vault_flag.sh\n"
             + "    if [ -z \"$_STUDIO_DISTRO_OSC_INIT\" ]; then\n"
             + "      _STUDIO_DISTRO_OSC_INIT=1\n"
             + "      _studio_in_cmd=0\n"
@@ -332,10 +340,7 @@ public final class StudioEnvironmentBridge {
             + "          printf '\\033]133;D;%d\\007' \"$rc\"\n"
             + "          _studio_in_cmd=0\n"
             + "        fi\n"
-            + "        case \"$PS1\" in\n"
-            + "          *'133;B'*) ;;\n"
-            + "          *) PS1=\"\\[\\033]133;A\\007\\]${PS1}\\[\\033]133;B\\007\\]\" ;;\n"
-            + "        esac\n"
+            + "        PS1=\"\\[\\033]133;A\\007\\]\\u@" + distro + ":\\w\\$ \\[\\033]133;B\\007\\]\"\n"
             + "      }\n"
             + "      trap '_studio_preexec' DEBUG\n"
             + "      case \"$PROMPT_COMMAND\" in\n"
@@ -367,11 +372,11 @@ public final class StudioEnvironmentBridge {
             + "      }\n"
             + "    fi\n"
             + "  else\n"
-            + "    # POSIX sh / Alpine ash OSC 133;A/B prompt wrapping\n"
-            + "    case \"$PS1\" in\n"
-            + "      *'133;B'*) ;;\n"
-            + "      *) PS1=$(printf '\\033]133;A\\007%s\\033]133;B\\007' \"${PS1:-$ }\") ;;\n"
-            + "    esac\n"
+            + "    # POSIX sh / Alpine ash: user@" + distro + " prompt + OSC 133;A/B wrapping\n"
+            + "    _studio_u=$(id -un 2>/dev/null || echo \"${USER:-root}\")\n"
+            + "    _studio_sig='$'\n"
+            + "    [ \"$(id -u 2>/dev/null)\" = \"0\" ] && _studio_sig='#'\n"
+            + "    PS1=$(printf '\\033]133;A\\007%s@" + distro + ":\\w%s \\033]133;B\\007' \"$_studio_u\" \"$_studio_sig\")\n"
             + "  fi\n"
             + ";; esac\n";
     }

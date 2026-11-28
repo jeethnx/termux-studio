@@ -504,9 +504,22 @@ public class SettingsActivity extends AppCompatActivity {
                 vaultPreference.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
-                        com.termux.app.custom.NativeSecretSafeDialog.show(activity);
-                        vaultPreference.setSummary(com.termux.app.custom.NativeSecretSafeStore.getEncryptionTierLabel(context));
+                        com.termux.app.custom.StudioVaultActivity.launch(activity);
                     }
+                    return true;
+                });
+            }
+
+            SwitchPreferenceCompat renewPref = findPreference(com.termux.app.custom.StudioRenewProtocol.KEY_RENEW_PROTOCOL_ENABLED);
+            if (renewPref != null) {
+                renewPref.setChecked(com.termux.app.custom.StudioRenewProtocol.isEnabled(context));
+                renewPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                    boolean enabled = Boolean.TRUE.equals(newValue);
+                    com.termux.app.custom.StudioRenewProtocol.setEnabled(context, enabled);
+                    Toast.makeText(context,
+                        enabled ? "Renew Protocol enabled (use 'renew <target>' in terminal)"
+                                : "Renew Protocol disabled",
+                        Toast.LENGTH_SHORT).show();
                     return true;
                 });
             }

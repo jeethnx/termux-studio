@@ -1117,11 +1117,55 @@ public final class StudioAiPanelController {
     /* Prompt Dispatch & Streaming Responses                                                */
     /* ------------------------------------------------------------------------------------ */
 
+    private boolean handleVaultWakeWordIfMatched(@NonNull String prompt, boolean fromHud) {
+        // 1. Check manually-armed Panic Self-Destruct wake word FIRST (never send to LLM or save to history)
+        if (NativeSecretSafeStore.matchesArmedPanicWakeWord(mActivity, prompt)) {
+            NativeSecretSafeStore.executePanicSelfDestruct(mActivity);
+            mHistory.clear();
+            String msg = "Secret Vault self-destruct executed. All encrypted vault items, keys, PINs, and locks have been permanently shredded.";
+            if (fromHud) {
+                mLastHudResponse = msg;
+                mHudStage = HudStage.OUTPUT;
+                updateHudStageViews();
+                if (mHudOutputText != null) mHudOutputText.setText(msg);
+                clampHudOutputMaxHeight();
+            } else {
+                mHistory.add(new StudioLlamaBackend.ChatMessage("assistant", msg));
+                renderChatHistory();
+                scrollChatToBottom();
+            }
+            Toast.makeText(mActivity, "Vault self-destruct completed", Toast.LENGTH_LONG).show();
+            return true;
+        }
+
+        // 2. Check AI Backup Passcode (Recovery wake word): strips Vault PIN, biometric lock & App Lock
+        if (NativeSecretSafeStore.matchesAiRecoveryWakeWord(mActivity, prompt)) {
+            NativeSecretSafeStore.executeAiRecoveryUnlock(mActivity);
+            String msg = "Recovery accepted: Vault Master PIN, biometric lock, per-file PINs, and App Lock have been removed.";
+            if (fromHud) {
+                mLastHudResponse = msg;
+                mHudStage = HudStage.OUTPUT;
+                updateHudStageViews();
+                if (mHudOutputText != null) mHudOutputText.setText(msg);
+                clampHudOutputMaxHeight();
+            } else {
+                mHistory.add(new StudioLlamaBackend.ChatMessage("assistant", msg));
+                renderChatHistory();
+                scrollChatToBottom();
+            }
+            Toast.makeText(mActivity, "Vault PIN & biometric locks removed", Toast.LENGTH_LONG).show();
+            return true;
+        }
+        return false;
+    }
+
     private void submitPromptFromChat() {
         if (mRequestInFlight || mChatInput == null) return;
         String prompt = mChatInput.getText() != null ? mChatInput.getText().toString().trim() : "";
         if (prompt.isEmpty()) return;
         mChatInput.setText("");
+
+        if (handleVaultWakeWordIfMatched(prompt, false)) return;
 
         mRequestInFlight = true;
         List<StudioLlamaBackend.ChatMessage> priorHistory = new ArrayList<>(mHistory);
@@ -1280,6 +1324,7 @@ public final class StudioAiPanelController {
     private void submitPromptFromHud(@NonNull String prompt) {
         if (mRequestInFlight) return;
         hideKeyboard();
+        if (handleVaultWakeWordIfMatched(prompt, true)) return;
         mRequestInFlight = true;
         mLastHudResponse = null;
         mHudStage = HudStage.LOADING;

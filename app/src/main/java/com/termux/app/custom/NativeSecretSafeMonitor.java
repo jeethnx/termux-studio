@@ -28,16 +28,18 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Live monitor for **Native Secret Safe**:
+ * Live terminal monitor for **Termux Studio Secret Vault**:
  * <ul>
- *   <li>Watches {@code ~/.ssh} and terminal output for newly generated or regenerated keys, prompting
- *       the user to name new keys and automatically updating existing ones with a Toast.</li>
- *   <li>Detects terminal password prompts ({@code password:}, {@code passphrase}, {@code [sudo] password},
- *       {@code user@host's password:}, {@code passwd}, etc.).</li>
- *   <li>Automatically pastes matching saved passwords into the active terminal with a confirmation Toast
- *       (protected against retry loops).</li>
- *   <li>Captures finalized manual password input in volatile memory, verifies success, auto-updates
- *       existing saved passwords (with Toast), or prompts to name &amp; save new passwords.</li>
+ *   <li>Watches {@code ~/.ssh} and terminal output for newly issued encryption keys ({@code ssh-keygen},
+ *       PEM blocks, {@code age-keygen}) and API keys ({@code sk-...}, {@code ghp_...}, {@code hf_...},
+ *       {@code AIza...}, {@code AKIA...}), prompting to save them into the Vault.</li>
+ *   <li>Detects terminal password, PIN, passphrase, and API key prompts and opens the improved
+ *       Vault Auto-Fill popup (auto-fill matched secret, pick from Vault, or type manually — gated
+ *       by Biometrics / Master PIN / Custom File PIN when locked).</li>
+ *   <li>Detects when an encryption key or API key is needed ({@code Permission denied (publickey)},
+ *       missing {@code *_API_KEY}/{@code *_TOKEN}) and offers instant Vault injection.</li>
+ *   <li>Captures finalized manual password/PIN/API-key inputs in volatile memory, verifies success,
+ *       auto-updates existing secrets, or prompts to name &amp; save new ones.</li>
  * </ul>
  */
 public final class NativeSecretSafeMonitor implements TerminalSession.InputObserver {
@@ -47,13 +49,22 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
     private static final Pattern PROMPT_SSH_USER_HOST = Pattern.compile("([A-Za-z0-9._-]+@[A-Za-z0-9._:-]+)'s\\s+password\\s*:", Pattern.CASE_INSENSITIVE);
     private static final Pattern PROMPT_KEY_PASSPHRASE = Pattern.compile("Enter passphrase for key\\s+['\"]?([^'\"]+)['\"]?\\s*:", Pattern.CASE_INSENSITIVE);
     private static final Pattern PROMPT_SUDO = Pattern.compile("\\[sudo\\]\\s+password\\s+for\\s+([A-Za-z0-9._-]+)\\s*:", Pattern.CASE_INSENSITIVE);
-    private static final Pattern PROMPT_GENERIC_PASSWORD = Pattern.compile("(?:^|\\s)(?:new\\s+|current\\s+|enter\\s+|retype\\s+new\\s+|unix\\s+)?(?:password|passphrase|pin)\\s*(?:for\\s+([^:]+))?\\s*:\\s*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PROMPT_API_KEY = Pattern.compile("(?:enter\\s+|paste\\s+|your\\s+)?([A-Za-z0-9_ -]{0,24}(?:api[_ ]?key|access[_ ]?token|bearer\\s+token|secret\\s+key))\\s*:\\s*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PROMPT_PIN = Pattern.compile("(?:^|\\s)(?:enter\\s+|verify\\s+|your\\s+)?pin(?:\\s+code)?(?:\\s+for\\s+([^:]+))?\\s*:\\s*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PROMPT_GENERIC_PASSWORD = Pattern.compile("(?:^|\\s)(?:new\\s+|current\\s+|enter\\s+|retype\\s+new\\s+|unix\\s+)?(?:password|passphrase)\\s*(?:for\\s+([^:]+))?\\s*:\\s*$", Pattern.CASE_INSENSITIVE);
+
     private static final Pattern KEY_SAVED_LINE = Pattern.compile("Your identification has been saved in\\s+(\\S+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ISSUED_AGE_KEY = Pattern.compile("(AGE-SECRET-KEY-1[0-9A-Z]{40,})");
+    private static final Pattern ISSUED_API_KEY = Pattern.compile("\\b((?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})|(?:ghp_[A-Za-z0-9]{30,})|(?:github_pat_[A-Za-z0-9_]{30,})|(?:hf_[A-Za-z0-9]{25,})|(?:AIza[0-9A-Za-z_-]{30,})|(?:AKIA[0-9A-Z]{16}))\\b");
+
+    private static final Pattern NEED_SSH_KEY = Pattern.compile("Permission denied \\(publickey|no such identity|Could not open a connection to your authentication agent", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NEED_API_KEY = Pattern.compile("(?:missing|unset|invalid|required|please set)\\s+([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET))|([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN))\\s+(?:is not set|not found|required|missing)", Pattern.CASE_INSENSITIVE);
 
     private static final String[] REJECT_MARKERS = new String[] {
         "permission denied", "sorry, try again", "authentication failed",
         "incorrect password", "bad decrypt", "invalid password",
-        "wrong password", "su: authentication failure", "load key"
+        "wrong password", "su: authentication failure", "load key",
+        "invalid api key", "incorrect pin"
     };
 
     private static volatile NativeSecretSafeMonitor sInstance;
@@ -62,18 +73,18 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
     private WeakReference<Activity> mActivityRef = new WeakReference<>(null);
     @Nullable private FileObserver mSshObserver;
 
-    // Known ~/.ssh key fingerprints so already-existing files do not spam prompts on startup
     private final Map<String, String> mKnownKeyFingerprints = new HashMap<>();
     private final Set<String> mPromptedFingerprints = new HashSet<>();
 
-    // Transient password prompt & capture state (cleared immediately after Enter/cancel)
     private final Object mInputLock = new Object();
     @Nullable private String mActivePromptContext = null;
     @Nullable private String mActivePromptLabel = null;
+    @NonNull private NativeSecretSafeStore.EntryType mActivePromptType = NativeSecretSafeStore.EntryType.PASSWORD;
     @Nullable private String mActivePromptSessionHandle = null;
     private final StringBuilder mPasswordBuffer = new StringBuilder();
     private volatile boolean mSuppressOwnAutoPaste = false;
-    private final Map<String, Long> mLastAutoPasteMs = new HashMap<>();
+    private volatile boolean mPopupInFlight = false;
+    private final Map<String, Long> mLastPromptCooldownMs = new HashMap<>();
 
     private NativeSecretSafeMonitor() {}
 
@@ -85,6 +96,11 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
             }
         }
         return sInstance;
+    }
+
+    @Nullable
+    public Activity getAttachedActivity() {
+        return mActivityRef.get();
     }
 
     public void attach(@NonNull Activity activity) {
@@ -151,10 +167,10 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
         TerminalEmulator emu = session.getEmulator();
         if (emu == null || emu.getScreen() == null) return;
 
-        String tail = extractTailLines(emu, 6);
+        String tail = extractTailLines(emu, 8);
         if (tail.isEmpty()) return;
 
-        // 1. Detect completed key generation lines (e.g. ssh-keygen)
+        // 1. Detect newly issued encryption keys (ssh-keygen file or inline age-keygen)
         Matcher km = KEY_SAVED_LINE.matcher(tail);
         if (km.find()) {
             String keyPath = km.group(1);
@@ -167,83 +183,190 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
             }
         }
 
-        // 2. Detect active password prompt on the last non-empty line
-        String lastLine = getLastNonEmptyLine(tail);
-        PromptMatch prompt = matchPasswordPrompt(lastLine);
-        if (prompt == null) {
-            // If prompt disappeared and we were not mid-typing, clear active prompt
-            return;
+        Matcher ageMatcher = ISSUED_AGE_KEY.matcher(tail);
+        if (ageMatcher.find()) {
+            String ageSecret = ageMatcher.group(1);
+            if (ageSecret != null) {
+                String fp = NativeSecretSafeStore.sha256Short(ageSecret);
+                if (mPromptedFingerprints.add("age:" + fp)) {
+                    NativeSecretSafeDialog.promptNameAndSave(
+                        activity, NativeSecretSafeStore.EntryType.KEY,
+                        "age Private Key", "age-keygen", ageSecret, fp);
+                }
+            }
         }
+
+        // 2. Detect newly issued / printed API keys in terminal output
+        Matcher apiMatcher = ISSUED_API_KEY.matcher(tail);
+        if (apiMatcher.find()) {
+            String token = apiMatcher.group(1);
+            if (token != null) {
+                String fp = NativeSecretSafeStore.sha256Short(token);
+                if (mPromptedFingerprints.add("api:" + fp)) {
+                    String provider = guessApiProvider(token);
+                    NativeSecretSafeDialog.promptNameAndSave(
+                        activity, NativeSecretSafeStore.EntryType.API_KEY,
+                        provider + " API Key", "api:" + provider.toLowerCase(Locale.ROOT), token, fp);
+                }
+            }
+        }
+
+        // 3. Detect when an encryption key or API key is NEEDED
+        detectKeyOrTokenNeeded(activity, session, tail);
+
+        // 4. Detect active password / PIN / passphrase / API key prompt on last non-empty line
+        String lastLine = getLastNonEmptyLine(tail);
+        PromptMatch prompt = matchSecretPrompt(lastLine);
+        if (prompt == null) return;
 
         synchronized (mInputLock) {
             boolean isNewPrompt = !prompt.contextKey.equals(mActivePromptContext)
                 || !session.mHandle.equals(mActivePromptSessionHandle);
             mActivePromptContext = prompt.contextKey;
             mActivePromptLabel = prompt.defaultLabel;
+            mActivePromptType = prompt.entryType;
             mActivePromptSessionHandle = session.mHandle;
             if (isNewPrompt) {
                 mPasswordBuffer.setLength(0);
             }
         }
 
-        // 3. Auto-paste saved password if available and not in cooldown (skip "new password" prompts!)
         String lowerLine = lastLine.toLowerCase(Locale.ROOT);
-        boolean isChangingPassword = lowerLine.contains("new password") || lowerLine.contains("retype");
-        if (!isChangingPassword) {
-            tryAutoPastePassword(activity, session, prompt.contextKey);
+        boolean isCreatingNew = lowerLine.contains("new password")
+            || lowerLine.contains("retype")
+            || lowerLine.contains("confirm");
+        if (!isCreatingNew) {
+            offerVaultAutoFill(activity, session, prompt);
         }
     }
 
-    private volatile boolean mAuthPromptInFlight = false;
-
-    private void tryAutoPastePassword(@NonNull Activity activity,
-                                      @NonNull TerminalSession session,
-                                      @NonNull String promptContext) {
-        if (mAuthPromptInFlight) return;
+    private void detectKeyOrTokenNeeded(@NonNull Activity activity,
+                                        @NonNull TerminalSession session,
+                                        @NonNull String tail) {
+        if (mPopupInFlight) return;
         long now = System.currentTimeMillis();
-        Long last = mLastAutoPasteMs.get(promptContext);
+
+        Matcher apiNeed = NEED_API_KEY.matcher(tail);
+        if (apiNeed.find()) {
+            String envVar = apiNeed.group(1) != null ? apiNeed.group(1) : apiNeed.group(2);
+            if (envVar != null && !envVar.isEmpty()) {
+                String coolKey = "need_api:" + envVar;
+                Long last = mLastPromptCooldownMs.get(coolKey);
+                if (last == null || (now - last) > 25_000L) {
+                    if (!NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.API_KEY).isEmpty()) {
+                        mLastPromptCooldownMs.put(coolKey, now);
+                        mPopupInFlight = true;
+                        NativeSecretSafeDialog.promptKeyNeeded(
+                            activity,
+                            "Terminal requires " + envVar,
+                            chosen -> {
+                                mPopupInFlight = false;
+                                String escaped = chosen.secretValue.replace("'", "'\\''");
+                                String exportCmd = "export " + envVar + "='" + escaped + "'\r";
+                                writeToSessionSilently(session, exportCmd);
+                                Toast.makeText(activity, "Exported '" + chosen.name + "' as " + envVar, Toast.LENGTH_SHORT).show();
+                            },
+                            () -> mPopupInFlight = false
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        if (NEED_SSH_KEY.matcher(tail).find()) {
+            String coolKey = "need_ssh_key";
+            Long last = mLastPromptCooldownMs.get(coolKey);
+            if (last == null || (now - last) > 25_000L) {
+                if (!NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.KEY).isEmpty()) {
+                    mLastPromptCooldownMs.put(coolKey, now);
+                    mPopupInFlight = true;
+                    NativeSecretSafeDialog.promptKeyNeeded(
+                        activity,
+                        "SSH authentication requires an encryption key",
+                        chosen -> {
+                            mPopupInFlight = false;
+                            injectPrivateKeyIntoSshAgent(activity, session, chosen);
+                        },
+                        () -> mPopupInFlight = false
+                    );
+                }
+            }
+        }
+    }
+
+    private void injectPrivateKeyIntoSshAgent(@NonNull Activity activity,
+                                              @NonNull TerminalSession session,
+                                              @NonNull NativeSecretSafeStore.SafeEntry keyEntry) {
+        try {
+            File tmp = StudioBridgeSupport.tmpDir();
+            if (!tmp.isDirectory()) return;
+            File tmpKey = new File(tmp, ".vault_key_" + UUID.randomUUID().toString().substring(0, 8));
+            String content = keyEntry.secretValue.endsWith("\n") ? keyEntry.secretValue : (keyEntry.secretValue + "\n");
+            StudioBridgeSupport.writeFile(tmpKey, content.getBytes(StandardCharsets.UTF_8), 0600);
+            String cmd = "( [ -z \"$SSH_AUTH_SOCK\" ] && eval \"$(ssh-agent -s)\" >/dev/null; ssh-add \""
+                + tmpKey.getAbsolutePath() + "\" && rm -f \"" + tmpKey.getAbsolutePath() + "\" )\r";
+            writeToSessionSilently(session, cmd);
+            Toast.makeText(activity, "Loaded '" + keyEntry.name + "' into ssh-agent", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(activity, "Failed loading key: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void offerVaultAutoFill(@NonNull Activity activity,
+                                    @NonNull TerminalSession session,
+                                    @NonNull PromptMatch prompt) {
+        if (mPopupInFlight) return;
+        long now = System.currentTimeMillis();
+        Long last = mLastPromptCooldownMs.get(prompt.contextKey);
         if (last != null && (now - last) < 12_000L) return;
 
-        NativeSecretSafeStore.SafeEntry saved = NativeSecretSafeStore.findPasswordForPrompt(activity, promptContext);
-        if (saved == null || saved.secretValue.isEmpty()) return;
+        NativeSecretSafeStore.SafeEntry matched =
+            NativeSecretSafeStore.findPasswordForPrompt(activity, prompt.contextKey);
+        if (matched == null && prompt.entryType == NativeSecretSafeStore.EntryType.API_KEY) {
+            java.util.List<NativeSecretSafeStore.SafeEntry> apis =
+                NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.API_KEY);
+            if (!apis.isEmpty()) matched = apis.get(0);
+        }
 
-        mLastAutoPasteMs.put(promptContext, now);
+        // Only pop up if we have a match OR the vault already contains saved credentials to pick from
+        boolean hasAnyCredentials = matched != null
+            || !NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.PASSWORD).isEmpty()
+            || !NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.PIN).isEmpty()
+            || !NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.API_KEY).isEmpty();
+        if (!hasAnyCredentials) return;
 
-        Runnable doPaste = () -> {
-            synchronized (mInputLock) {
-                mActivePromptContext = null;
-                mPasswordBuffer.setLength(0);
-            }
-            mSuppressOwnAutoPaste = true;
-            try {
-                byte[] payload = (saved.secretValue + "\r").getBytes(StandardCharsets.UTF_8);
-                session.write(payload, 0, payload.length);
-            } finally {
-                mSuppressOwnAutoPaste = false;
-            }
-            activity.runOnUiThread(() -> Toast.makeText(
-                activity,
-                NativeSecretSafeStore.isAuthLockRequired(activity)
-                    ? "Authenticated \u00b7 Auto-pasted saved password for '" + saved.name + "'"
-                    : "Auto-pasted saved password for '" + saved.name + "'",
-                Toast.LENGTH_SHORT
-            ).show());
-        };
+        mLastPromptCooldownMs.put(prompt.contextKey, now);
+        mPopupInFlight = true;
 
-        if (NativeSecretSafeStore.isAuthLockRequired(activity)) {
-            mAuthPromptInFlight = true;
-            NativeSecretSafeDialog.authenticateForSafe(
-                activity,
-                "Auto-Fill Saved Credential",
-                "Authenticate with Biometrics or Safe PIN to paste '" + saved.name + "'",
-                () -> {
-                    mAuthPromptInFlight = false;
-                    doPaste.run();
-                },
-                () -> mAuthPromptInFlight = false
-            );
-        } else {
-            doPaste.run();
+        NativeSecretSafeDialog.promptAutoFill(
+            activity,
+            prompt.defaultLabel,
+            matched,
+            chosen -> {
+                mPopupInFlight = false;
+                synchronized (mInputLock) {
+                    mActivePromptContext = null;
+                    mPasswordBuffer.setLength(0);
+                }
+                writeToSessionSilently(session, chosen.secretValue + "\r");
+                activity.runOnUiThread(() -> Toast.makeText(
+                    activity,
+                    "Vault filled '" + chosen.name + "'",
+                    Toast.LENGTH_SHORT
+                ).show());
+            },
+            () -> mPopupInFlight = false
+        );
+    }
+
+    private void writeToSessionSilently(@NonNull TerminalSession session, @NonNull String text) {
+        mSuppressOwnAutoPaste = true;
+        try {
+            byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+            session.write(payload, 0, payload.length);
+        } finally {
+            mSuppressOwnAutoPaste = false;
         }
     }
 
@@ -251,9 +374,10 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
     public void onSessionInput(TerminalSession session, byte[] data, int offset, int count) {
         if (mSuppressOwnAutoPaste || data == null || count <= 0) return;
 
-        String finalizedPassword = null;
+        String finalizedSecret = null;
         String finalizedContext = null;
         String finalizedLabel = null;
+        NativeSecretSafeStore.EntryType finalizedType = NativeSecretSafeStore.EntryType.PASSWORD;
 
         synchronized (mInputLock) {
             if (mActivePromptContext == null || !session.mHandle.equals(mActivePromptSessionHandle)) {
@@ -263,20 +387,21 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
                 int b = data[i] & 0xFF;
                 if (b == '\r' || b == '\n') {
                     if (mPasswordBuffer.length() > 0) {
-                        finalizedPassword = mPasswordBuffer.toString();
+                        finalizedSecret = mPasswordBuffer.toString();
                         finalizedContext = mActivePromptContext;
                         finalizedLabel = mActivePromptLabel;
+                        finalizedType = mActivePromptType;
                     }
                     mPasswordBuffer.setLength(0);
                     mActivePromptContext = null;
                     break;
-                } else if (b == 0x03 || b == 0x1B) { // Ctrl+C / ESC -> abort
+                } else if (b == 0x03 || b == 0x1B) {
                     mPasswordBuffer.setLength(0);
                     mActivePromptContext = null;
                     break;
-                } else if (b == 0x15) { // Ctrl+U -> clear line
+                } else if (b == 0x15) {
                     mPasswordBuffer.setLength(0);
-                } else if (b == 0x7F || b == 0x08) { // Backspace
+                } else if (b == 0x7F || b == 0x08) {
                     if (mPasswordBuffer.length() > 0) {
                         mPasswordBuffer.deleteCharAt(mPasswordBuffer.length() - 1);
                     }
@@ -286,19 +411,20 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
             }
         }
 
-        if (finalizedPassword != null && finalizedContext != null) {
-            final String pwd = finalizedPassword;
+        if (finalizedSecret != null && finalizedContext != null) {
+            final String val = finalizedSecret;
             final String ctx = finalizedContext;
             final String lbl = finalizedLabel != null ? finalizedLabel : ctx;
-            // Wait ~950ms to confirm the password input finalized cleanly (not rejected)
-            mMainHandler.postDelayed(() -> verifyAndSaveFinalizedPassword(session, ctx, lbl, pwd), 950L);
+            final NativeSecretSafeStore.EntryType type = finalizedType;
+            mMainHandler.postDelayed(() -> verifyAndSaveFinalizedSecret(session, type, ctx, lbl, val), 950L);
         }
     }
 
-    private void verifyAndSaveFinalizedPassword(@NonNull TerminalSession session,
-                                                @NonNull String contextKey,
-                                                @NonNull String defaultLabel,
-                                                @NonNull String passwordValue) {
+    private void verifyAndSaveFinalizedSecret(@NonNull TerminalSession session,
+                                              @NonNull NativeSecretSafeStore.EntryType type,
+                                              @NonNull String contextKey,
+                                              @NonNull String defaultLabel,
+                                              @NonNull String secretValue) {
         Activity activity = mActivityRef.get();
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
 
@@ -306,32 +432,27 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
         if (emu != null && emu.getScreen() != null) {
             String recent = extractTailLines(emu, 4).toLowerCase(Locale.ROOT);
             for (String bad : REJECT_MARKERS) {
-                if (recent.contains(bad)) {
-                    return; // Password was rejected — do not save bad password
-                }
+                if (recent.contains(bad)) return;
             }
         }
 
-        String fp = NativeSecretSafeStore.sha256Short(passwordValue);
-        NativeSecretSafeStore.SafeEntry existing = NativeSecretSafeStore.findByContext(
-            activity, NativeSecretSafeStore.EntryType.PASSWORD, contextKey);
+        String fp = NativeSecretSafeStore.sha256Short(secretValue);
+        NativeSecretSafeStore.SafeEntry existing = NativeSecretSafeStore.findByContext(activity, type, contextKey);
 
         if (existing != null) {
-            if (!passwordValue.equals(existing.secretValue)) {
+            if (!secretValue.equals(existing.secretValue)) {
                 NativeSecretSafeStore.SafeEntry updated = new NativeSecretSafeStore.SafeEntry(
-                    existing.id, NativeSecretSafeStore.EntryType.PASSWORD, existing.name,
-                    passwordValue, contextKey, fp, System.currentTimeMillis());
+                    existing.id, type, existing.name,
+                    secretValue, contextKey, fp, System.currentTimeMillis());
                 NativeSecretSafeStore.upsertEntry(activity, updated);
                 Toast.makeText(activity,
-                    "Updated password for '" + existing.name + "' in Native Secret Safe",
+                    "Updated '" + existing.name + "' in Secret Vault",
                     Toast.LENGTH_LONG).show();
             }
             return;
         }
 
-        // Brand-new password: ask the user to name it & save
-        NativeSecretSafeDialog.promptNameAndSave(
-            activity, NativeSecretSafeStore.EntryType.PASSWORD, defaultLabel, contextKey, passwordValue, fp);
+        NativeSecretSafeDialog.promptNameAndSave(activity, type, defaultLabel, contextKey, secretValue, fp);
     }
 
     private void inspectPotentialGeneratedKey(@NonNull File keyFile) {
@@ -358,7 +479,7 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
                 content, absPath, fp, System.currentTimeMillis());
             NativeSecretSafeStore.upsertEntry(activity, updated);
             Toast.makeText(activity,
-                "Key '" + existing.name + "' updated in Native Secret Safe",
+                "Encryption key '" + existing.name + "' updated in Secret Vault",
                 Toast.LENGTH_LONG).show();
             return;
         }
@@ -366,6 +487,17 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
         String defaultName = "SSH Key (" + keyFile.getName() + ")";
         NativeSecretSafeDialog.promptNameAndSave(
             activity, NativeSecretSafeStore.EntryType.KEY, defaultName, absPath, content, fp);
+    }
+
+    @NonNull
+    private static String guessApiProvider(@NonNull String token) {
+        if (token.startsWith("sk-ant-")) return "Anthropic";
+        if (token.startsWith("sk-")) return "OpenAI";
+        if (token.startsWith("ghp_") || token.startsWith("github_pat_")) return "GitHub";
+        if (token.startsWith("hf_")) return "HuggingFace";
+        if (token.startsWith("AIza")) return "Google";
+        if (token.startsWith("AKIA")) return "AWS";
+        return "Service";
     }
 
     private static boolean isCandidatePrivateKey(@NonNull File f) {
@@ -398,42 +530,55 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
     private static final class PromptMatch {
         final String contextKey;
         final String defaultLabel;
+        final NativeSecretSafeStore.EntryType entryType;
 
-        PromptMatch(String contextKey, String defaultLabel) {
+        PromptMatch(String contextKey, String defaultLabel, NativeSecretSafeStore.EntryType entryType) {
             this.contextKey = contextKey;
             this.defaultLabel = defaultLabel;
+            this.entryType = entryType;
         }
     }
 
     @Nullable
-    private static PromptMatch matchPasswordPrompt(@NonNull String line) {
+    private static PromptMatch matchSecretPrompt(@NonNull String line) {
         String trimmed = line.trim();
         if (trimmed.isEmpty() || trimmed.length() > 160) return null;
 
         Matcher m = PROMPT_SSH_USER_HOST.matcher(trimmed);
         if (m.find()) {
             String target = m.group(1);
-            return new PromptMatch("ssh:" + target, target);
+            return new PromptMatch("ssh:" + target, target, NativeSecretSafeStore.EntryType.PASSWORD);
         }
         m = PROMPT_KEY_PASSPHRASE.matcher(trimmed);
         if (m.find()) {
             String path = m.group(1);
             String shortName = new File(path).getName();
-            return new PromptMatch("passphrase:" + shortName, "Passphrase (" + shortName + ")");
+            return new PromptMatch("passphrase:" + shortName, "Passphrase (" + shortName + ")", NativeSecretSafeStore.EntryType.PASSWORD);
         }
         m = PROMPT_SUDO.matcher(trimmed);
         if (m.find()) {
             String user = m.group(1);
-            return new PromptMatch("sudo:" + user, "sudo (" + user + ")");
+            return new PromptMatch("sudo:" + user, "sudo (" + user + ")", NativeSecretSafeStore.EntryType.PASSWORD);
+        }
+        m = PROMPT_API_KEY.matcher(trimmed);
+        if (m.find()) {
+            String lbl = m.group(1) != null ? m.group(1).trim() : "API Key";
+            return new PromptMatch("api:" + lbl.toLowerCase(Locale.ROOT), lbl, NativeSecretSafeStore.EntryType.API_KEY);
+        }
+        m = PROMPT_PIN.matcher(trimmed);
+        if (m.find()) {
+            String target = m.group(1);
+            String clean = (target != null && !target.trim().isEmpty()) ? target.trim() : "Terminal PIN";
+            return new PromptMatch("pin:" + clean.toLowerCase(Locale.ROOT), clean, NativeSecretSafeStore.EntryType.PIN);
         }
         m = PROMPT_GENERIC_PASSWORD.matcher(trimmed);
         if (m.find()) {
             String target = m.group(1);
             if (target != null && !target.trim().isEmpty()) {
                 String clean = target.trim();
-                return new PromptMatch("pwd:" + clean, clean);
+                return new PromptMatch("pwd:" + clean, clean, NativeSecretSafeStore.EntryType.PASSWORD);
             }
-            return new PromptMatch("pwd:terminal", "Terminal Password");
+            return new PromptMatch("pwd:terminal", "Terminal Password", NativeSecretSafeStore.EntryType.PASSWORD);
         }
         return null;
     }

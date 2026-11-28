@@ -167,6 +167,16 @@
             android:label="@string/about_screen_title"
             android:theme="@style/Theme.TermuxApp.DayNight.NoActionBar" />
 
+        <activity
+            android:name=".app.custom.StudioVaultActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode"
+            android:exported="false"
+            android:label="Secret Vault"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.TermuxApp.DayNight.NoActionBar"
+            android:windowSoftInputMode="adjustResize"
+            tools:targetApi="n" />
+
         <!-- Web interface viewer of connected SFTP / FTP servers. Runs in its own process with its own
              WebView data directory (see RemoteSandboxActivity.configureWebViewProcess()). -->
         <activity

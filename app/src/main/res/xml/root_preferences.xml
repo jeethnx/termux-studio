@@ -99,9 +99,16 @@
 
         <Preference
             app:key="studio_secret_vault_manage"
-            app:title="Native Secret Safe"
-            app:summary="Hardware AES-256-GCM safe for SSH/API keys &amp; auto-fill passwords"
+            app:title="Secret Vault"
+            app:summary="Full-page hardware AES-256-GCM vault for passwords, PINs, encryption keys, API keys, scripts &amp; locked files"
             app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_renew_protocol_enabled"
+            app:title="Renew Protocol"
+            app:summary="Enable 'renew' CLI command (session, debian, ubuntu, alpine, termux, ai, filesystem, settings, or ALL-CAPS TERMUX for full factory reset &amp; cache wipe)"
+            app:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <SwitchPreferenceCompat

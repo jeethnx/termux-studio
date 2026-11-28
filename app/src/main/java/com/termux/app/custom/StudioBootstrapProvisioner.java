@@ -196,6 +196,7 @@ public final class StudioBootstrapProvisioner {
                 "export PS0=$'\\033]133;C\\007'\n" +
                 "alias termux-change-repo=\"am broadcast -a com.termux.action.CHANGE_REPO -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\"\n" +
                 "if [ -f \"$PREFIX/etc/profile.d/studio_autocorrect.sh\" ]; then source \"$PREFIX/etc/profile.d/studio_autocorrect.sh\"; fi\n" +
+                "if [ -f \"$PREFIX/etc/profile.d/studio_vault_flag.sh\" ]; then source \"$PREFIX/etc/profile.d/studio_vault_flag.sh\"; fi\n" +
                 "# <<< TERMUX STUDIO CANONICAL HOME <<<\n";
 
             String existingContent = "";

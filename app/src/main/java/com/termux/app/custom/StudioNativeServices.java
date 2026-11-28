@@ -41,6 +41,7 @@ public final class StudioNativeServices {
     private static ShizukuShellServer sShizukuServer;
     private static SafBridgeServer sSafServer;
     private static StudioTermuxApiServer sTermuxApiServer;
+    private static StudioVaultBridgeServer sVaultBridgeServer;
 
     private StudioNativeServices() {}
 
@@ -65,9 +66,11 @@ public final class StudioNativeServices {
         if (sShizukuServer != null) sShizukuServer.stop();
         if (sSafServer != null) sSafServer.stop();
         if (sTermuxApiServer != null) sTermuxApiServer.stop();
+        if (sVaultBridgeServer != null) sVaultBridgeServer.stop();
         sShizukuServer = null;
         sSafServer = null;
         sTermuxApiServer = null;
+        sVaultBridgeServer = null;
         if (sExecutor != null) sExecutor.shutdownNow();
         sExecutor = null;
     }
@@ -76,6 +79,7 @@ public final class StudioNativeServices {
         int shizukuPort = -1;
         int safPort = -1;
         int apiPort = -1;
+        int vaultPort = -1;
 
         synchronized (StudioNativeServices.class) {
             try {
@@ -95,6 +99,12 @@ public final class StudioNativeServices {
                 apiPort = sTermuxApiServer.start();
             } catch (Throwable t) {
                 Logger.logWarn(LOG_TAG, "Built-in Termux:API server failed to start: " + t.getMessage());
+            }
+            try {
+                if (sVaultBridgeServer == null) sVaultBridgeServer = new StudioVaultBridgeServer(context);
+                vaultPort = sVaultBridgeServer.start();
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Secret Vault / Renew bridge server failed to start: " + t.getMessage());
             }
             try {
                 StudioProtectiveProxyServer.getInstance(context).ensureRunningIfEnabled();
@@ -129,6 +139,10 @@ public final class StudioNativeServices {
             if (apiPort > 0)
                 StudioBridgeSupport.writeFile(new File(tmp, StudioTermuxApiServer.PORT_FILE_NAME),
                     String.valueOf(apiPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
+            if (vaultPort > 0)
+                StudioBridgeSupport.writeFile(new File(tmp, StudioVaultBridgeServer.PORT_FILE_NAME),
+                    String.valueOf(vaultPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
+            NativeSecretSafeStore.syncVaultCliStateToPrefix(context);
         }
 
         if (bin.isDirectory()) {
@@ -136,6 +150,16 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.adb_su, new File(bin, "adb-su"));
             installWrapper(context, R.raw.saf_bridge, new File(bin, "saf-bridge"));
             installWrapper(context, R.raw.hint, new File(bin, "hint"));
+            installWrapper(context, R.raw.studio_vault_cli, new File(bin, "studio-vault-cli"));
+            installWrapper(context, R.raw.studio_renew, new File(bin, "renew"));
+
+            // Install Vault -v flag profile.d shell hook
+            File profileD = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/profile.d");
+            if (!profileD.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                profileD.mkdirs();
+            if (profileD.isDirectory()) {
+                installWrapper(context, R.raw.studio_vault_flag, new File(profileD, "studio_vault_flag.sh"));
+            }
 
             // Install built-in Termux:API bridge at $PREFIX/libexec/termux-api (replacing any broken
             // symlink pointing to termux-api-broadcast without touching termux-api-broadcast itself).
