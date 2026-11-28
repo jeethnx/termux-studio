@@ -472,8 +472,11 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         if (service == null) return;
 
         if (service.getTermuxSessionsSize() >= MAX_SESSIONS) {
-            StudioFontHelper.applyToDialog(mActivity, new MaterialAlertDialogBuilder(mActivity).setTitle(R.string.title_max_terminals_reached).setMessage(R.string.msg_max_terminals_reached)
-                .setPositiveButton(android.R.string.ok, null).show());
+            com.termux.app.custom.StudioDialogHelper.showThemedDialog(mActivity,
+                com.termux.app.custom.StudioDialogHelper.newThemedBuilder(mActivity)
+                    .setTitle(R.string.title_max_terminals_reached)
+                    .setMessage(R.string.msg_max_terminals_reached)
+                    .setPositiveButton(android.R.string.ok, null));
         } else {
             TerminalSession currentSession = mActivity.getCurrentSession();
 

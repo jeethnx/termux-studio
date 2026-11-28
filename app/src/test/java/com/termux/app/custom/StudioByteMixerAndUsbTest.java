@@ -4,6 +4,8 @@ import android.hardware.usb.UsbConstants;
 
 import org.junit.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -64,7 +66,7 @@ public class StudioByteMixerAndUsbTest {
         assertEquals(StudioCodePreviewDialog.CodeType.ARCHIVE,
             StudioCodePreviewEngine.detectBinaryMagic(gzip, 0, gzip.length));
 
-        // Extensions across code, data, media & archives
+        // Extensions across code, data, media & archives + in-memory payload classifier
         assertEquals(StudioCodePreviewDialog.CodeType.JAVASCRIPT, StudioCodePreviewEngine.detectByExtension("App.jsx"));
         assertEquals(StudioCodePreviewDialog.CodeType.CSS, StudioCodePreviewEngine.detectByExtension("styles.css"));
         assertEquals(StudioCodePreviewDialog.CodeType.CSV, StudioCodePreviewEngine.detectByExtension("metrics.csv"));
@@ -73,11 +75,15 @@ public class StudioByteMixerAndUsbTest {
         assertEquals(StudioCodePreviewDialog.CodeType.ARCHIVE, StudioCodePreviewEngine.detectByExtension("bundle.tar.gz"));
         assertEquals(StudioCodePreviewDialog.CodeType.MP3, StudioCodePreviewEngine.detectByExtension("track.mp3"));
         assertEquals(StudioCodePreviewDialog.CodeType.WEBM, StudioCodePreviewEngine.detectByExtension("clip.webm"));
+        assertEquals(StudioCodePreviewDialog.CodeType.JSON,
+            StudioCodePreviewEngine.classifyPayload("config.json", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8)));
 
         // CLI tool invocations themselves must not double-trigger output interception
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("bytemixer demo.html"));
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("usb-bridge status"));
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("adb-bridge devices"));
+        assertTrue(StudioCodePreviewEngine.isDisallowedCommand("nfc-bridge status"));
+        assertTrue(StudioCodePreviewEngine.isDisallowedCommand("hw-bridge sensors"));
         assertFalse(StudioCodePreviewEngine.isDisallowedCommand("play song.mp3"));
     }
 
@@ -138,5 +144,79 @@ public class StudioByteMixerAndUsbTest {
         assertNotNull(dump);
         assertTrue(dump.contains("HELLO USB"));
         assertEquals("Bulk", StudioUsbOtgBridge.decodeEndpointType(UsbConstants.USB_ENDPOINT_XFER_BULK));
+    }
+
+    @Test
+    public void adaptiveUsbConnectionRoleAndNativeAdbWireProtocolWorkCleanly() {
+        assertEquals(StudioUsbOtgBridge.ConnectionRole.HOSTING_OTG_ADB,
+            StudioUsbOtgBridge.classifyConnectionRole(1, true, 0, false, false, "[host] device"));
+        assertEquals(StudioUsbOtgBridge.ConnectionRole.HOSTING_OTG_PERIPHERAL,
+            StudioUsbOtgBridge.classifyConnectionRole(2, false, 0, false, false, "[host] device"));
+        assertEquals(StudioUsbOtgBridge.ConnectionRole.ACCESSORY_MODE,
+            StudioUsbOtgBridge.classifyConnectionRole(0, false, 1, true, true, "host [device]"));
+        assertEquals(StudioUsbOtgBridge.ConnectionRole.CONNECTED_TO_HOST_MACHINE,
+            StudioUsbOtgBridge.classifyConnectionRole(0, false, 0, true, true, "host [device]"));
+        assertEquals(StudioUsbOtgBridge.ConnectionRole.IDLE_STANDALONE,
+            StudioUsbOtgBridge.classifyConnectionRole(0, false, 0, false, false, "none"));
+
+        byte[] cnxn = StudioUsbOtgBridge.buildAdbCnxnPacket("host::features=shell_v2,cmd\0");
+        assertTrue(cnxn.length > 24);
+        ByteBuffer hdr = ByteBuffer.wrap(cnxn, 0, 24).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(0x4E584E43, hdr.getInt(0)); // "CNXN"
+        assertEquals(0x01000001, hdr.getInt(4)); // A_VERSION (skip-checksum modern ADB)
+        assertEquals(~0x4E584E43, hdr.getInt(20)); // magic = ~cmd
+
+        byte[] payload = new byte[cnxn.length - 24];
+        System.arraycopy(cnxn, 24, payload, 0, payload.length);
+        String summary = StudioUsbOtgBridge.parseAdbPacketSummary(cnxn, payload);
+        assertTrue(summary.contains("CNXN"));
+        assertTrue(summary.contains("shell_v2"));
+    }
+
+    @Test
+    public void removableStorageMbrAndFat32BootSectorBuildersProduceValidSignatures() {
+        assertEquals("STUDIO-SD", StudioUsbOtgBridge.sanitizeVolumeLabel("studio-sd!"));
+        assertEquals("STUDIO_SD", StudioUsbOtgBridge.sanitizeVolumeLabel("studio sd!"));
+        assertEquals("STUDIO_USB", StudioUsbOtgBridge.sanitizeVolumeLabel("   "));
+
+        byte[] mbr = StudioUsbOtgBridge.buildMbrSector(2048L, 1_000_000L, (byte) 0x0C);
+        assertEquals(512, mbr.length);
+        assertEquals((byte) 0x55, mbr[510]);
+        assertEquals((byte) 0xAA, mbr[511]);
+        assertEquals((byte) 0x0C, mbr[446 + 4]); // FAT32 LBA type
+
+        byte[] vbr = StudioUsbOtgBridge.buildFat32BootSector(
+            1_000_000L, 512, 8, 32, 977, 2048L, "STUDIO_SD");
+        assertEquals(512, vbr.length);
+        assertEquals((byte) 0xEB, vbr[0]);
+        assertEquals((byte) 0x55, vbr[510]);
+        assertEquals((byte) 0xAA, vbr[511]);
+        String fsType = new String(vbr, 82, 8, StandardCharsets.US_ASCII);
+        assertEquals("FAT32   ", fsType);
+    }
+
+    @Test
+    public void nfcHardwareEngineUidNdefAndTaskPayloadsRoundTripCleanly() {
+        byte[] uid = new byte[]{0x04, (byte) 0xA1, (byte) 0xB2, 0x7F};
+        assertEquals("04:A1:B2:7F", StudioNfcHardwareEngine.formatUidHex(uid));
+        assertEquals("04:A1:B2:7F", StudioNfcHardwareEngine.normalizeUidHex("04a1b27f"));
+        assertEquals("*", StudioNfcHardwareEngine.normalizeUidHex("*"));
+
+        byte[] wellKnownText = StudioNfcHardwareEngine.buildWellKnownTextPayload("en", "Hello Termux NFC!");
+        assertEquals("Hello Termux NFC!", StudioNfcHardwareEngine.decodeWellKnownTextPayload(wellKnownText));
+
+        byte[] wellKnownUri = new byte[]{(byte) 0x04, 'g', 'i', 't', 'h', 'u', 'b', '.', 'c', 'o', 'm'};
+        assertEquals("https://github.com", StudioNfcHardwareEngine.decodeWellKnownUriPayload(wellKnownUri));
+
+        String taskJson = StudioNfcHardwareEngine.encodeTaskPayloadJson("Deploy", "echo \"nfc-ok\"");
+        assertTrue(taskJson.contains("\"label\":\"Deploy\""));
+        assertTrue(taskJson.contains("\"command\":\"echo \\\"nfc-ok\\\"\""));
+
+        StudioNfcHardwareEngine.NfcTaskRule rule =
+            new StudioNfcHardwareEngine.NfcTaskRule("04a1b27f", "Backup", "tar -czf ~/b.tgz ~/src", true);
+        assertEquals("04:A1:B2:7F", rule.uidHex);
+        assertEquals("Backup", rule.label);
+        assertEquals("tar -czf ~/b.tgz ~/src", rule.command);
+        assertTrue(rule.autoExecute);
     }
 }

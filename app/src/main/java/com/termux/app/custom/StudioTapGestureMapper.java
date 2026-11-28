@@ -64,6 +64,10 @@ public final class StudioTapGestureMapper {
     public static final String ACTION_ERROR_LOGS = "error_logs";
     public static final String ACTION_PROXY_DASHBOARD = "proxy_dashboard";
     public static final String ACTION_SECRET_SAFE = "secret_safe";
+    public static final String ACTION_BYTE_MIXER_CANVAS = "byte_mixer_canvas";
+    public static final String ACTION_USB_OTG_SUITE = "usb_otg_suite";
+    public static final String ACTION_NFC_HARDWARE_SUITE = "nfc_hardware_suite";
+    public static final String ACTION_ONE_TAP_ADMIN = "one_tap_admin";
     public static final String ACTION_RESET_TERMINAL = "reset_terminal";
     public static final String ACTION_OPEN_SETTINGS = "open_settings";
     public static final String ACTION_CUSTOM_COMMAND = "custom_command";
@@ -91,6 +95,10 @@ public final class StudioTapGestureMapper {
     private static final List<ActionSpec> ACTIONS = Collections.unmodifiableList(Arrays.asList(
         new ActionSpec(ACTION_NONE, "Disabled (Off)", "No action triggered on multi-tap"),
         new ActionSpec(ACTION_HINT_MODE, "Hint Mode", "Highlight & navigate URLs, paths, IPs, UUIDs & git hashes"),
+        new ActionSpec(ACTION_BYTE_MIXER_CANVAS, "Byte Mixer Canvas", "Open the interactive Byte Mixer Canvas & Sandbox"),
+        new ActionSpec(ACTION_USB_OTG_SUITE, "Wired USB, OTG & ADB Suite", "Adaptive USB Host/Peripheral bridge, wired ADB & SD/USB formatter"),
+        new ActionSpec(ACTION_NFC_HARDWARE_SUITE, "NFC & Hardware Bridge Suite", "Read/write NFC tags, run tag tasks, Torch, Sensors & IR"),
+        new ActionSpec(ACTION_ONE_TAP_ADMIN, "One-Tap Admin Privileges", "Grant Device Admin in one tap or revoke privileges inside app"),
         new ActionSpec(ACTION_AI_DRAWER, "Atlas AI Chat Drawer", "Slide open the right-side AI chat drawer"),
         new ActionSpec(ACTION_AI_HUD, "Atlas AI Transparent HUD", "Drop down the quick transparent AI prompt box"),
         new ActionSpec(ACTION_WELCOME_HUD, "Toggle Welcome Header", "Summon or hide the top status header"),
@@ -101,7 +109,7 @@ public final class StudioTapGestureMapper {
         new ActionSpec(ACTION_NEW_SESSION, "New Termux Session", "Launch a fresh Termux terminal session"),
         new ActionSpec(ACTION_ERROR_LOGS, "Error Log Panel", "Toggle the live error log drop-down"),
         new ActionSpec(ACTION_PROXY_DASHBOARD, "Proxy Dashboard", "Open Protective Anonymising Proxy controls"),
-        new ActionSpec(ACTION_SECRET_SAFE, "Native Secret Safe", "Open the hardware-encrypted Secret Safe"),
+        new ActionSpec(ACTION_SECRET_SAFE, "Secret Vault", "Open the full-page hardware AES-256-GCM Secret Vault"),
         new ActionSpec(ACTION_RESET_TERMINAL, "Reset Terminal", "Reset & refresh the active terminal emulator"),
         new ActionSpec(ACTION_OPEN_SETTINGS, "Open Settings", "Jump straight to Termux Studio Settings"),
         new ActionSpec(ACTION_CUSTOM_COMMAND, "Run Custom Script / Command…", "Execute any shell command or .sh script")
@@ -249,7 +257,26 @@ public final class StudioTapGestureMapper {
                 return true;
 
             case ACTION_SECRET_SAFE:
-                NativeSecretSafeDialog.show(activity);
+                StudioVaultActivity.launch(activity);
+                return true;
+
+            case ACTION_BYTE_MIXER_CANVAS:
+                new StudioCodePreviewDialog(activity, StudioCodePreviewDialog.CodeType.CANVAS,
+                    "", null, null, "Byte Mixer Canvas").preRenderAndShow(null, null);
+                return true;
+
+            case ACTION_USB_OTG_SUITE:
+                StudioUsbAdbDialog.show(activity);
+                return true;
+
+            case ACTION_NFC_HARDWARE_SUITE:
+                StudioHardwareSuiteDialog.show(activity);
+                return true;
+
+            case ACTION_ONE_TAP_ADMIN:
+                StudioAdminPrivilegeController.onBlankAdminButtonClicked(activity,
+                    activity.getNativeUpgradeController() != null
+                        ? activity.getNativeUpgradeController()::refreshStatusIcons : null);
                 return true;
 
             case ACTION_RESET_TERMINAL: {
@@ -306,9 +333,9 @@ public final class StudioTapGestureMapper {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding((int) (18 * d), (int) (16 * d), (int) (18 * d), (int) (14 * d));
         GradientDrawable rootBg = new GradientDrawable();
-        rootBg.setColor(0xFF161B22);
-        rootBg.setCornerRadius(24f * d);
-        rootBg.setStroke((int) (1.75f * d), palette.primary);
+        rootBg.setColor(0xFF1B1E23);
+        rootBg.setCornerRadius(28f * d);
+        rootBg.setStroke((int) (1.25f * d), (palette.primary & 0x00FFFFFF) | 0x66000000);
         root.setBackground(rootBg);
 
         TextView titleTv = new TextView(activity);
@@ -414,7 +441,7 @@ public final class StudioTapGestureMapper {
         closeBtn.setTextSize(13f);
         GradientDrawable closeBg = new GradientDrawable();
         closeBg.setColor(0xFF2B313B);
-        closeBg.setCornerRadius(12f * d);
+        closeBg.setCornerRadius(999f * d);
         closeBtn.setBackground(closeBg);
         closeBtn.setOnClickListener(v -> dialog.dismiss());
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
@@ -435,9 +462,9 @@ public final class StudioTapGestureMapper {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding((int) (18 * d), (int) (16 * d), (int) (18 * d), (int) (14 * d));
         GradientDrawable rootBg = new GradientDrawable();
-        rootBg.setColor(0xFF161B22);
-        rootBg.setCornerRadius(24f * d);
-        rootBg.setStroke((int) (1.75f * d), palette.primary);
+        rootBg.setColor(0xFF1B1E23);
+        rootBg.setCornerRadius(28f * d);
+        rootBg.setStroke((int) (1.25f * d), (palette.primary & 0x00FFFFFF) | 0x66000000);
         root.setBackground(rootBg);
 
         TextView titleTv = new TextView(activity);
@@ -538,7 +565,7 @@ public final class StudioTapGestureMapper {
         cancelBtn.setTextColor(0xFFECEFF1);
         GradientDrawable cancelBg = new GradientDrawable();
         cancelBg.setColor(0xFF2B313B);
-        cancelBg.setCornerRadius(12f * d);
+        cancelBg.setCornerRadius(999f * d);
         cancelBtn.setBackground(cancelBg);
         btnRow.addView(cancelBtn, new LinearLayout.LayoutParams(0, (int) (42 * d), 1f));
 
@@ -549,7 +576,7 @@ public final class StudioTapGestureMapper {
         saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable saveBg = new GradientDrawable();
         saveBg.setColor(palette.primary);
-        saveBg.setCornerRadius(12f * d);
+        saveBg.setCornerRadius(999f * d);
         saveBtn.setBackground(saveBg);
         LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(0, (int) (42 * d), 1f);
         saveLp.leftMargin = (int) (8 * d);

@@ -505,6 +505,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this).handleNfcIntent(this, intent);
         checkTestDistroIntent(intent);
     }
 
@@ -603,6 +604,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // notification with the crash details if it did
         TermuxCrashUtils.notifyAppCrashFromCrashLogFile(this, LOG_TAG);
 
+        com.termux.app.custom.StudioNfcHardwareEngine nfcEngine =
+            com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this);
+        nfcEngine.enableForegroundReader(this);
+        if (mIsOnResumeAfterOnCreate) {
+            nfcEngine.handleNfcIntent(this, getIntent());
+        }
+
         mIsOnResumeAfterOnCreate = false;
     }
 
@@ -621,6 +629,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = false;
+
+        com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this).disableForegroundReader(this);
 
         if (mNativeUpgradeController != null)
             mNativeUpgradeController.onStop();
@@ -1065,25 +1075,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         pinInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         container.addView(pinInput);
 
-        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this, R.style.TermuxMaterialAlertDialogTheme)
+        MaterialAlertDialogBuilder builder = com.termux.app.custom.StudioDialogHelper.newThemedBuilder(this)
             .setTitle("Terminal Locked")
             .setView(container)
             .setCancelable(false)
             .setPositiveButton("Unlock", null);
 
         androidx.appcompat.app.AlertDialog dialog = builder.create();
-        
-        if (dialog.getWindow() != null) {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                dialog.getWindow().setBackgroundBlurRadius(50);
-            } else {
-                dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xE6121417));
-            }
-        }
-        
         dialog.show();
-        StudioFontHelper.applyToDialog(this, dialog);
+        com.termux.app.custom.StudioDialogHelper.styleCreatedDialog(this, dialog);
+        if (dialog.getWindow() != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+            dialog.getWindow().setBackgroundBlurRadius(50);
+        }
 
         dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String pin = pinInput.getText().toString().trim();
@@ -1353,7 +1357,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private void showKillSessionDialog(TerminalSession session) {
         if (session == null) return;
 
-        final MaterialAlertDialogBuilder b = new MaterialAlertDialogBuilder(this);
+        final MaterialAlertDialogBuilder b = com.termux.app.custom.StudioDialogHelper.newThemedBuilder(this);
         b.setIcon(android.R.drawable.ic_dialog_alert);
         b.setMessage(R.string.title_confirm_kill_process);
         b.setPositiveButton(android.R.string.yes, (dialog, id) -> {
@@ -1361,7 +1365,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             session.finishIfRunning();
         });
         b.setNegativeButton(android.R.string.no, null);
-        StudioFontHelper.applyToDialog(this, b.show());
+        com.termux.app.custom.StudioDialogHelper.showThemedDialog(this, b);
     }
 
     private void onResetTerminalSession(TerminalSession session) {
@@ -1380,12 +1384,12 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         try {
             startActivity(stylingIntent);
         } catch (ActivityNotFoundException | IllegalArgumentException e) {
-            // The startActivity() call is not documented to throw IllegalArgumentException.
-            // However, crash reporting shows that it sometimes does, so catch it here.
-            StudioFontHelper.applyToDialog(this, new MaterialAlertDialogBuilder(this).setMessage(getString(R.string.error_styling_not_installed))
-                .setPositiveButton(R.string.action_styling_install,
-                    (dialog, which) -> ActivityUtils.startActivity(this, new Intent(Intent.ACTION_VIEW, Uri.parse(TermuxConstants.TERMUX_STYLING_FDROID_PACKAGE_URL))))
-                .setNegativeButton(android.R.string.cancel, null).show());
+            com.termux.app.custom.StudioDialogHelper.showThemedDialog(this,
+                com.termux.app.custom.StudioDialogHelper.newThemedBuilder(this)
+                    .setMessage(getString(R.string.error_styling_not_installed))
+                    .setPositiveButton(R.string.action_styling_install,
+                        (dialog, which) -> ActivityUtils.startActivity(this, new Intent(Intent.ACTION_VIEW, Uri.parse(TermuxConstants.TERMUX_STYLING_FDROID_PACKAGE_URL))))
+                    .setNegativeButton(android.R.string.cancel, null));
         }
     }
     private void toggleKeepScreenOn() {
@@ -1434,6 +1438,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         super.onActivityResult(requestCode, resultCode, data);
         Logger.logVerbose(LOG_TAG, "onActivityResult: requestCode: " + requestCode + ", resultCode: "  + resultCode + ", data: "  + IntentUtils.getIntentString(data));
         if (mNativeUpgradeController != null && mNativeUpgradeController.handleAiActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
+        if (requestCode == com.termux.app.custom.StudioAdminPrivilegeController.REQUEST_CODE_DEVICE_ADMIN) {
+            com.termux.app.custom.StudioAdminPrivilegeController.broadcastAdminStateChanged(this);
+            if (mNativeUpgradeController != null) {
+                mNativeUpgradeController.refreshStatusIcons();
+            }
             return;
         }
         if (requestCode == PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION) {

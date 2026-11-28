@@ -141,6 +141,8 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.bytemixer, new File(binDir, "byte-mixer"));
             writePortableFromRaw(context, R.raw.usb_bridge, new File(binDir, "usb-bridge"));
             writePortableFromRaw(context, R.raw.adb_bridge, new File(binDir, "adb-bridge"));
+            writePortableFromRaw(context, R.raw.nfc_bridge, new File(binDir, "nfc-bridge"));
+            writePortableFromRaw(context, R.raw.hw_bridge, new File(binDir, "hw-bridge"));
             writePortableFromRaw(context, R.raw.studio_vault_flag, new File(binDir, ".studio_vault_flag.sh"));
             writeExec(new File(binDir, "termux-api"), buildPortableTermuxApiEntrypoint());
             writeExec(new File(binDir, "rish"), buildPortableRishEntrypoint());
@@ -167,7 +169,8 @@ public final class StudioEnvironmentBridge {
                 {"termux-camera-info", "CameraInfo"},
                 {"termux-tts-speak", "TextToSpeech"},
                 {"termux-telephony-deviceinfo", "TelephonyDeviceInfo"},
-                {"termux-usb", "Usb"}
+                {"termux-usb", "Usb"},
+                {"termux-nfc", "Nfc"}
             };
             for (String[] entry : shims) {
                 String script = "#!/bin/sh\n"

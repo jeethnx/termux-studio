@@ -167,6 +167,46 @@ public final class StudioVaultBridgeServer {
                     break;
                 }
 
+                case "NFC_BRIDGE":
+                case "HW_BRIDGE": {
+                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
+                    for (int i = 1; i < parts.length; i++) {
+                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
+                    }
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    StudioNfcHardwareEngine engine = StudioNfcHardwareEngine.getInstance(mContext);
+                    StudioUsbOtgBridge.CommandResult res = "NFC_BRIDGE".equals(cmd)
+                        ? engine.handleNfcBridgeCli(cliArgs, fg)
+                        : engine.handleHardwareBridgeCli(cliArgs, fg);
+                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
+                case "ADMIN_BRIDGE": {
+                    String sub = parts.length >= 2 ? StudioBridgeSupport.decodeBase64(parts[1]).toLowerCase(Locale.ROOT) : "status";
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    boolean ok = true;
+                    String msg;
+                    if ("revoke".equals(sub)) {
+                        ok = StudioAdminPrivilegeController.revokeAdminPrivileges(mContext);
+                        msg = ok ? "Device Admin privileges revoked" : "Failed to revoke Device Admin";
+                    } else if ("grant".equals(sub) || "ui".equals(sub)) {
+                        if (fg == null || fg.isFinishing()) {
+                            ok = false;
+                            msg = "Foreground Termux Studio window required";
+                        } else {
+                            fg.runOnUiThread(() -> StudioAdminPrivilegeController.onBlankAdminButtonClicked(fg, null));
+                            msg = "Opened One-Tap Admin Privileges flow";
+                        }
+                    } else {
+                        msg = "{\"admin_active\":" + StudioAdminPrivilegeController.isAdminActive(mContext) + "}";
+                    }
+                    String encoded = Base64.encodeToString(msg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
                 default:
                     StudioBridgeSupport.writeLine(out, "ERR unknown command");
                     break;

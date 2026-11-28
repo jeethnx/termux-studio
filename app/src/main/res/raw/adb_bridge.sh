@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# adb-bridge: Termux Studio Flexible Native ADB Functions Bridge CLI
+# adb-bridge: Termux Studio Adaptive Wired & Native ADB Functions Bridge CLI
 # Works natively in Termux, Debian, Ubuntu, and Alpine.
 if [ -z "$BASH_VERSION" ]; then
   if [ -z "$STUDIO_ENV" ] && [ -x /data/data/com.termux/files/usr/bin/bash ]; then exec /data/data/com.termux/files/usr/bin/bash "$0" "$@"; fi
@@ -16,17 +16,21 @@ b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
 if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   cat <<'EOF'
-Termux Studio — Native ADB Functions Bridge
+Termux Studio — Adaptive Wired & Native ADB Bridge
 Usage: adb-bridge <command> [args...]
 
-Commands:
-  status                        Show Wireless/Wired ADB bridge state & connected ADB devices (JSON)
-  devices [-l]                  List connected USB/OTG and Wireless ADB targets
-  pair <host:port> <code>       Pair with Android 11+ Wireless Debugging
-  connect <host:port>           Connect to ADB over TCP/Wi-Fi
-  disconnect [host:port]        Disconnect ADB target(s)
-  tcpip [port]                  Switch target USB device to TCP/IP mode (default: 5555)
-  usb                           Switch target back to USB transport mode
+Adaptive Wired Commands:
+  status                        Show connection role, wired ADB link, local adbd & connected targets (JSON)
+  role                          Detect Host (sending -d) vs Peripheral (receiving from host machine)
+  source [--deep]               Fetch full connected-source telemetry (OTG ADB peer, upstream host, or local)
+  transports                    Inspect wired USB ADB transports, adbd daemon & native USB ADB interfaces
+  wired-shell <cmd...>          Run shell command adaptively (outbound adb -d when hosting; local receiver fallback)
+  logcat-snap [lines]           Capture logcat snapshot from connected wired target or local receiver
+  probe-usb [dev|vid:pid|first] Native USB ADB CNXN wire handshake without requiring android-tools
+
+Standard ADB Commands:
+  devices [-l]                  List connected USB/OTG ADB targets
+  usb                           Switch target to wired USB transport mode
   forward <local> <remote>      Forward local port/socket to remote (e.g. forward 8080 8080)
   reverse <remote> <local>      Reverse remote port/socket to local
   shell <cmd...>                Execute shell command on connected ADB target
@@ -34,8 +38,7 @@ Commands:
   push <local> <remote>         Push file to connected ADB target
   pull <remote> <local>         Pull file from connected ADB target
   logcat -d [args...]           Dump logcat from connected ADB target
-  wireless-settings             Open Android Wireless Debugging developer settings
-  ui                            Open graphical USB Port, OTG & ADB Bridge Control Center
+  ui                            Open Material 3 Wired USB, OTG & ADB Suite
   <any adb args...>             Pass any arbitrary ADB flags/subcommands directly
 EOF
   exit 0
@@ -67,7 +70,7 @@ if [ -z "$RESP" ] && command -v nc >/dev/null 2>&1; then
   RESP=$(printf '%s\n' "$REQ" | nc 127.0.0.1 "$PORT" 2>/dev/null | head -n 1)
 fi
 if [ -z "$RESP" ] && command -v python3 >/dev/null 2>&1; then
-  RESP=$(python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),35); s.sendall((sys.argv[2]+"\n").encode()); print(s.makefile().readline().strip()); s.close()' "$PORT" "$REQ" 2>/dev/null)
+  RESP=$(python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),45); s.sendall((sys.argv[2]+"\n").encode()); print(s.makefile().readline().strip()); s.close()' "$PORT" "$REQ" 2>/dev/null)
 fi
 [ -n "$RESP" ] || die "Cannot connect to Termux Studio bridge on 127.0.0.1:$PORT"
 

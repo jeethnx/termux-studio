@@ -287,23 +287,11 @@ public final class StudioNativeAuthority {
         StudioDialogHelper.showThemedDialog(builder);
     }
 
-    /** Only invoked when self-elevating inside the Native Authority & Privilege Dashboard. */
+    /** Invoked when toggling or granting Device Admin inside the Native Authority & Privilege Dashboard. */
     public static void requestOrToggleDeviceAdmin(@NonNull Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        try {
-            DevicePolicyManager dpm = (DevicePolicyManager) activity.getSystemService(Context.DEVICE_POLICY_SERVICE);
-            ComponentName component = new ComponentName(activity, StudioDeviceAdminReceiver.class);
-            if (dpm != null && !dpm.isAdminActive(component)) {
-                Intent intent = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
-                intent.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, component);
-                intent.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Grants Termux Studio hardware & lock screen authority.");
-                activity.startActivity(intent);
-            } else if (dpm != null && dpm.isAdminActive(component)) {
-                Toast.makeText(activity, "Termux Device Admin is ACTIVE!", Toast.LENGTH_SHORT).show();
-            }
-        } catch (Throwable t) {
-            promptRestrictedSettingsHelp(activity);
-        }
+        StudioAdminPrivilegeController.onBlankAdminButtonClicked(activity,
+            () -> refreshActiveDashboardIfOpen(activity));
     }
 
     private static void promptRestrictedSettingsHelp(@NonNull Activity activity) {

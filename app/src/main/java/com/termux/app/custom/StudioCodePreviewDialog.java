@@ -203,6 +203,7 @@ public final class StudioCodePreviewDialog {
     private TextView mTabPureCode;
     private TextView mWrapToggleBtn;
     private TextView mHexToggleBtn;
+    private TextView mFullscreenBtn;
     private TextView mCodeTextView;
     private HorizontalScrollView mCodeHScroll;
     private File mTempPdfFile;
@@ -210,6 +211,7 @@ public final class StudioCodePreviewDialog {
 
     private boolean mWordWrap = true;
     private boolean mShowHexInRaw = false;
+    private boolean mIsFullscreen = false;
     private ActiveTab mActiveTab = ActiveTab.CANVAS_UI;
     private int mAssembledBodyHeightPx = -1;
     private int mPureCodeBodyHeightPx = -1;
@@ -319,6 +321,18 @@ public final class StudioCodePreviewDialog {
 
         View spacer = new View(mActivity);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        mFullscreenBtn = createHeaderAction("⤢", textPrimary, 0xFF232830);
+        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fsLp.rightMargin = dp(5);
+        mFullscreenBtn.setLayoutParams(fsLp);
+        mFullscreenBtn.setOnClickListener(v -> {
+            mIsFullscreen = !mIsFullscreen;
+            mFullscreenBtn.setText(mIsFullscreen ? "⤡" : "⤢");
+            applyDialogWindowBounds();
+        });
+        header.addView(mFullscreenBtn);
 
         TextView copyBtn = createHeaderAction("Copy", textPrimary, 0xFF232830);
         copyBtn.setOnClickListener(v -> copyActiveText());
@@ -830,15 +844,15 @@ public final class StudioCodePreviewDialog {
                 ? "No console output recorded yet."
                 : android.text.TextUtils.join("\n", mConsoleLogs);
         }
-        StudioDialogHelper.newThemedBuilder(mActivity)
-            .setTitle("Byte Mixer · Sandbox Console")
-            .setMessage(logDump)
-            .setPositiveButton("Close", null)
-            .setNeutralButton("Clear", (d, w) -> {
-                mConsoleLogs.clear();
-                if (mConsoleStatusTv != null) mConsoleStatusTv.setText("Sandbox Console cleared");
-            })
-            .show();
+        StudioDialogHelper.showThemedDialog(mActivity,
+            StudioDialogHelper.newThemedBuilder(mActivity)
+                .setTitle("Byte Mixer · Sandbox Console")
+                .setMessage(logDump)
+                .setPositiveButton("Close", null)
+                .setNeutralButton("Clear", (d, w) -> {
+                    mConsoleLogs.clear();
+                    if (mConsoleStatusTv != null) mConsoleStatusTv.setText("Sandbox Console cleared");
+                }));
     }
 
     @NonNull
@@ -1492,24 +1506,30 @@ public final class StudioCodePreviewDialog {
         Window window = mDialog.getWindow();
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         DisplayMetrics dm = mActivity.getResources().getDisplayMetrics();
-        int width = Math.max(dp(310), dm.widthPixels - dp(20));
-        int maxHeight = Math.max(dp(340), (int) (dm.heightPixels * 0.85f));
-        int minHeight = dp(260);
-
-        int desiredBodyPx;
-        if (mActiveTab == ActiveTab.SANDBOX) {
-            desiredBodyPx = (int) (dm.heightPixels * 0.62f);
-        } else if (mActiveTab == ActiveTab.CANVAS_UI) {
-            desiredBodyPx = mAssembledBodyHeightPx;
-        } else {
-            desiredBodyPx = mPureCodeBodyHeightPx;
-        }
-
+        int width;
         int height;
-        if (desiredBodyPx > 0) {
-            height = Math.max(minHeight, Math.min(maxHeight, measureChromeHeightPx() + desiredBodyPx));
+        if (mIsFullscreen) {
+            width = Math.max(dp(320), dm.widthPixels - dp(8));
+            height = Math.max(dp(360), (int) (dm.heightPixels * 0.94f));
         } else {
-            height = Math.max(minHeight, (int) (dm.heightPixels * 0.58f));
+            width = Math.max(dp(310), dm.widthPixels - dp(20));
+            int maxHeight = Math.max(dp(340), (int) (dm.heightPixels * 0.85f));
+            int minHeight = dp(260);
+
+            int desiredBodyPx;
+            if (mActiveTab == ActiveTab.SANDBOX) {
+                desiredBodyPx = (int) (dm.heightPixels * 0.62f);
+            } else if (mActiveTab == ActiveTab.CANVAS_UI) {
+                desiredBodyPx = mAssembledBodyHeightPx;
+            } else {
+                desiredBodyPx = mPureCodeBodyHeightPx;
+            }
+
+            if (desiredBodyPx > 0) {
+                height = Math.max(minHeight, Math.min(maxHeight, measureChromeHeightPx() + desiredBodyPx));
+            } else {
+                height = Math.max(minHeight, (int) (dm.heightPixels * 0.58f));
+            }
         }
 
         WindowManager.LayoutParams lp = window.getAttributes();

@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# usb-bridge: Termux Studio Native USB Port, OTG Host/Accessory & USB-Serial TCP Bridge CLI
+# usb-bridge: Termux Studio Native USB Port, OTG Host/Peripheral & Storage Formatter CLI
 # Works natively in Termux, Debian, Ubuntu, and Alpine.
 if [ -z "$BASH_VERSION" ]; then
   if [ -z "$STUDIO_ENV" ] && [ -x /data/data/com.termux/files/usr/bin/bash ]; then exec /data/data/com.termux/files/usr/bin/bash "$0" "$@"; fi
@@ -16,11 +16,17 @@ b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
 if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   cat <<'EOF'
-Termux Studio — Native USB Port, OTG & Serial Bridge
+Termux Studio — Native USB Port, OTG, Adaptive Role & Storage Bridge
 Usage: usb-bridge <subcommand> [args...]
 
 Subcommands:
-  status                                  USB-C port state, roles, active gadget functions & OTG counts (JSON)
+  status                                  USB-C port state, adaptive role, UDC gadget functions & OTG counts (JSON)
+  role                                    Detect whether this device is Hosting OTG, Connected to Host, or Idle (JSON)
+  source [--deep]                         Fetch telemetry from the connected USB source (OTG peer, host machine, or local)
+  probe-adb [dev|vid:pid|first]           Perform native USB ADB CNXN (0x4E584E43) wire handshake with OTG ADB peer
+  storage                                 List removable SD cards & connected USB OTG mass-storage drives (JSON)
+  format <volId|usbPath> [FAT32|EXFAT] [LABEL]
+                                          Format removable SD card or USB OTG drive (internal storage strictly blocked)
   list | ls                               Enumerate attached USB OTG devices, interfaces & endpoints (JSON)
   accessories                             List attached Android Open Accessory (AOA) endpoints (JSON)
   info [dev|vid:pid|first]                Detailed descriptor tree for a specific USB OTG device
@@ -33,7 +39,7 @@ Subcommands:
                                           Execute raw USB controlTransfer (IN or OUT)
   bulk-in <dev> <epHex> [maxBytes]        Read raw packet from Bulk IN endpoint (e.g. 0x81)
   bulk-out <dev> <epHex> <hexBytes>       Write raw hex bytes to Bulk OUT endpoint (e.g. 0x01)
-  ui                                      Open the graphical USB Port, OTG & ADB Bridge Control Center
+  ui                                      Open the Material 3 Wired USB, OTG & ADB Suite
 EOF
   exit 0
 fi
@@ -64,7 +70,7 @@ if [ -z "$RESP" ] && command -v nc >/dev/null 2>&1; then
   RESP=$(printf '%s\n' "$REQ" | nc 127.0.0.1 "$PORT" 2>/dev/null | head -n 1)
 fi
 if [ -z "$RESP" ] && command -v python3 >/dev/null 2>&1; then
-  RESP=$(python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),15); s.sendall((sys.argv[2]+"\n").encode()); print(s.makefile().readline().strip()); s.close()' "$PORT" "$REQ" 2>/dev/null)
+  RESP=$(python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),45); s.sendall((sys.argv[2]+"\n").encode()); print(s.makefile().readline().strip()); s.close()' "$PORT" "$REQ" 2>/dev/null)
 fi
 [ -n "$RESP" ] || die "Cannot connect to Termux Studio bridge on 127.0.0.1:$PORT"
 

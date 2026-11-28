@@ -42,24 +42,20 @@ public final class StudioDialogs {
     @NonNull
     public static androidx.appcompat.app.AlertDialog show(@NonNull Context context,
                                                           @NonNull MaterialAlertDialogBuilder builder) {
-        androidx.appcompat.app.AlertDialog dialog = builder.show();
-        style(context, dialog);
-        return dialog;
+        return StudioDialogHelper.showThemedDialog(context, builder);
     }
 
-    /** Apply studio font + palette button colors to an already shown dialog. */
+    /** Apply studio font + curved Material 3 surface + palette button colors to an already shown dialog. */
     public static void style(@NonNull Context context, @Nullable Dialog dialog) {
         if (dialog == null) return;
-        StudioFontHelper.applyToDialog(context, dialog);
         if (dialog instanceof androidx.appcompat.app.AlertDialog) {
-            int primary = StudioThemeEngine.getActivePalette(context).primary;
-            androidx.appcompat.app.AlertDialog alert = (androidx.appcompat.app.AlertDialog) dialog;
-            int[] which = {Dialog.BUTTON_POSITIVE, Dialog.BUTTON_NEGATIVE, Dialog.BUTTON_NEUTRAL};
-            for (int w : which) {
-                android.widget.Button b = alert.getButton(w);
-                if (b != null) b.setTextColor(primary);
-            }
+            StudioDialogHelper.styleCreatedDialog(context, (androidx.appcompat.app.AlertDialog) dialog);
+            return;
         }
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        }
+        StudioFontHelper.applyToDialog(context, dialog);
     }
 
     /**

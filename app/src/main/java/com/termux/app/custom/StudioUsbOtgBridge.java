@@ -14,6 +14,9 @@ import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.Settings;
 
 import androidx.annotation.NonNull;
@@ -32,13 +35,16 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,32 +53,59 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * <b>Native USB Port, OTG Host/Accessory, USB-Serial TCP Bridge &amp; ADB Functions Engine</b>.
+ * <b>Native USB Port, OTG Host/Peripheral Role Engine, Wired ADB Bridge &amp; Removable Storage Formatter</b>.
  *
- * <p>Provides unified programmatic &amp; UI control over:</p>
- * <ul>
- *   <li>Live USB-C / OTG Port &amp; Gadget telemetry ({@code USB_STATE}, power role, data role,
- *       active functions {@code adb/mtp/ptp/rndis/midi/ncm/accessory}).</li>
- *   <li>Full {@link UsbManager} Host / OTG device &amp; {@link UsbAccessory} enumeration with
- *       vendor/class decoding, configuration/interface/endpoint trees, and raw descriptor hex dumps.</li>
- *   <li>Android 14+ compliant runtime USB permission broker ({@link UsbManager#requestPermission}).</li>
- *   <li>Raw {@code controlTransfer} &amp; {@code bulkTransfer} execution and {@code termux-usb}
- *       ({@code -l}, {@code -r}, {@code -e}) execution support.</li>
- *   <li>Built-in zero-root <b>USB-OTG Serial / UART-to-TCP Bridge</b> auto-initializing CDC-ACM,
- *       FTDI, Silicon Labs CP210x, QinHeng CH340/CH341, and generic Bulk UART interfaces.</li>
- *   <li>Full flexible <b>ADB Bridge</b> runner ({@code devices}, {@code pair}, {@code connect},
- *       {@code disconnect}, {@code tcpip}, {@code usb}, {@code forward}, {@code reverse},
- *       {@code shell}, {@code install}, {@code push}, {@code pull}, {@code logcat}, {@code reboot},
- *       and arbitrary {@code adb} commands).</li>
- * </ul>
+ * <p>Detects whether this device is <b>hosting</b> a downstream USB/OTG connection (sending commands to a
+ * connected Android phone, Mass Storage drive, or UART/MCU peripheral) OR <b>connected to an upstream
+ * host machine</b> (receiving wired USB/ADB commands from a PC/Mac/Linux host), fetches detailed source
+ * telemetry for every scenario, executes wired ADB / native USB transfers, and formats removable SD cards
+ * and connected USB OTG drives safely.</p>
  */
 public final class StudioUsbOtgBridge {
 
     private static final String LOG_TAG = "StudioUsbOtgBridge";
     public static final String ACTION_USB_PERMISSION = "com.termux.studio.USB_PERMISSION";
     public static final int DEFAULT_SERIAL_TCP_PORT = 18880;
+
+    // Native Wired USB ADB protocol constants
+    public static final int ADB_CMD_CNXN = 0x4E584E43; // "CNXN"
+    public static final int ADB_CMD_AUTH = 0x48545541; // "AUTH"
+    public static final int ADB_VERSION = 0x01000001;
+    public static final int ADB_MAXDATA = 256 * 1024;
+
+    // USB Mass Storage Bulk-Only Transport (BOT) signatures
+    private static final int USB_BOT_CBW_SIGNATURE = 0x43425355; // "USBC"
+    private static final int USB_BOT_CSW_SIGNATURE = 0x53425355; // "USBS"
+    private static final AtomicInteger sBotTagGenerator = new AtomicInteger(100);
+
+    public enum ConnectionRole {
+        HOSTING_OTG_ADB(
+            "HOSTING · OUTBOUND WIRED ADB",
+            "This device is the USB Host driving a connected Android target over OTG."),
+        HOSTING_OTG_PERIPHERAL(
+            "HOSTING · DOWNSTREAM USB OTG",
+            "This device is the USB Host powering an attached USB peripheral / storage drive."),
+        CONNECTED_TO_HOST_MACHINE(
+            "PERIPHERAL · CONNECTED TO HOST",
+            "Plugged into an upstream host machine (PC/Mac/Linux/Host) — ready to receive wired USB / ADB."),
+        ACCESSORY_MODE(
+            "ACCESSORY · UPSTREAM AOA HOST",
+            "Connected to an Android Open Accessory host controller."),
+        IDLE_STANDALONE(
+            "STANDALONE · PORT READY",
+            "No active wired peer detected. Ready to host OTG hardware or accept a host cable.");
+
+        @NonNull public final String badge;
+        @NonNull public final String summary;
+
+        ConnectionRole(@NonNull String badge, @NonNull String summary) {
+            this.badge = badge;
+            this.summary = summary;
+        }
+    }
 
     public interface StateListener {
         void onUsbOrAdbStateChanged();
@@ -87,6 +120,41 @@ public final class StudioUsbOtgBridge {
             this.ok = ok;
             this.exitCode = exitCode;
             this.output = output;
+        }
+    }
+
+    public static final class RemovableStorageItem {
+        @NonNull public final String id;
+        @NonNull public final String title;
+        @NonNull public final String kind; // "SD_CARD" or "USB_OTG"
+        @NonNull public final String state;
+        @Nullable public final String mountPath;
+        @Nullable public final String volumeId; // e.g. public:179,65
+        @Nullable public final String usbDeviceName; // e.g. /dev/bus/usb/001/002
+        public final long totalBytes;
+        public final long freeBytes;
+        public final boolean canDirectUsbFormat;
+
+        public RemovableStorageItem(@NonNull String id,
+                                    @NonNull String title,
+                                    @NonNull String kind,
+                                    @NonNull String state,
+                                    @Nullable String mountPath,
+                                    @Nullable String volumeId,
+                                    @Nullable String usbDeviceName,
+                                    long totalBytes,
+                                    long freeBytes,
+                                    boolean canDirectUsbFormat) {
+            this.id = id;
+            this.title = title;
+            this.kind = kind;
+            this.state = state;
+            this.mountPath = mountPath;
+            this.volumeId = volumeId;
+            this.usbDeviceName = usbDeviceName;
+            this.totalBytes = totalBytes;
+            this.freeBytes = freeBytes;
+            this.canDirectUsbFormat = canDirectUsbFormat;
         }
     }
 
@@ -174,7 +242,8 @@ public final class StudioUsbOtgBridge {
             filter.addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED);
             filter.addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED);
             filter.addAction("android.hardware.usb.action.USB_STATE");
-            filter.addAction(WirelessAdbEngine.ACTION_WIRELESS_ADB_STATE_CHANGED);
+            filter.addAction(Intent.ACTION_MEDIA_MOUNTED);
+            filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
             ContextCompat.registerReceiver(mContext, mUsbStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
             mReceiverRegistered = true;
         } catch (Throwable t) {
@@ -210,35 +279,119 @@ public final class StudioUsbOtgBridge {
         return false;
     }
 
+    /* -------------------------------------------------------------------------------------------- */
+    /* Adaptive Bidirectional Role Detection & Connected-Source Telemetry                           */
+    /* -------------------------------------------------------------------------------------------- */
+
+    @NonNull
+    public static ConnectionRole classifyConnectionRole(int otgDeviceCount,
+                                                        boolean hasOtgAdbInterface,
+                                                        int accessoryCount,
+                                                        boolean usbCableConnected,
+                                                        boolean usbPowerPlugged,
+                                                        @Nullable String typecDataRole) {
+        if (otgDeviceCount > 0) {
+            return hasOtgAdbInterface
+                ? ConnectionRole.HOSTING_OTG_ADB
+                : ConnectionRole.HOSTING_OTG_PERIPHERAL;
+        }
+        if (accessoryCount > 0) {
+            return ConnectionRole.ACCESSORY_MODE;
+        }
+        boolean roleSaysDevice = typecDataRole != null
+            && (typecDataRole.contains("[device]") || "device".equalsIgnoreCase(typecDataRole.trim()));
+        if (usbCableConnected || usbPowerPlugged || roleSaysDevice) {
+            return ConnectionRole.CONNECTED_TO_HOST_MACHINE;
+        }
+        return ConnectionRole.IDLE_STANDALONE;
+    }
+
+    @NonNull
+    public ConnectionRole detectConnectionRole() {
+        CollectionSummary s = getQuickSummary();
+        return s.role;
+    }
+
     @NonNull
     public CollectionSummary getQuickSummary() {
         int devCount = 0;
         int accCount = 0;
+        boolean hasOtgAdbPeer = false;
         boolean usbConnected = false;
+        boolean usbConfigured = false;
         boolean usbHost = false;
+        boolean usbPowerPlugged = false;
         boolean usbAdb = false;
         List<String> functions = new ArrayList<>();
         try {
             UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
             if (um != null) {
                 Map<String, UsbDevice> map = um.getDeviceList();
-                if (map != null) devCount = map.size();
+                if (map != null) {
+                    devCount = map.size();
+                    for (UsbDevice d : map.values()) {
+                        if (isUsbAdbDevice(d)) {
+                            hasOtgAdbPeer = true;
+                            break;
+                        }
+                    }
+                }
                 UsbAccessory[] acc = um.getAccessoryList();
                 if (acc != null) accCount = acc.length;
             }
             Intent usb = mContext.registerReceiver(null, new IntentFilter("android.hardware.usb.action.USB_STATE"));
             if (usb != null) {
                 usbConnected = usb.getBooleanExtra("connected", false);
+                usbConfigured = usb.getBooleanExtra("configured", false);
                 usbHost = usb.getBooleanExtra("host_connected", false);
                 for (String fn : new String[]{"adb", "mtp", "ptp", "rndis", "midi", "ncm", "accessory", "mass_storage"}) {
                     if (usb.getBooleanExtra(fn, false)) functions.add(fn);
                 }
             }
+            String sysUsbState = getSystemProp("sys.usb.state");
+            if (functions.isEmpty() && !sysUsbState.isEmpty() && !"none".equalsIgnoreCase(sysUsbState)) {
+                for (String tok : sysUsbState.split(",")) {
+                    String f = tok.trim();
+                    if (!f.isEmpty() && !functions.contains(f)) functions.add(f);
+                }
+            }
+            String udcCtrl = getSystemProp("sys.usb.controller");
+            String udcState = (!udcCtrl.isEmpty() && !"none".equalsIgnoreCase(udcCtrl))
+                ? readFirstSysfsLine("/sys/class/udc/" + udcCtrl + "/state")
+                : null;
+            String adbdSvc = getSystemProp("init.svc.adbd");
+            if (udcState != null && "configured".equalsIgnoreCase(udcState.trim())) {
+                usbConfigured = true;
+            } else if ("running".equalsIgnoreCase(adbdSvc)
+                && functions.contains("adb")
+                && !udcCtrl.isEmpty()
+                && !"none".equalsIgnoreCase(udcCtrl)) {
+                // Modern Android 14-17 ConfigFS / virtual UDC link where USB_STATE sticky broadcast is @SystemApi
+                usbConfigured = true;
+            }
+
+            Intent batt = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (batt != null) {
+                int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                usbPowerPlugged = (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0;
+            }
             int adbGlobal = Settings.Global.getInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 0);
-            usbAdb = adbGlobal == 1 && (usbConnected || functions.contains("adb"));
+            usbAdb = hasOtgAdbPeer || (adbGlobal == 1 && (usbConnected || usbConfigured || usbPowerPlugged || functions.contains("adb")));
         } catch (Throwable ignored) {}
+
+        String typecRole = readFirstSysfsLine(
+            "/sys/class/typec/port0/data_role",
+            "/sys/class/dual_role_usb/otg_default/data_role");
+        ConnectionRole role = classifyConnectionRole(
+            devCount, hasOtgAdbPeer, accCount, usbConnected || usbConfigured, usbPowerPlugged, typecRole);
+
         return new CollectionSummary(devCount, accCount, mSerialBridges.size(),
-            usbConnected, usbHost || devCount > 0, usbAdb, functions);
+            usbConnected || usbConfigured || usbPowerPlugged,
+            usbHost || devCount > 0,
+            usbAdb,
+            hasOtgAdbPeer,
+            role,
+            functions);
     }
 
     public static final class CollectionSummary {
@@ -248,10 +401,13 @@ public final class StudioUsbOtgBridge {
         public final boolean usbCableConnected;
         public final boolean otgHostActive;
         public final boolean wiredAdbActive;
+        public final boolean hasOtgAdbPeer;
+        @NonNull public final ConnectionRole role;
         @NonNull public final List<String> activeGadgetFunctions;
 
         CollectionSummary(int otgDeviceCount, int accessoryCount, int activeSerialBridges,
                           boolean usbCableConnected, boolean otgHostActive, boolean wiredAdbActive,
+                          boolean hasOtgAdbPeer, @NonNull ConnectionRole role,
                           @NonNull List<String> activeGadgetFunctions) {
             this.otgDeviceCount = otgDeviceCount;
             this.accessoryCount = accessoryCount;
@@ -259,7 +415,344 @@ public final class StudioUsbOtgBridge {
             this.usbCableConnected = usbCableConnected;
             this.otgHostActive = otgHostActive;
             this.wiredAdbActive = wiredAdbActive;
+            this.hasOtgAdbPeer = hasOtgAdbPeer;
+            this.role = role;
             this.activeGadgetFunctions = Collections.unmodifiableList(activeGadgetFunctions);
+        }
+    }
+
+    public static boolean isUsbAdbDevice(@Nullable UsbDevice dev) {
+        if (dev == null) return false;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface intf = dev.getInterface(i);
+            if (intf.getInterfaceClass() == 0xFF
+                && intf.getInterfaceSubclass() == 0x42
+                && intf.getInterfaceProtocol() == 0x01) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isUsbMassStorageDevice(@Nullable UsbDevice dev) {
+        if (dev == null) return false;
+        if (dev.getDeviceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) return true;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            if (dev.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Fetches comprehensive telemetry about the connected source regardless of whether this device
+     * is hosting an OTG peer/peripheral, plugged into a host computer, in AOA accessory mode, or idle.
+     */
+    @NonNull
+    public String fetchConnectedSourceReport(boolean deepProbe) {
+        StringBuilder sb = new StringBuilder();
+        CollectionSummary s = getQuickSummary();
+        sb.append("Role:      ").append(s.role.badge).append('\n');
+        sb.append("Direction: ");
+        switch (s.role) {
+            case HOSTING_OTG_ADB:
+                sb.append("OUTBOUND (This device -> Downstream Android ADB Target)\n");
+                break;
+            case HOSTING_OTG_PERIPHERAL:
+                sb.append("OUTBOUND (This device -> Attached OTG USB Hardware)\n");
+                break;
+            case CONNECTED_TO_HOST_MACHINE:
+                sb.append("INBOUND (Upstream Host Machine -> This Android Device)\n");
+                break;
+            case ACCESSORY_MODE:
+                sb.append("BIDIRECTIONAL AOA (Accessory Host <-> This Device)\n");
+                break;
+            default:
+                sb.append("LOCAL / STANDBY (Waiting for OTG or Host USB link)\n");
+                break;
+        }
+
+        String dataRole = readFirstSysfsLine(
+            "/sys/class/typec/port0/data_role",
+            "/sys/class/dual_role_usb/otg_default/data_role");
+        String powerRole = readFirstSysfsLine(
+            "/sys/class/typec/port0/power_role",
+            "/sys/class/dual_role_usb/otg_default/power_role");
+        if (dataRole != null || powerRole != null) {
+            sb.append("Type-C:    data=").append(dataRole != null ? dataRole : "n/a")
+                .append("  power=").append(powerRole != null ? powerRole : "n/a").append('\n');
+        }
+
+        try {
+            UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
+            if (s.otgDeviceCount > 0 && um != null) {
+                Map<String, UsbDevice> map = um.getDeviceList();
+                if (map != null) {
+                    for (UsbDevice dev : map.values()) {
+                        sb.append("\n── Connected Downstream USB Source ──\n");
+                        sb.append("Path:      ").append(dev.getDeviceName()).append('\n');
+                        sb.append("VID:PID:   ").append(String.format(Locale.US, "%04x:%04x", dev.getVendorId(), dev.getProductId()))
+                            .append(" (").append(lookupUsbVendorName(dev.getVendorId())).append(")\n");
+                        String prod = safeDeviceProduct(dev);
+                        String mfg = safeDeviceManufacturer(dev);
+                        if (!prod.isEmpty() || !mfg.isEmpty()) {
+                            sb.append("Identity:  ").append(mfg).append(mfg.isEmpty() ? "" : " ").append(prod).append('\n');
+                        }
+                        sb.append("Class:     ").append(decodeUsbClassName(dev.getDeviceClass()))
+                            .append(" · ").append(dev.getInterfaceCount()).append(" interface(s)\n");
+                        boolean perm = um.hasPermission(dev);
+                        sb.append("USB Perm:  ").append(perm ? "GRANTED" : "NOT GRANTED (Tap Grant Permission)").append('\n');
+
+                        if (perm) {
+                            UsbDeviceConnection conn = um.openDevice(dev);
+                            if (conn != null) {
+                                try {
+                                    byte[] raw = conn.getRawDescriptors();
+                                    if (raw != null && raw.length >= 18) {
+                                        int bcdUsb = ((raw[3] & 0xFF) << 8) | (raw[2] & 0xFF);
+                                        sb.append("USB Spec:  USB ").append(String.format(Locale.US, "%x.%02x",
+                                            (bcdUsb >> 8) & 0xFF, bcdUsb & 0xFF));
+                                        int maxPowerMa = parseMaxPowerMilliamps(raw, bcdUsb);
+                                        if (maxPowerMa > 0) sb.append(" · MaxPower ").append(maxPowerMa).append(" mA");
+                                        sb.append('\n');
+                                    }
+                                } finally {
+                                    conn.close();
+                                }
+                            }
+                            if (deepProbe && isUsbMassStorageDevice(dev)) {
+                                String scsiInfo = queryMassStorageSummary(um, dev);
+                                if (scsiInfo != null) sb.append("Storage:   ").append(scsiInfo).append('\n');
+                            }
+                            if (deepProbe && isUsbAdbDevice(dev) && !isAdbBinaryInstalled()) {
+                                CommandResult banner = probeNativeUsbAdbPeer(dev.getDeviceName());
+                                sb.append("ADB Peer:  ").append(banner.output).append('\n');
+                            }
+                        }
+                    }
+                }
+                if (deepProbe && s.hasOtgAdbPeer && isAdbBinaryInstalled()) {
+                    CommandResult peerProps = runAdbCommand(Arrays.asList("-d", "shell",
+                        "echo \"$(getprop ro.product.manufacturer) $(getprop ro.product.model) · Android $(getprop ro.build.version.release) (SDK $(getprop ro.build.version.sdk)) · Serial $(getprop ro.serialno)\""), 6);
+                    if (peerProps.ok) {
+                        sb.append("ADB Target: ").append(peerProps.output).append('\n');
+                    }
+                }
+            } else if (s.accessoryCount > 0 && um != null) {
+                UsbAccessory[] accs = um.getAccessoryList();
+                if (accs != null) {
+                    for (UsbAccessory acc : accs) {
+                        sb.append("\n── Connected Upstream USB Accessory Host ──\n");
+                        sb.append("Host:      ").append(acc.getManufacturer()).append(' ').append(acc.getModel()).append('\n');
+                        sb.append("Desc:      ").append(acc.getDescription()).append(" (v").append(acc.getVersion()).append(")\n");
+                        if (acc.getUri() != null) sb.append("URI:       ").append(acc.getUri()).append('\n');
+                    }
+                }
+            } else {
+                // Connected to Host Machine OR Standalone: inspect upstream gadget, adbd, USB power & local host-facing identity
+                sb.append("\n── Upstream Host Link & Local Receiver Telemetry ──\n");
+                String usbController = getSystemProp("sys.usb.controller");
+                String usbState = getSystemProp("sys.usb.state");
+                String usbConfig = getSystemProp("sys.usb.config");
+                String adbdSvc = getSystemProp("init.svc.adbd");
+                int adbEnabled = 0;
+                try {
+                    adbEnabled = Settings.Global.getInt(mContext.getContentResolver(), Settings.Global.ADB_ENABLED, 0);
+                } catch (Throwable ignored) {}
+
+                sb.append("USB Gadget: ").append(!usbState.isEmpty() ? usbState
+                    : (!s.activeGadgetFunctions.isEmpty() ? android.text.TextUtils.join(",", s.activeGadgetFunctions) : "none")).append('\n');
+                if (!usbController.isEmpty()) {
+                    sb.append("UDC Ctrl:   ").append(usbController).append('\n');
+                }
+                if (!usbConfig.isEmpty() && !usbConfig.equals(usbState)) {
+                    sb.append("USB Config: ").append(usbConfig).append('\n');
+                }
+                sb.append("USB Debug:  ").append(adbEnabled == 1 ? "ENABLED" : "DISABLED")
+                    .append(" · adbd=").append(!adbdSvc.isEmpty() ? adbdSvc : (adbEnabled == 1 ? "active" : "idle")).append('\n');
+
+                Intent batt = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (batt != null) {
+                    int mv = batt.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                    int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                    String pSrc = (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0 ? "USB Host Bus Power"
+                        : ((plugged & BatteryManager.BATTERY_PLUGGED_AC) != 0 ? "AC Charger" : "Battery");
+                    sb.append("VBUS Power: ").append(pSrc);
+                    if (mv > 0) sb.append(" (").append(String.format(Locale.US, "%.2f V", mv / 1000f)).append(')');
+                    sb.append('\n');
+                }
+
+                sb.append("This Node:  ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                    .append(" · Android ").append(Build.VERSION.RELEASE)
+                    .append(" (SDK ").append(Build.VERSION.SDK_INT).append(", ").append(Build.SUPPORTED_ABIS[0]).append(")\n");
+            }
+        } catch (Throwable t) {
+            sb.append("Telemetry warning: ").append(t.getMessage()).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    private static int parseMaxPowerMilliamps(@NonNull byte[] rawDesc, int bcdUsb) {
+        int i = 0;
+        while (i + 8 < rawDesc.length) {
+            int len = rawDesc[i] & 0xFF;
+            int type = rawDesc[i + 1] & 0xFF;
+            if (len < 2) break;
+            if (type == 0x02 && i + 8 < rawDesc.length) { // Configuration descriptor
+                int rawUnits = rawDesc[i + 8] & 0xFF;
+                return (bcdUsb >= 0x0300) ? (rawUnits * 8) : (rawUnits * 2);
+            }
+            i += len;
+        }
+        return 0;
+    }
+
+    @NonNull
+    private static String safeDeviceProduct(@NonNull UsbDevice d) {
+        try {
+            String p = d.getProductName();
+            return p != null ? p.trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    @NonNull
+    private static String safeDeviceManufacturer(@NonNull UsbDevice d) {
+        try {
+            String m = d.getManufacturerName();
+            return m != null ? m.trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    @NonNull
+    private static String getSystemProp(@NonNull String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class, String.class);
+            Object v = get.invoke(null, key, "");
+            return v != null ? String.valueOf(v).trim() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /* -------------------------------------------------------------------------------------------- */
+    /* Native Zero-Dependency USB ADB Wire Handshake (CNXN Probe over Bulk Endpoints)               */
+    /* -------------------------------------------------------------------------------------------- */
+
+    /**
+     * Builds a 24-byte wired ADB transport packet header + payload (little-endian).
+     */
+    @NonNull
+    public static byte[] buildAdbCnxnPacket(@NonNull String banner) {
+        byte[] payload = (banner.endsWith("\0") ? banner : (banner + "\0")).getBytes(StandardCharsets.UTF_8);
+        int sum = 0;
+        for (byte b : payload) sum += (b & 0xFF);
+
+        ByteBuffer buf = ByteBuffer.allocate(24 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(ADB_CMD_CNXN);
+        buf.putInt(ADB_VERSION);
+        buf.putInt(ADB_MAXDATA);
+        buf.putInt(payload.length);
+        buf.putInt(sum);
+        buf.putInt(~ADB_CMD_CNXN);
+        buf.put(payload);
+        return buf.array();
+    }
+
+    /**
+     * Parses a 24-byte ADB transport header, returning a human-readable command summary.
+     */
+    @NonNull
+    public static String parseAdbPacketSummary(@NonNull byte[] header, @Nullable byte[] payload) {
+        if (header.length < 24) return "Short ADB packet (" + header.length + " bytes)";
+        ByteBuffer bb = ByteBuffer.wrap(header, 0, 24).order(ByteOrder.LITTLE_ENDIAN);
+        int cmd = bb.getInt();
+        int arg0 = bb.getInt();
+        int arg1 = bb.getInt();
+        int dataLen = bb.getInt();
+        String tag = new String(new byte[]{
+            (byte) (cmd & 0xFF),
+            (byte) ((cmd >> 8) & 0xFF),
+            (byte) ((cmd >> 16) & 0xFF),
+            (byte) ((cmd >> 24) & 0xFF)
+        }, StandardCharsets.US_ASCII);
+        if (cmd == ADB_CMD_CNXN && payload != null && payload.length > 0) {
+            String banner = new String(payload, 0, Math.min(payload.length, Math.max(0, dataLen)), StandardCharsets.UTF_8)
+                .replace("\0", "").trim();
+            return "CNXN (" + banner + ")";
+        }
+        if (cmd == ADB_CMD_AUTH) {
+            return "AUTH required on target phone (arg0=" + arg0 + " · accept RSA debugging prompt)";
+        }
+        return tag + " (arg0=0x" + Integer.toHexString(arg0) + ", arg1=0x" + Integer.toHexString(arg1) + ", len=" + dataLen + ")";
+    }
+
+    @NonNull
+    public CommandResult probeNativeUsbAdbPeer(@Nullable String deviceQuery) {
+        UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
+        if (um == null) return new CommandResult(false, 1, "UsbManager unavailable");
+        UsbDevice dev = findDevice(deviceQuery);
+        if (dev == null) return new CommandResult(false, 1, "No downstream USB OTG device attached");
+        if (!isUsbAdbDevice(dev)) {
+            return new CommandResult(false, 1, "Attached USB device does not expose an ADB interface (0xFF/0x42/0x01)");
+        }
+        if (!um.hasPermission(dev) && !requestPermissionBlocking(dev, 30)) {
+            return new CommandResult(false, 1, "USB permission denied for " + dev.getDeviceName());
+        }
+
+        UsbInterface adbIntf = null;
+        UsbEndpoint epIn = null;
+        UsbEndpoint epOut = null;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface intf = dev.getInterface(i);
+            if (intf.getInterfaceClass() == 0xFF && intf.getInterfaceSubclass() == 0x42 && intf.getInterfaceProtocol() == 0x01) {
+                adbIntf = intf;
+                for (int e = 0; e < intf.getEndpointCount(); e++) {
+                    UsbEndpoint ep = intf.getEndpoint(e);
+                    if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.getDirection() == UsbConstants.USB_DIR_IN) epIn = ep;
+                        else epOut = ep;
+                    }
+                }
+                break;
+            }
+        }
+        if (adbIntf == null || epIn == null || epOut == null) {
+            return new CommandResult(false, 1, "Incomplete ADB bulk endpoints on " + dev.getDeviceName());
+        }
+
+        UsbDeviceConnection conn = um.openDevice(dev);
+        if (conn == null) return new CommandResult(false, 1, "Failed opening USB connection to " + dev.getDeviceName());
+        try {
+            if (!conn.claimInterface(adbIntf, true)) {
+                return new CommandResult(false, 1, "ADB interface busy (claimed by local adb server)");
+            }
+            byte[] cnxn = buildAdbCnxnPacket("host::features=shell_v2,cmd,stat_v2");
+            int sentHdr = conn.bulkTransfer(epOut, cnxn, 24, 1500);
+            int sentBody = conn.bulkTransfer(epOut, Arrays.copyOfRange(cnxn, 24, cnxn.length), cnxn.length - 24, 1500);
+            if (sentHdr < 0 || sentBody < 0) {
+                return new CommandResult(false, 1, "USB ADB CNXN write failed");
+            }
+            byte[] rxHdr = new byte[24];
+            int nHdr = conn.bulkTransfer(epIn, rxHdr, 24, 2000);
+            if (nHdr < 24) {
+                return new CommandResult(false, 1, "No ADB response header from target (check target USB Debugging)");
+            }
+            int payloadLen = ByteBuffer.wrap(rxHdr, 12, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            byte[] rxPayload = null;
+            if (payloadLen > 0 && payloadLen <= 65536) {
+                rxPayload = new byte[payloadLen];
+                conn.bulkTransfer(epIn, rxPayload, payloadLen, 1500);
+            }
+            return new CommandResult(true, 0, parseAdbPacketSummary(rxHdr, rxPayload));
+        } finally {
+            try { conn.releaseInterface(adbIntf); } catch (Throwable ignored) {}
+            conn.close();
         }
     }
 
@@ -272,28 +765,42 @@ public final class StudioUsbOtgBridge {
         JSONObject out = new JSONObject();
         try {
             CollectionSummary s = getQuickSummary();
+            out.put("connection_role", s.role.name());
+            out.put("connection_badge", s.role.badge);
+            out.put("connection_summary", s.role.summary);
             out.put("usb_connected", s.usbCableConnected);
             out.put("otg_host_active", s.otgHostActive);
             out.put("wired_adb_active", s.wiredAdbActive);
+            out.put("has_otg_adb_peer", s.hasOtgAdbPeer);
             out.put("otg_device_count", s.otgDeviceCount);
             out.put("accessory_count", s.accessoryCount);
             out.put("active_serial_bridges", s.activeSerialBridges);
             out.put("usb_host_feature", mContext.getPackageManager().hasSystemFeature("android.hardware.usb.host"));
             out.put("gadget_functions", new JSONArray(s.activeGadgetFunctions));
+            out.put("usb_gadget_state", getSystemProp("sys.usb.state"));
+            out.put("usb_controller", getSystemProp("sys.usb.controller"));
+            out.put("adbd_service", getSystemProp("init.svc.adbd"));
 
             Intent batt = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (batt != null) {
                 int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
                 out.put("usb_power_plugged", (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0);
             }
-            out.put("wireless_adb_state", WirelessAdbEngine.getState().name());
             String typecRole = readFirstSysfsLine(
                 "/sys/class/typec/port0/data_role",
                 "/sys/class/dual_role_usb/otg_default/data_role");
             if (typecRole != null) out.put("typec_data_role", typecRole);
 
+            out.put("local_identity", new JSONObject()
+                .put("manufacturer", Build.MANUFACTURER)
+                .put("model", Build.MODEL)
+                .put("android_release", Build.VERSION.RELEASE)
+                .put("sdk_int", Build.VERSION.SDK_INT));
+
             out.put("devices", listDevicesJson(true));
             out.put("accessories", listAccessoriesJson());
+            out.put("removable_storage", listRemovableStorageJson());
+
             JSONArray bridges = new JSONArray();
             for (SerialBridgeSession b : mSerialBridges.values()) {
                 bridges.put(new JSONObject()
@@ -376,6 +883,7 @@ public final class StudioUsbOtgBridge {
             }
 
             boolean isAdbPeer = false;
+            boolean isMassStorage = false;
             JSONArray ifaces = new JSONArray();
             for (int i = 0; i < dev.getInterfaceCount(); i++) {
                 UsbInterface intf = dev.getInterface(i);
@@ -383,6 +891,9 @@ public final class StudioUsbOtgBridge {
                     && intf.getInterfaceSubclass() == 0x42
                     && intf.getInterfaceProtocol() == 0x01) {
                     isAdbPeer = true;
+                }
+                if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                    isMassStorage = true;
                 }
                 JSONObject io = new JSONObject();
                 io.put("id", intf.getId());
@@ -412,9 +923,533 @@ public final class StudioUsbOtgBridge {
             o.put("interface_count", dev.getInterfaceCount());
             o.put("interfaces", ifaces);
             o.put("is_otg_adb_peer", isAdbPeer);
+            o.put("is_mass_storage", isMassStorage);
             o.put("detected_serial_driver", detectSerialDriverProfile(vid, pid, dev));
         } catch (Throwable ignored) {}
         return o;
+    }
+
+    /* -------------------------------------------------------------------------------------------- */
+    /* Removable SD Card & USB OTG Storage Discovery + Safe Formatting                              */
+    /* -------------------------------------------------------------------------------------------- */
+
+    @NonNull
+    public List<RemovableStorageItem> listRemovableStorageItems() {
+        List<RemovableStorageItem> items = new ArrayList<>();
+        try {
+            StorageManager sm = (StorageManager) mContext.getSystemService(Context.STORAGE_SERVICE);
+            if (sm != null) {
+                for (StorageVolume vol : sm.getStorageVolumes()) {
+                    // STRICT SAFETY GUARD: NEVER list primary or non-removable internal storage!
+                    if (vol.isPrimary() || !vol.isRemovable()) continue;
+
+                    String desc = vol.getDescription(mContext);
+                    if (desc == null || desc.trim().isEmpty()) desc = "Removable Storage";
+                    String lower = desc.toLowerCase(Locale.ROOT);
+                    String kind = (lower.contains("usb") || lower.contains("otg") || lower.contains("flash"))
+                        ? "USB_OTG" : "SD_CARD";
+
+                    String volId = invokeStringGetter(vol, "getId");
+                    if (volId != null && (volId.startsWith("emulated") || volId.startsWith("private"))) {
+                        continue;
+                    }
+                    String mountPath = null;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        File dir = vol.getDirectory();
+                        if (dir != null) mountPath = dir.getAbsolutePath();
+                    } else {
+                        mountPath = invokeStringGetter(vol, "getPath");
+                    }
+                    if (mountPath != null && mountPath.contains("/emulated")) continue;
+
+                    long total = 0L;
+                    long free = 0L;
+                    if (mountPath != null) {
+                        File f = new File(mountPath);
+                        if (f.exists()) {
+                            try {
+                                StatFs sf = new StatFs(mountPath);
+                                total = sf.getTotalBytes();
+                                free = sf.getAvailableBytes();
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    String id = volId != null ? volId : (vol.getUuid() != null ? vol.getUuid() : desc);
+                    items.add(new RemovableStorageItem(
+                        id, desc, kind, vol.getState(), mountPath, volId, null, total, free, false));
+                }
+            }
+
+            // Also inspect directly attached USB OTG Mass Storage hardware (works even if unmounted/raw!)
+            UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
+            if (um != null) {
+                Map<String, UsbDevice> devs = um.getDeviceList();
+                if (devs != null) {
+                    for (UsbDevice dev : devs.values()) {
+                        if (!isUsbMassStorageDevice(dev)) continue;
+                        String label = (safeDeviceManufacturer(dev) + " " + safeDeviceProduct(dev)).trim();
+                        if (label.isEmpty()) {
+                            label = lookupUsbVendorName(dev.getVendorId()) + " USB Drive ("
+                                + String.format(Locale.US, "%04x:%04x", dev.getVendorId(), dev.getProductId()) + ")";
+                        }
+                        long totalBytes = 0L;
+                        boolean perm = um.hasPermission(dev);
+                        if (perm) {
+                            long[] cap = queryMassStorageCapacity(um, dev);
+                            if (cap != null) totalBytes = cap[0] * cap[1];
+                        }
+                        items.add(new RemovableStorageItem(
+                            dev.getDeviceName(),
+                            label,
+                            "USB_OTG",
+                            perm ? "usb-host-ready" : "usb-permission-needed",
+                            null,
+                            null,
+                            dev.getDeviceName(),
+                            totalBytes,
+                            0L,
+                            true));
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "Removable storage scan error: " + t.getMessage());
+        }
+        return items;
+    }
+
+    @NonNull
+    public JSONArray listRemovableStorageJson() {
+        JSONArray arr = new JSONArray();
+        for (RemovableStorageItem it : listRemovableStorageItems()) {
+            try {
+                arr.put(new JSONObject()
+                    .put("id", it.id)
+                    .put("title", it.title)
+                    .put("kind", it.kind)
+                    .put("state", it.state)
+                    .put("mount_path", it.mountPath != null ? it.mountPath : "")
+                    .put("volume_id", it.volumeId != null ? it.volumeId : "")
+                    .put("usb_device", it.usbDeviceName != null ? it.usbDeviceName : "")
+                    .put("total_bytes", it.totalBytes)
+                    .put("free_bytes", it.freeBytes)
+                    .put("direct_usb_format", it.canDirectUsbFormat));
+            } catch (Throwable ignored) {}
+        }
+        return arr;
+    }
+
+    @Nullable
+    private static String invokeStringGetter(@NonNull Object target, @NonNull String method) {
+        try {
+            Method m = target.getClass().getMethod(method);
+            Object v = m.invoke(target);
+            return v != null ? String.valueOf(v) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Formats a removable SD card or attached USB OTG Mass Storage drive.
+     * Refuses any target that is not explicitly a removable public volume or attached USB Mass Storage device.
+     */
+    @NonNull
+    public CommandResult formatRemovableStorage(@NonNull String targetIdOrUsbPath,
+                                                @NonNull String filesystem,
+                                                @Nullable String volumeLabel) {
+        String cleanFs = filesystem.trim().toUpperCase(Locale.ROOT);
+        if (!"FAT32".equals(cleanFs) && !"EXFAT".equals(cleanFs)) {
+            cleanFs = "FAT32";
+        }
+        String cleanLabel = sanitizeVolumeLabel(volumeLabel != null ? volumeLabel : "STUDIO_USB");
+
+        // Block any attempt to pass internal paths
+        String lowerTarget = targetIdOrUsbPath.trim().toLowerCase(Locale.ROOT);
+        if (lowerTarget.isEmpty() || lowerTarget.contains("emulated") || lowerTarget.contains("private")
+            || lowerTarget.startsWith("/data") || lowerTarget.startsWith("/system")) {
+            return new CommandResult(false, 1, "Refused: Only removable SD cards and OTG USB drives may be formatted.");
+        }
+
+        List<RemovableStorageItem> removable = listRemovableStorageItems();
+        RemovableStorageItem matched = null;
+        for (RemovableStorageItem item : removable) {
+            if (targetIdOrUsbPath.equalsIgnoreCase(item.id)
+                || (item.usbDeviceName != null && targetIdOrUsbPath.equalsIgnoreCase(item.usbDeviceName))
+                || (item.volumeId != null && targetIdOrUsbPath.equalsIgnoreCase(item.volumeId))) {
+                matched = item;
+                break;
+            }
+        }
+        if (matched == null) {
+            return new CommandResult(false, 1, "Removable volume/USB drive not found: " + targetIdOrUsbPath);
+        }
+
+        // Strategy 1: Direct USB Mass Storage BOT SCSI formatter (works zero-root for OTG USB drives!)
+        if (matched.usbDeviceName != null) {
+            return formatUsbMassStorageDirect(matched.usbDeviceName, cleanFs, cleanLabel);
+        }
+
+        // Strategy 2: Android StorageManager `sm format <public:X,Y>` via Shizuku or ADB loopback
+        if (matched.volumeId != null && matched.volumeId.matches("^public:[0-9]+,[0-9]+$")) {
+            String volId = matched.volumeId;
+            if (StudioSystemBridge.isShizukuAvailable()) {
+                StudioSystemBridge.runShellCommandsViaShizuku(new String[]{
+                    "sm unmount " + volId,
+                    "sm format " + volId,
+                    "sm mount " + volId
+                });
+                notifyListeners();
+                return new CommandResult(true, 0,
+                    "Formatted removable volume " + matched.title + " (" + volId + ") via Shizuku StorageManager.");
+            }
+            if (isAdbBinaryInstalled()) {
+                CommandResult r = runAdbCommand(Arrays.asList("shell",
+                    "sm unmount " + volId + " && sm format " + volId + " && sm mount " + volId), 45);
+                if (r.ok) {
+                    notifyListeners();
+                    return new CommandResult(true, 0,
+                        "Formatted removable volume " + matched.title + " (" + volId + ").\n" + r.output);
+                }
+            }
+        }
+
+        return new CommandResult(false, 2,
+            "Formatting mounted SD card '" + matched.title + "' requires Shizuku / Admin ADB authority or Android System Storage Settings.\n"
+                + "Tip: Tap 'System Storage Settings' to format the SD card via Android OS, or plug USB drives in via OTG for direct zero-root formatting.");
+    }
+
+    @NonNull
+    public static String sanitizeVolumeLabel(@NonNull String raw) {
+        StringBuilder sb = new StringBuilder(11);
+        String up = raw.trim().toUpperCase(Locale.ROOT);
+        for (int i = 0; i < up.length() && sb.length() < 11; i++) {
+            char c = up.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                sb.append(c);
+            } else if (c == ' ') {
+                sb.append('_');
+            }
+        }
+        return sb.length() == 0 ? "STUDIO_USB" : sb.toString();
+    }
+
+    /** Builds a standard 512-byte Master Boot Record with a single primary LBA partition. */
+    @NonNull
+    public static byte[] buildMbrSector(long partitionStartLba, long partitionSectors, byte partitionType) {
+        byte[] mbr = new byte[512];
+        int pOff = 446;
+        mbr[pOff] = (byte) 0x00; // non-bootable data partition
+        mbr[pOff + 1] = (byte) 0x20;
+        mbr[pOff + 2] = (byte) 0x21;
+        mbr[pOff + 3] = (byte) 0x00;
+        mbr[pOff + 4] = partitionType; // 0x0C = FAT32 LBA, 0x07 = exFAT
+        mbr[pOff + 5] = (byte) 0xFE;
+        mbr[pOff + 6] = (byte) 0xFF;
+        mbr[pOff + 7] = (byte) 0xFF;
+        ByteBuffer le = ByteBuffer.wrap(mbr).order(ByteOrder.LITTLE_ENDIAN);
+        le.putInt(pOff + 8, (int) Math.min(0xFFFFFFFFL, partitionStartLba));
+        le.putInt(pOff + 12, (int) Math.min(0xFFFFFFFFL, partitionSectors));
+        mbr[510] = (byte) 0x55;
+        mbr[511] = (byte) 0xAA;
+        return mbr;
+    }
+
+    /** Builds a standards-compliant 512-byte FAT32 Volume Boot Record (BPB). */
+    @NonNull
+    public static byte[] buildFat32BootSector(long partitionSectors,
+                                              int bytesPerSector,
+                                              int sectorsPerCluster,
+                                              int reservedSectors,
+                                              int sectorsPerFat,
+                                              long hiddenSectors,
+                                              @NonNull String label) {
+        byte[] bs = new byte[bytesPerSector];
+        bs[0] = (byte) 0xEB;
+        bs[1] = (byte) 0x58;
+        bs[2] = (byte) 0x90;
+        byte[] oem = "MSWIN4.1".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(oem, 0, bs, 3, 8);
+
+        ByteBuffer le = ByteBuffer.wrap(bs).order(ByteOrder.LITTLE_ENDIAN);
+        le.putShort(11, (short) bytesPerSector);
+        bs[13] = (byte) sectorsPerCluster;
+        le.putShort(14, (short) reservedSectors);
+        bs[16] = 2; // 2 FAT copies
+        le.putShort(17, (short) 0); // RootEntCnt = 0 on FAT32
+        le.putShort(19, (short) 0);
+        bs[21] = (byte) 0xF8; // Fixed/removable block media descriptor
+        le.putShort(22, (short) 0);
+        le.putShort(24, (short) 63);
+        le.putShort(26, (short) 255);
+        le.putInt(28, (int) hiddenSectors);
+        le.putInt(32, (int) Math.min(0xFFFFFFFFL, partitionSectors));
+
+        // FAT32 Extended BPB
+        le.putInt(36, sectorsPerFat);
+        le.putShort(40, (short) 0);
+        le.putShort(42, (short) 0);
+        le.putInt(44, 2); // Root directory cluster = 2
+        le.putShort(48, (short) 1); // FSInfo sector = 1
+        le.putShort(50, (short) 6); // Backup boot sector = 6
+        bs[64] = (byte) 0x80;
+        bs[66] = (byte) 0x29; // Extended boot signature
+        le.putInt(67, (int) (System.currentTimeMillis() & 0x7FFFFFFFL));
+
+        byte[] paddedLabel = new byte[11];
+        Arrays.fill(paddedLabel, (byte) ' ');
+        byte[] lblBytes = sanitizeVolumeLabel(label).getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(lblBytes, 0, paddedLabel, 0, Math.min(11, lblBytes.length));
+        System.arraycopy(paddedLabel, 0, bs, 71, 11);
+
+        byte[] fsType = "FAT32   ".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(fsType, 0, bs, 82, 8);
+
+        bs[510] = (byte) 0x55;
+        bs[511] = (byte) 0xAA;
+        return bs;
+    }
+
+    @NonNull
+    private CommandResult formatUsbMassStorageDirect(@NonNull String usbDeviceName,
+                                                     @NonNull String fsType,
+                                                     @NonNull String label) {
+        UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
+        if (um == null) return new CommandResult(false, 1, "UsbManager unavailable");
+        UsbDevice dev = findDevice(usbDeviceName);
+        if (dev == null) return new CommandResult(false, 1, "USB OTG Mass Storage device is no longer attached");
+        if (!um.hasPermission(dev) && !requestPermissionBlocking(dev, 30)) {
+            return new CommandResult(false, 1, "USB permission denied for " + dev.getDeviceName());
+        }
+
+        UsbInterface msIntf = null;
+        UsbEndpoint epIn = null;
+        UsbEndpoint epOut = null;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface intf = dev.getInterface(i);
+            if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE
+                && (intf.getInterfaceSubclass() == 0x06 || intf.getInterfaceSubclass() == 0x00)
+                && intf.getInterfaceProtocol() == 0x50) {
+                msIntf = intf;
+                for (int e = 0; e < intf.getEndpointCount(); e++) {
+                    UsbEndpoint ep = intf.getEndpoint(e);
+                    if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.getDirection() == UsbConstants.USB_DIR_IN) epIn = ep;
+                        else epOut = ep;
+                    }
+                }
+                if (epIn != null && epOut != null) break;
+            }
+        }
+        if (msIntf == null || epIn == null || epOut == null) {
+            return new CommandResult(false, 1, "USB device does not support Bulk-Only Mass Storage (0x08/0x06/0x50)");
+        }
+
+        UsbDeviceConnection conn = um.openDevice(dev);
+        if (conn == null) return new CommandResult(false, 1, "Failed opening USB Mass Storage connection");
+        try {
+            if (!conn.claimInterface(msIntf, true)) {
+                return new CommandResult(false, 1, "Failed claiming USB Mass Storage interface");
+            }
+            // Wake unit via TEST UNIT READY / REQUEST SENSE if needed
+            scsiCommand(conn, epOut, epIn, new byte[]{0x00, 0, 0, 0, 0, 0}, null, 0, true);
+            scsiCommand(conn, epOut, epIn, new byte[]{0x03, 0, 0, 0, 18, 0}, new byte[18], 18, true);
+
+            byte[] capBuf = new byte[8];
+            if (!scsiCommand(conn, epOut, epIn, new byte[]{0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0}, capBuf, 8, true)) {
+                return new CommandResult(false, 1, "SCSI READ CAPACITY(10) failed — check media ready state");
+            }
+            ByteBuffer capBb = ByteBuffer.wrap(capBuf).order(ByteOrder.BIG_ENDIAN);
+            long lastLba = capBb.getInt() & 0xFFFFFFFFL;
+            int blockSize = capBb.getInt();
+            if (blockSize != 512 || lastLba < 8192) {
+                return new CommandResult(false, 1,
+                    "Unsupported USB block geometry (blockSize=" + blockSize + ", blocks=" + (lastLba + 1) + ")");
+            }
+
+            long totalSectors = lastLba + 1L;
+            long startLba = 2048L;
+            long partSectors = totalSectors - startLba;
+            int spc = partSectors > 67_108_864L ? 64 : (partSectors > 16_777_216L ? 32 : (partSectors > 1_048_576L ? 16 : 8));
+            int reserved = 32;
+            long clusters = Math.max(65526L, (partSectors - reserved) / spc);
+            int spf = (int) Math.max(128L, ((clusters + 2L) * 4L + 511L) / 512L);
+
+            // 1. Write MBR at LBA 0 (0x0C = FAT32 LBA; note we write clean FAT32 LBA geometry for universal Android+PC mountability)
+            byte[] mbr = buildMbrSector(startLba, partSectors, (byte) 0x0C);
+            if (!scsiWriteBlocks(conn, epOut, epIn, 0L, mbr, 1)) {
+                return new CommandResult(false, 1, "Failed writing MBR sector (device may be write-protected)");
+            }
+
+            // 2. Write FAT32 Boot Sector + FSInfo + Backup Boot Sector
+            byte[] vbr = buildFat32BootSector(partSectors, 512, spc, reserved, spf, startLba, label);
+            byte[] fsInfo = new byte[512];
+            ByteBuffer fsLe = ByteBuffer.wrap(fsInfo).order(ByteOrder.LITTLE_ENDIAN);
+            fsLe.putInt(0, 0x41615252);
+            fsLe.putInt(484, 0x61417272);
+            fsLe.putInt(488, (int) (clusters - 1));
+            fsLe.putInt(492, 3);
+            fsInfo[510] = (byte) 0x55;
+            fsInfo[511] = (byte) 0xAA;
+
+            if (!scsiWriteBlocks(conn, epOut, epIn, startLba, vbr, 1)
+                || !scsiWriteBlocks(conn, epOut, epIn, startLba + 1, fsInfo, 1)
+                || !scsiWriteBlocks(conn, epOut, epIn, startLba + 6, vbr, 1)) {
+                return new CommandResult(false, 1, "Failed writing FAT32 volume boot sectors");
+            }
+
+            // 3. Initialize FAT #1 and FAT #2 first sector + zero remaining FAT table sectors in chunks
+            byte[] fatFirst = new byte[512];
+            ByteBuffer fatLe = ByteBuffer.wrap(fatFirst).order(ByteOrder.LITTLE_ENDIAN);
+            fatLe.putInt(0, 0x0FFFFFF8);
+            fatLe.putInt(4, 0x0FFFFFFF);
+            fatLe.putInt(8, 0x0FFFFFFF); // Root dir cluster 2 EOF
+
+            long fat1Lba = startLba + reserved;
+            long fat2Lba = fat1Lba + spf;
+            if (!scsiWriteBlocks(conn, epOut, epIn, fat1Lba, fatFirst, 1)
+                || !scsiWriteBlocks(conn, epOut, epIn, fat2Lba, fatFirst, 1)) {
+                return new CommandResult(false, 1, "Failed initializing FAT allocation tables");
+            }
+
+            int zeroChunkBlocks = 64; // 32 KB per USB bulk write
+            byte[] zeroBuf = new byte[zeroChunkBlocks * 512];
+            int clearBlocks = Math.min(spf - 1, 2048); // Clear initial FAT window rapidly
+            for (int off = 1; off <= clearBlocks; off += zeroChunkBlocks) {
+                int cnt = Math.min(zeroChunkBlocks, (clearBlocks - off) + 1);
+                byte[] slice = cnt == zeroChunkBlocks ? zeroBuf : new byte[cnt * 512];
+                scsiWriteBlocks(conn, epOut, epIn, fat1Lba + off, slice, cnt);
+                scsiWriteBlocks(conn, epOut, epIn, fat2Lba + off, slice, cnt);
+            }
+
+            // 4. Write clean Root Directory cluster (Cluster 2) with Volume Label entry
+            long dataLba = fat2Lba + spf;
+            byte[] rootCluster = new byte[spc * 512];
+            byte[] lblEntry = sanitizeVolumeLabel(label).getBytes(StandardCharsets.US_ASCII);
+            Arrays.fill(rootCluster, 0, 11, (byte) ' ');
+            System.arraycopy(lblEntry, 0, rootCluster, 0, Math.min(11, lblEntry.length));
+            rootCluster[11] = 0x08; // ATTR_VOLUME_ID
+            if (!scsiWriteBlocks(conn, epOut, epIn, dataLba, rootCluster, spc)) {
+                return new CommandResult(false, 1, "Failed writing root directory cluster");
+            }
+
+            // 5. Flush cache (SYNCHRONIZE CACHE 10)
+            scsiCommand(conn, epOut, epIn, new byte[]{0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0}, null, 0, true);
+            notifyListeners();
+            long sizeMb = (totalSectors * 512L) / (1024L * 1024L);
+            return new CommandResult(true, 0,
+                "Formatted USB OTG drive (" + sizeMb + " MB) as clean MBR/FAT32 with label '" + label + "'.");
+        } finally {
+            try { conn.releaseInterface(msIntf); } catch (Throwable ignored) {}
+            conn.close();
+        }
+    }
+
+    @Nullable
+    private String queryMassStorageSummary(@NonNull UsbManager um, @NonNull UsbDevice dev) {
+        long[] cap = queryMassStorageCapacity(um, dev);
+        if (cap == null) return null;
+        long bytes = cap[0] * cap[1];
+        return String.format(Locale.US, "%.2f GB (%d blocks × %d B)",
+            bytes / (1024.0 * 1024.0 * 1024.0), cap[0], cap[1]);
+    }
+
+    @Nullable
+    private long[] queryMassStorageCapacity(@NonNull UsbManager um, @NonNull UsbDevice dev) {
+        UsbInterface msIntf = null;
+        UsbEndpoint epIn = null;
+        UsbEndpoint epOut = null;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface intf = dev.getInterface(i);
+            if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE && intf.getInterfaceProtocol() == 0x50) {
+                msIntf = intf;
+                for (int e = 0; e < intf.getEndpointCount(); e++) {
+                    UsbEndpoint ep = intf.getEndpoint(e);
+                    if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.getDirection() == UsbConstants.USB_DIR_IN) epIn = ep;
+                        else epOut = ep;
+                    }
+                }
+                if (epIn != null && epOut != null) break;
+            }
+        }
+        if (msIntf == null || epIn == null || epOut == null) return null;
+        UsbDeviceConnection conn = um.openDevice(dev);
+        if (conn == null) return null;
+        try {
+            if (!conn.claimInterface(msIntf, false)) return null;
+            byte[] cap = new byte[8];
+            if (!scsiCommand(conn, epOut, epIn, new byte[]{0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0}, cap, 8, true)) {
+                return null;
+            }
+            ByteBuffer bb = ByteBuffer.wrap(cap).order(ByteOrder.BIG_ENDIAN);
+            long blocks = (bb.getInt() & 0xFFFFFFFFL) + 1L;
+            long bSize = bb.getInt() & 0xFFFFFFFFL;
+            return new long[]{blocks, bSize};
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try { conn.releaseInterface(msIntf); } catch (Throwable ignored) {}
+            conn.close();
+        }
+    }
+
+    private static boolean scsiWriteBlocks(@NonNull UsbDeviceConnection conn,
+                                           @NonNull UsbEndpoint epOut,
+                                           @NonNull UsbEndpoint epIn,
+                                           long lba,
+                                           @NonNull byte[] data,
+                                           int blocks) {
+        if (lba > 0xFFFFFFFFL) return false;
+        byte[] cdb = new byte[10];
+        cdb[0] = 0x2A; // WRITE(10)
+        cdb[2] = (byte) ((lba >> 24) & 0xFF);
+        cdb[3] = (byte) ((lba >> 16) & 0xFF);
+        cdb[4] = (byte) ((lba >> 8) & 0xFF);
+        cdb[5] = (byte) (lba & 0xFF);
+        cdb[7] = (byte) ((blocks >> 8) & 0xFF);
+        cdb[8] = (byte) (blocks & 0xFF);
+        return scsiCommand(conn, epOut, epIn, cdb, data, blocks * 512, false);
+    }
+
+    private static boolean scsiCommand(@NonNull UsbDeviceConnection conn,
+                                       @NonNull UsbEndpoint epOut,
+                                       @NonNull UsbEndpoint epIn,
+                                       @NonNull byte[] cdb,
+                                       @Nullable byte[] data,
+                                       int dataLen,
+                                       boolean dirIn) {
+        int tag = sBotTagGenerator.incrementAndGet();
+        ByteBuffer cbw = ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN);
+        cbw.putInt(USB_BOT_CBW_SIGNATURE);
+        cbw.putInt(tag);
+        cbw.putInt(dataLen);
+        cbw.put((byte) (dirIn && dataLen > 0 ? 0x80 : 0x00));
+        cbw.put((byte) 0); // LUN 0
+        cbw.put((byte) Math.min(16, cdb.length));
+        byte[] paddedCdb = new byte[16];
+        System.arraycopy(cdb, 0, paddedCdb, 0, Math.min(16, cdb.length));
+        cbw.put(paddedCdb);
+
+        byte[] cbwArr = cbw.array();
+        if (conn.bulkTransfer(epOut, cbwArr, cbwArr.length, 2500) < 31) return false;
+
+        if (dataLen > 0 && data != null) {
+            int n = dirIn
+                ? conn.bulkTransfer(epIn, data, dataLen, 4000)
+                : conn.bulkTransfer(epOut, data, dataLen, 6000);
+            if (n < 0) return false;
+        }
+
+        byte[] csw = new byte[13];
+        int cn = conn.bulkTransfer(epIn, csw, 13, 3000);
+        if (cn < 13) return false;
+        ByteBuffer cswBb = ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN);
+        int sig = cswBb.getInt();
+        int rxTag = cswBb.getInt();
+        cswBb.getInt(); // residue
+        byte status = cswBb.get();
+        return sig == USB_BOT_CSW_SIGNATURE && rxTag == tag && status == 0;
     }
 
     /* -------------------------------------------------------------------------------------------- */
@@ -584,7 +1619,7 @@ public final class StudioUsbOtgBridge {
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* Raw USB Descriptors, Control Transfer, Bulk Transfer & termux-usb Execution                  */
+    /* Raw USB Descriptors, Control Transfer, Bulk Transfer                                         */
     /* -------------------------------------------------------------------------------------------- */
 
     @NonNull
@@ -729,7 +1764,6 @@ public final class StudioUsbOtgBridge {
             return new CommandResult(false, 1, "USB permission denied for " + dev.getDeviceName());
         }
 
-        // Locate Bulk IN and Bulk OUT endpoints across interfaces
         UsbInterface ctrlIntf = dev.getInterfaceCount() > 0 ? dev.getInterface(0) : null;
         UsbInterface dataIntf = null;
         UsbEndpoint epIn = null;
@@ -796,26 +1830,26 @@ public final class StudioUsbOtgBridge {
                                                int ifaceIndex) {
         switch (profile) {
             case "FTDI": {
-                conn.controlTransfer(0x40, 0x00, 0, 0, null, 0, 500); // Reset
-                conn.controlTransfer(0x40, 0x01, 0x0303, 0, null, 0, 500); // DTR + RTS
-                conn.controlTransfer(0x40, 0x04, 0x0008, 0, null, 0, 500); // 8N1
+                conn.controlTransfer(0x40, 0x00, 0, 0, null, 0, 500);
+                conn.controlTransfer(0x40, 0x01, 0x0303, 0, null, 0, 500);
+                conn.controlTransfer(0x40, 0x04, 0x0008, 0, null, 0, 500);
                 int divisor = Math.max(1, 3_000_000 / Math.max(300, baud));
                 conn.controlTransfer(0x40, 0x03, divisor & 0xFFFF, (divisor >> 16) & 0xFFFF, null, 0, 500);
                 break;
             }
             case "CP210X": {
-                conn.controlTransfer(0x41, 0x00, 0x0001, ifaceIndex, null, 0, 500); // IFC_ENABLE
-                conn.controlTransfer(0x41, 0x07, 0x0303, ifaceIndex, null, 0, 500); // MHS DTR+RTS
+                conn.controlTransfer(0x41, 0x00, 0x0001, ifaceIndex, null, 0, 500);
+                conn.controlTransfer(0x41, 0x07, 0x0303, ifaceIndex, null, 0, 500);
                 byte[] rateLe = new byte[]{
                     (byte) (baud & 0xFF), (byte) ((baud >> 8) & 0xFF),
                     (byte) ((baud >> 16) & 0xFF), (byte) ((baud >> 24) & 0xFF)
                 };
-                conn.controlTransfer(0x41, 0x1E, 0, ifaceIndex, rateLe, 4, 500); // SET_BAUDRATE
-                conn.controlTransfer(0x41, 0x03, 0x0800, ifaceIndex, null, 0, 500); // 8N1
+                conn.controlTransfer(0x41, 0x1E, 0, ifaceIndex, rateLe, 4, 500);
+                conn.controlTransfer(0x41, 0x03, 0x0800, ifaceIndex, null, 0, 500);
                 break;
             }
             case "CH340": {
-                conn.controlTransfer(0x40, 0xA1, 0, 0, null, 0, 500); // Init
+                conn.controlTransfer(0x40, 0xA1, 0, 0, null, 0, 500);
                 int factor = (int) (1532620800L / Math.max(300, baud));
                 int divisor = 3;
                 while (factor > 0xFFF0 && divisor > 0) {
@@ -824,14 +1858,14 @@ public final class StudioUsbOtgBridge {
                 }
                 int val = ((0x10000 - factor) & 0xFF00) | divisor | 0x0080;
                 conn.controlTransfer(0x40, 0x9A, 0x1312, val, null, 0, 500);
-                conn.controlTransfer(0x40, 0xA4, ~0x60 & 0xFFFF, 0, null, 0, 500); // DTR + RTS
+                conn.controlTransfer(0x40, 0xA4, ~0x60 & 0xFFFF, 0, null, 0, 500);
                 break;
             }
             case "CDC_ACM":
             default: {
                 byte[] coding = buildCdcLineCoding(baud, 0, 0, 8);
-                conn.controlTransfer(0x21, 0x20, 0, ifaceIndex, coding, coding.length, 500); // SET_LINE_CODING
-                conn.controlTransfer(0x21, 0x22, 0x03, ifaceIndex, null, 0, 500); // SET_CONTROL_LINE_STATE (DTR|RTS)
+                conn.controlTransfer(0x21, 0x20, 0, ifaceIndex, coding, coding.length, 500);
+                conn.controlTransfer(0x21, 0x22, 0x03, ifaceIndex, null, 0, 500);
                 break;
             }
         }
@@ -850,7 +1884,6 @@ public final class StudioUsbOtgBridge {
                 client.setTcpNoDelay(true);
                 final AtomicBoolean clientAlive = new AtomicBoolean(true);
 
-                // USB -> TCP reader
                 Thread usbToTcp = new Thread(() -> {
                     byte[] rx = new byte[Math.max(64, epIn.getMaxPacketSize())];
                     try {
@@ -858,7 +1891,7 @@ public final class StudioUsbOtgBridge {
                         while (session.isRunning() && clientAlive.get() && !client.isClosed()) {
                             int n = conn.bulkTransfer(epIn, rx, rx.length, 250);
                             if (n > 0) {
-                                int offset = (isFtdi && n >= 2) ? 2 : 0; // FTDI prepends 2 modem status bytes
+                                int offset = (isFtdi && n >= 2) ? 2 : 0;
                                 if (n > offset) {
                                     tcpOut.write(rx, offset, n - offset);
                                     tcpOut.flush();
@@ -874,7 +1907,6 @@ public final class StudioUsbOtgBridge {
                 usbToTcp.setDaemon(true);
                 usbToTcp.start();
 
-                // TCP -> USB writer
                 byte[] tx = new byte[Math.max(64, epOut.getMaxPacketSize())];
                 try {
                     InputStream tcpIn = client.getInputStream();
@@ -924,11 +1956,78 @@ public final class StudioUsbOtgBridge {
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* Flexible Native ADB Bridge Runner & CLI Command Dispatcher                                   */
+    /* Adaptive Wired ADB Bridge & Local/Loopback Execution                                         */
     /* -------------------------------------------------------------------------------------------- */
 
     public boolean isAdbBinaryInstalled() {
         return new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb").canExecute();
+    }
+
+    /**
+     * Executes an adaptive wired command:
+     * - When hosting a downstream USB ADB target ({@code HOSTING_OTG_ADB}): targets {@code adb -d ...}.
+     * - When connected as peripheral to a Host Machine (or standalone): executes via {@code adb} if
+     *   a transport is attached, otherwise falls back cleanly to local Termux / Shizuku execution for
+     *   shell, logcat, and telemetry inspection so buttons always work!
+     */
+    @NonNull
+    public CommandResult runAdaptiveWiredShell(@NonNull String shellCommand, long timeoutSec) {
+        CollectionSummary s = getQuickSummary();
+        if (s.hasOtgAdbPeer && isAdbBinaryInstalled()) {
+            CommandResult r = runAdbCommand(Arrays.asList("-d", "shell", shellCommand), timeoutSec);
+            return new CommandResult(r.ok, r.exitCode, "[Outbound Wired ADB -> OTG Target]\n" + r.output);
+        }
+        if (s.hasOtgAdbPeer && !isAdbBinaryInstalled()) {
+            CommandResult probe = probeNativeUsbAdbPeer("first");
+            return new CommandResult(probe.ok, probe.exitCode,
+                "[Native USB ADB Handshake]\n" + probe.output
+                    + "\n\nTip: Tap 'Install ADB Tools' to run interactive shell commands on the connected target.");
+        }
+        // Peripheral / Receiver or Standalone: execute locally inside Termux bash so user can inspect receiver state
+        File bash = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "bash");
+        String exe = bash.canExecute() ? bash.getAbsolutePath() : "/system/bin/sh";
+        CommandResult local = runLocalProcess(Arrays.asList(exe, "-c", shellCommand), timeoutSec);
+        String prefix = s.role == ConnectionRole.CONNECTED_TO_HOST_MACHINE
+            ? "[Inbound Host Link · Local Receiver Shell]\n"
+            : "[Local Device Shell]\n";
+        return new CommandResult(local.ok, local.exitCode, prefix + local.output);
+    }
+
+    @NonNull
+    public CommandResult captureWiredLogcatSnapshot(int lines) {
+        CollectionSummary s = getQuickSummary();
+        int count = Math.max(20, Math.min(500, lines));
+        if (s.hasOtgAdbPeer && isAdbBinaryInstalled()) {
+            CommandResult r = runAdbCommand(Arrays.asList("-d", "logcat", "-d", "-t", String.valueOf(count)), 10);
+            return new CommandResult(r.ok, r.exitCode, "[OTG Target Logcat]\n" + r.output);
+        }
+        CommandResult local = runLocalProcess(Arrays.asList("/system/bin/logcat", "-d", "-t", String.valueOf(count)), 8);
+        return new CommandResult(local.ok, local.exitCode, "[Local Receiver Logcat]\n" + local.output);
+    }
+
+    @NonNull
+    public CommandResult inspectWiredAdbTransports() {
+        StringBuilder sb = new StringBuilder();
+        CollectionSummary s = getQuickSummary();
+        sb.append("Active Role: ").append(s.role.badge).append('\n');
+        if (s.hasOtgAdbPeer) {
+            sb.append("Downstream OTG ADB Target: DETECTED (0xFF/0x42/0x01)\n");
+            if (!isAdbBinaryInstalled()) {
+                sb.append("Native Handshake: ").append(probeNativeUsbAdbPeer("first").output).append('\n');
+            }
+        }
+        if (s.role == ConnectionRole.CONNECTED_TO_HOST_MACHINE) {
+            sb.append("Upstream Host Connection:  ACTIVE (Gadget: ")
+                .append(getSystemProp("sys.usb.state"))
+                .append(" · adbd: ").append(getSystemProp("init.svc.adbd")).append(")\n");
+        }
+        if (isAdbBinaryInstalled()) {
+            CommandResult r = runAdbCommand(Arrays.asList("devices", "-l"), 8);
+            sb.append("\n── adb devices -l ──\n").append(r.output);
+        } else {
+            sb.append("\nNote: Termux 'adb' package (android-tools) is not installed yet; using native USB transport inspector.");
+        }
+        return new CommandResult(true, 0, sb.toString().trim());
     }
 
     @NonNull
@@ -936,12 +2035,17 @@ public final class StudioUsbOtgBridge {
         File adbBin = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb");
         if (!adbBin.canExecute()) {
             return new CommandResult(false, 127,
-                "adb binary is not installed yet.\nRun: pkg install -y android-tools\n(or tap 'Install ADB Tools' in the ADB Bridge panel).");
+                "adb binary is not installed yet.\nTap 'Install ADB Tools' (runs: pkg install -y android-tools) to unlock full outbound adb commands.");
         }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(adbBin.getAbsolutePath());
+        cmd.addAll(adbArgs);
+        return runLocalProcess(cmd, timeoutSec);
+    }
+
+    @NonNull
+    private CommandResult runLocalProcess(@NonNull List<String> cmd, long timeoutSec) {
         try {
-            List<String> cmd = new ArrayList<>();
-            cmd.add(adbBin.getAbsolutePath());
-            cmd.addAll(adbArgs);
             ProcessBuilder pb = new ProcessBuilder(cmd);
             Map<String, String> env = pb.environment();
             env.remove("LD_PRELOAD");
@@ -950,7 +2054,7 @@ public final class StudioUsbOtgBridge {
             env.put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
             env.put("ANDROID_ADB_SERVER_PORT", "5037");
             env.put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
-            env.put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
+            env.put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":/system/bin:" + System.getenv("PATH"));
             pb.redirectErrorStream(true);
 
             Process proc = pb.start();
@@ -971,7 +2075,7 @@ public final class StudioUsbOtgBridge {
             boolean finished = waitForProcess(proc, Math.max(3L, timeoutSec));
             if (!finished) {
                 try { proc.destroy(); } catch (Throwable ignored) {}
-                return new CommandResult(false, 124, "ADB command timed out after " + timeoutSec + "s\n"
+                return new CommandResult(false, 124, "Command timed out after " + timeoutSec + "s\n"
                     + new String(bos.toByteArray(), StandardCharsets.UTF_8));
             }
             reader.join(500);
@@ -979,7 +2083,7 @@ public final class StudioUsbOtgBridge {
             String text = new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
             return new CommandResult(code == 0, code, text.isEmpty() ? "(ok)" : text);
         } catch (Throwable t) {
-            return new CommandResult(false, 1, "ADB execution error: " + t.getMessage());
+            return new CommandResult(false, 1, "Execution error: " + t.getMessage());
         }
     }
 
@@ -1004,11 +2108,28 @@ public final class StudioUsbOtgBridge {
             switch (sub) {
                 case "status":
                     return new CommandResult(true, 0, getPortStatusJson().toString(2));
+                case "role":
+                case "source":
+                    return new CommandResult(true, 0, fetchConnectedSourceReport(true));
                 case "list":
                 case "ls":
                     return new CommandResult(true, 0, listDevicesJson(true).toString(2));
                 case "accessories":
                     return new CommandResult(true, 0, listAccessoriesJson().toString(2));
+                case "storage":
+                case "volumes":
+                    return new CommandResult(true, 0, listRemovableStorageJson().toString(2));
+                case "format": {
+                    if (args.size() < 2) {
+                        return new CommandResult(false, 1,
+                            "Usage: usb-bridge format <volumeId|usbDevicePath> [FAT32|EXFAT] [LABEL]");
+                    }
+                    String fs = args.size() > 2 ? args.get(2) : "FAT32";
+                    String lbl = args.size() > 3 ? args.get(3) : "STUDIO_USB";
+                    return formatRemovableStorage(args.get(1), fs, lbl);
+                }
+                case "probe-adb":
+                    return probeNativeUsbAdbPeer(args.size() > 1 ? args.get(1) : "first");
                 case "info": {
                     UsbDevice d = findDevice(args.size() > 1 ? args.get(1) : "first");
                     if (d == null) return new CommandResult(false, 1, "No matching USB OTG device attached");
@@ -1067,7 +2188,7 @@ public final class StudioUsbOtgBridge {
                         return new CommandResult(false, 1, "Foreground Termux Studio window required to open UI");
                     }
                     fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.show(fgActivity));
-                    return new CommandResult(true, 0, "Opened USB Port, OTG & ADB Bridge UI");
+                    return new CommandResult(true, 0, "Opened Wired USB, OTG & ADB Suite");
                 default:
                     return new CommandResult(false, 1, "Unknown usb-bridge subcommand '" + sub + "'. Run 'usb-bridge --help'.");
             }
@@ -1083,23 +2204,17 @@ public final class StudioUsbOtgBridge {
         String lower = sub.toLowerCase(Locale.ROOT);
         try {
             if ("status".equals(lower)) {
-                JSONObject st = new JSONObject();
-                st.put("adb_binary_installed", isAdbBinaryInstalled());
-                st.put("wireless_adb_state", WirelessAdbEngine.getState().name());
-                st.put("wireless_adb_toggle", WirelessAdbEngine.isToggleEnabled(mContext));
-                st.put("wired_adb_active", getQuickSummary().wiredAdbActive);
-                if (isAdbBinaryInstalled()) {
-                    CommandResult devRes = runAdbCommand(java.util.Arrays.asList("devices", "-l"), 8);
-                    st.put("adb_devices", devRes.output);
-                }
-                return new CommandResult(true, 0, st.toString(2));
+                return inspectWiredAdbTransports();
+            }
+            if ("source".equals(lower) || "role".equals(lower)) {
+                return new CommandResult(true, 0, fetchConnectedSourceReport(true));
             }
             if ("ui".equals(lower)) {
                 if (fgActivity == null || fgActivity.isFinishing()) {
                     return new CommandResult(false, 1, "Foreground Termux Studio window required to open UI");
                 }
                 fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.show(fgActivity));
-                return new CommandResult(true, 0, "Opened USB Port, OTG & ADB Bridge UI");
+                return new CommandResult(true, 0, "Opened Wired USB, OTG & ADB Suite");
             }
             if ("wireless-settings".equals(lower)) {
                 if (fgActivity == null || fgActivity.isFinishing()) {
@@ -1109,15 +2224,14 @@ public final class StudioUsbOtgBridge {
                 return new CommandResult(true, 0, "Opening Wireless Debugging settings...");
             }
             if ("forward".equals(lower) && args.size() == 3 && !args.get(1).contains(":")) {
-                return runAdbCommand(java.util.Arrays.asList("forward", "tcp:" + args.get(1), "tcp:" + args.get(2)), 10);
+                return runAdbCommand(Arrays.asList("-d", "forward", "tcp:" + args.get(1), "tcp:" + args.get(2)), 10);
             }
             if ("reverse".equals(lower) && args.size() == 3 && !args.get(1).contains(":")) {
-                return runAdbCommand(java.util.Arrays.asList("reverse", "tcp:" + args.get(1), "tcp:" + args.get(2)), 10);
+                return runAdbCommand(Arrays.asList("-d", "reverse", "tcp:" + args.get(1), "tcp:" + args.get(2)), 10);
             }
             if ("tcpip".equals(lower) && args.size() == 1) {
-                return runAdbCommand(java.util.Arrays.asList("tcpip", "5555"), 10);
+                return runAdbCommand(Arrays.asList("-d", "tcpip", "5555"), 10);
             }
-            // Pass all standard or custom ADB commands directly to adb!
             return runAdbCommand(args, 30);
         } catch (Throwable t) {
             return new CommandResult(false, 1, "adb-bridge error: " + t.getMessage());

@@ -69,7 +69,7 @@ public final class StudioCodePreviewEngine {
         "tar", "zip", "unzip", "gzip", "gunzip", "xz", "7z", "scp", "rsync", "ssh", "ping",
         "ip", "ss", "netstat", "md5sum", "sha256sum", "sha1sum", "cksum", "pkg", "apt", "apk",
         "pip", "npm", "npx", "cargo", "make", "cmake", "env", "export", "alias", "history", "man",
-        "bytemixer", "byte-mixer", "usb-bridge", "adb-bridge", "renew"
+        "bytemixer", "byte-mixer", "usb-bridge", "adb-bridge", "nfc-bridge", "hw-bridge", "termux-nfc", "renew"
     ));
 
     /** Commands explicitly intended to open/view/dump a file. */
@@ -192,6 +192,28 @@ public final class StudioCodePreviewEngine {
 
         if (read > 0 && looksLikeBinaryStream(head, 0, read)) {
             return StudioCodePreviewDialog.CodeType.BINARY;
+        }
+        return StudioCodePreviewDialog.CodeType.CODE;
+    }
+
+    @NonNull
+    public static StudioCodePreviewDialog.CodeType classifyPayload(@Nullable String fileName,
+                                                                   @Nullable byte[] data) {
+        if (data != null && data.length >= 4) {
+            StudioCodePreviewDialog.CodeType magic = detectBinaryMagic(data, 0, Math.min(data.length, 64));
+            if (magic != null) return magic;
+        }
+        if (fileName != null && !fileName.isEmpty()) {
+            StudioCodePreviewDialog.CodeType byExt = detectByExtension(fileName);
+            if (byExt != null) return byExt;
+        }
+        if (data != null && data.length > 0 && looksLikeBinaryStream(data, 0, Math.min(data.length, 256))) {
+            return StudioCodePreviewDialog.CodeType.BINARY;
+        }
+        if (data != null && data.length > 0) {
+            String sample = new String(data, 0, Math.min(data.length, 8192), java.nio.charset.StandardCharsets.UTF_8);
+            StudioCodePreviewDialog.CodeType doc = detectCompleteDocument(sample);
+            if (doc != null) return doc;
         }
         return StudioCodePreviewDialog.CodeType.CODE;
     }

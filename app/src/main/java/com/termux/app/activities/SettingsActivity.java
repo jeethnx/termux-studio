@@ -112,11 +112,6 @@ public class SettingsActivity extends AppCompatActivity {
             getSupportActionBar().setTitle("Settings");
         }
         setTitle("Settings");
-
-        if (getSupportActionBar() != null) {
-            getSupportActionBar().setTitle("Settings");
-        }
-        setTitle("Settings");
         StudioThemeEngine.applySystemBars(this, StudioThemeEngine.CHARCOAL_BG);
         StudioFontHelper.applyGlobalFont(this, getWindow().getDecorView());
     }
@@ -185,8 +180,11 @@ public class SettingsActivity extends AppCompatActivity {
                 ((AppCompatActivity) getActivity()).getSupportActionBar().setTitle("Settings");
             }
             Context context = getContext();
-            if (context != null)
+            if (context != null) {
                 StudioPrefsManager.getSharedPreferences(context).registerOnSharedPreferenceChangeListener(mStudioPrefsListener);
+                Preference adminPref = findPreference("studio_one_tap_admin");
+                if (adminPref != null) updateOneTapAdminSummary(adminPref, context);
+            }
         }
 
         @Override
@@ -468,17 +466,51 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }
 
+            Preference oneTapAdminPref = findPreference("studio_one_tap_admin");
+            if (oneTapAdminPref != null) {
+                updateOneTapAdminSummary(oneTapAdminPref, context);
+                oneTapAdminPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing()) {
+                        com.termux.app.custom.StudioAdminPrivilegeController.onBlankAdminButtonClicked(
+                            activity,
+                            () -> updateOneTapAdminSummary(oneTapAdminPref, activity)
+                        );
+                    }
+                    return true;
+                });
+            }
+
             Preference usbAdbBridgePref = findPreference("studio_usb_adb_bridge");
             if (usbAdbBridgePref != null) {
-                com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum =
-                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context).getQuickSummary();
-                usbAdbBridgePref.setSummary("OTG devices: " + sum.otgDeviceCount
-                    + " · Serial bridges: " + sum.activeSerialBridges
-                    + " · Tap to open USB OTG & ADB Control Center");
+                com.termux.app.custom.StudioUsbOtgBridge bridge =
+                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
+                com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum = bridge.getQuickSummary();
+                com.termux.app.custom.StudioUsbOtgBridge.ConnectionRole role = bridge.detectConnectionRole();
+                usbAdbBridgePref.setSummary(role.badge + " · OTG: " + sum.otgDeviceCount
+                    + " · Serial: " + sum.activeSerialBridges
+                    + " · Wired ADB & SD/USB Formatter");
                 usbAdbBridgePref.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
                         com.termux.app.custom.StudioUsbAdbDialog.show(activity);
+                    }
+                    return true;
+                });
+            }
+
+            Preference nfcHwPref = findPreference("studio_nfc_hardware_suite");
+            if (nfcHwPref != null) {
+                com.termux.app.custom.StudioNfcHardwareEngine nfc =
+                    com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
+                String nfcState = !nfc.hasNfcHardware() ? "NFC: Emulated/CLI Ready"
+                    : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
+                nfcHwPref.setSummary(nfcState + " · Tasks: " + nfc.listTaskRules().size()
+                    + " · Torch, Sensors, Haptics & IR");
+                nfcHwPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing()) {
+                        com.termux.app.custom.StudioHardwareSuiteDialog.show(activity);
                     }
                     return true;
                 });
@@ -836,6 +868,13 @@ public class SettingsActivity extends AppCompatActivity {
                     }
                 })
                 .setNegativeButton("Cancel", null));
+        }
+
+        private void updateOneTapAdminSummary(@NonNull Preference pref, @NonNull Context context) {
+            boolean active = com.termux.app.custom.StudioAdminPrivilegeController.isAdminActive(context);
+            pref.setSummary(active
+                ? "Active · Tap to inspect or revoke Admin privileges inside Termux Studio"
+                : "Inactive · Tap once to grant Device Admin authority (can be revoked in-app anytime)");
         }
 
         private void updateWirelessAdbSummary(@NonNull Preference pref, @NonNull Context context) {

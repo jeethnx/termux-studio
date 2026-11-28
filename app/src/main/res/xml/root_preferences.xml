@@ -324,9 +324,23 @@
             app:iconSpaceReserved="false" />
 
         <Preference
+            app:key="studio_one_tap_admin"
+            app:title="One-Tap Admin Privileges"
+            app:summary="Tap once to grant Device Admin authority, or revoke privileges anytime inside Termux Studio"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
             app:key="studio_usb_adb_bridge"
-            app:title="USB Port, OTG &amp; ADB Bridge"
-            app:summary="Native USB OTG host manager, USB-Serial TCP bridge, raw endpoint transfers &amp; full ADB functions"
+            app:title="Wired USB, OTG &amp; ADB Suite"
+            app:summary="Adaptive Host/Peripheral USB &amp; wired ADB bridge, connected-source telemetry, USB-Serial &amp; SD/USB formatter"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_nfc_hardware_suite"
+            app:title="NFC Tag &amp; Hardware Bridge Suite"
+            app:summary="Read, write, format &amp; automate on-device NFC tags, plus Torch, Sensors, Haptics &amp; IR controls"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

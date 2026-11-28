@@ -17,12 +17,14 @@ public class StudioDeviceAdminReceiver extends DeviceAdminReceiver {
     @Override
     public void onEnabled(@NonNull Context context, @NonNull Intent intent) {
         super.onEnabled(context, intent);
-        Toast.makeText(context, "Termux Studio Device Admin Authority Enabled!", Toast.LENGTH_SHORT).show();
+        StudioAdminPrivilegeController.broadcastAdminStateChanged(context);
+        Toast.makeText(context, "Admin privileges granted", Toast.LENGTH_SHORT).show();
     }
 
     @Override
     public void onDisabled(@NonNull Context context, @NonNull Intent intent) {
         super.onDisabled(context, intent);
-        Toast.makeText(context, "Termux Studio Device Admin Authority Disabled", Toast.LENGTH_SHORT).show();
+        StudioAdminPrivilegeController.broadcastAdminStateChanged(context);
+        Toast.makeText(context, "Admin privileges revoked", Toast.LENGTH_SHORT).show();
     }
 }

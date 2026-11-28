@@ -1223,10 +1223,10 @@ public final class RemoteServerManager {
             return null;
         }
         if (service.getTermuxSessionsSize() >= MAX_SESSIONS) {
-            StudioFontHelper.applyToDialog(activity, new MaterialAlertDialogBuilder(activity)
+            StudioDialogHelper.showThemedDialog(activity, StudioDialogHelper.newThemedBuilder(activity)
                 .setTitle(R.string.title_max_terminals_reached)
                 .setMessage(R.string.msg_max_terminals_reached)
-                .setPositiveButton(android.R.string.ok, null).show());
+                .setPositiveButton(android.R.string.ok, null));
             return null;
         }
 

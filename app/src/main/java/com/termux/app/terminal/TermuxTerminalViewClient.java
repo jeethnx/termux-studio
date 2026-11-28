@@ -765,7 +765,10 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
         LinkedHashSet<CharSequence> urlSet = TermuxUrlUtils.extractUrls(text);
         if (urlSet.isEmpty()) {
-            new AlertDialog.Builder(mActivity).setMessage(R.string.title_select_url_none_found).show();
+            com.termux.app.custom.StudioDialogHelper.showThemedDialog(mActivity,
+                com.termux.app.custom.StudioDialogHelper.newThemedBuilder(mActivity)
+                    .setMessage(R.string.title_select_url_none_found)
+                    .setPositiveButton(android.R.string.ok, null));
             return;
         }
 
@@ -773,23 +776,29 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
         Collections.reverse(Arrays.asList(urls)); // Latest first.
 
         // Click to copy url to clipboard:
-        final AlertDialog dialog = new AlertDialog.Builder(mActivity).setItems(urls, (di, which) -> {
-            String url = (String) urls[which];
-            ShareUtils.copyTextToClipboard(mActivity, url, mActivity.getString(R.string.msg_select_url_copied_to_clipboard));
-        }).setTitle(R.string.title_select_url_dialog).create();
+        final androidx.appcompat.app.AlertDialog dialog = com.termux.app.custom.StudioDialogHelper.newThemedBuilder(mActivity)
+            .setItems(urls, (di, which) -> {
+                String url = (String) urls[which];
+                ShareUtils.copyTextToClipboard(mActivity, url, mActivity.getString(R.string.msg_select_url_copied_to_clipboard));
+            })
+            .setTitle(R.string.title_select_url_dialog)
+            .create();
 
         // Long press to open URL:
         dialog.setOnShowListener(di -> {
-            ListView lv = dialog.getListView(); // this is a ListView with your "buds" in it
-            lv.setOnItemLongClickListener((parent, view, position, id) -> {
-                dialog.dismiss();
-                String url = (String) urls[position];
-                ShareUtils.openUrl(mActivity, url);
-                return true;
-            });
+            ListView lv = dialog.getListView();
+            if (lv != null) {
+                lv.setOnItemLongClickListener((parent, view, position, id) -> {
+                    dialog.dismiss();
+                    String url = (String) urls[position];
+                    ShareUtils.openUrl(mActivity, url);
+                    return true;
+                });
+            }
         });
 
         dialog.show();
+        com.termux.app.custom.StudioDialogHelper.styleCreatedDialog(mActivity, dialog);
     }
 
     public void reportIssueFromTranscript() {

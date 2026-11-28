@@ -306,7 +306,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         searchWrap.setPadding(dp(12), dp(6), dp(10), dp(6));
         GradientDrawable searchBg = new GradientDrawable();
         searchBg.setColor(COLOR_SURFACE);
-        searchBg.setCornerRadius(dp(14));
+        searchBg.setCornerRadius(dp(999));
         searchBg.setStroke(dp(1), COLOR_BORDER);
         searchWrap.setBackground(searchBg);
         LinearLayout.LayoutParams searchWrapLp = new LinearLayout.LayoutParams(
@@ -448,10 +448,10 @@ public class StudioVaultActivity extends AppCompatActivity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(10), dp(6), dp(10), dp(6));
+        box.setPadding(dp(12), dp(7), dp(12), dp(7));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE_ELEVATED);
-        bg.setCornerRadius(dp(12));
+        bg.setCornerRadius(dp(999));
         bg.setStroke(dp(1), COLOR_BORDER);
         box.setBackground(bg);
 
@@ -477,7 +477,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         LinearLayout chip = new LinearLayout(this);
         chip.setOrientation(LinearLayout.HORIZONTAL);
         chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setPadding(dp(10), dp(6), dp(10), dp(6));
+        chip.setPadding(dp(12), dp(6), dp(12), dp(6));
 
         ImageView iv = new ImageView(this);
         iv.setImageDrawable(StudioVaultIcons.createExtraWhite(kind));
@@ -511,7 +511,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         b.setTextColor(textColor);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
-        bg.setCornerRadius(dp(12));
+        bg.setCornerRadius(dp(999));
         if (bgColor == COLOR_SURFACE_ELEVATED) {
             bg.setStroke(dp(1), COLOR_BORDER);
         }
@@ -569,7 +569,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         if (chip == null) return;
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(active ? ((mPalette.primary & 0x00FFFFFF) | 0x33000000) : COLOR_SURFACE);
-        bg.setCornerRadius(dp(11));
+        bg.setCornerRadius(dp(999));
         bg.setStroke(dp(1), active ? mPalette.primary : COLOR_BORDER);
         chip.setBackground(bg);
     }
@@ -579,7 +579,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         mFlagChip.setText(flagOn ? "-v Flag: ON" : "-v Flag: OFF");
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(flagOn ? ((mPalette.primary & 0x00FFFFFF) | 0x33000000) : COLOR_SURFACE);
-        bg.setCornerRadius(dp(11));
+        bg.setCornerRadius(dp(999));
         bg.setStroke(dp(1), flagOn ? mPalette.primary : COLOR_BORDER);
         mFlagChip.setBackground(bg);
         mFlagChip.setTextColor(flagOn ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY);
@@ -691,7 +691,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         tile.setPadding(dp(8), dp(14), dp(8), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(22));
         bg.setStroke(dp(1), COLOR_BORDER);
         tile.setBackground(bg);
 
@@ -732,7 +732,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         row.setPadding(dp(12), dp(12), dp(12), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(14));
+        bg.setCornerRadius(dp(20));
         bg.setStroke(dp(1), COLOR_BORDER);
         row.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -785,7 +785,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(22));
         bg.setStroke(dp(1), COLOR_BORDER);
         card.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -859,7 +859,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         tile.setPadding(dp(8), dp(14), dp(8), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(22));
         bg.setStroke(dp(1), COLOR_BORDER);
         tile.setBackground(bg);
 
@@ -898,7 +898,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         row.setPadding(dp(12), dp(11), dp(12), dp(11));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(14));
+        bg.setCornerRadius(dp(20));
         bg.setStroke(dp(1), COLOR_BORDER);
         row.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -948,7 +948,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         card.setPadding(dp(14), dp(12), dp(14), dp(12));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE);
-        bg.setCornerRadius(dp(16));
+        bg.setCornerRadius(dp(22));
         bg.setStroke(dp(1), COLOR_BORDER);
         card.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -1104,10 +1104,15 @@ public class StudioVaultActivity extends AppCompatActivity {
         btnRow2.setPadding(0, dp(8), 0, 0);
 
         Button editBtn = createSmallChip("Edit");
+        Button mixerBtn = createSmallChip("Byte Mixer");
         Button execBtn = createSmallChip("Run in Terminal");
         Button delBtn = createSmallChip("Delete");
         delBtn.setTextColor(COLOR_DANGER);
         if (!entry.isBinary) btnRow2.addView(editBtn);
+        if (entry.type == NativeSecretSafeStore.EntryType.SCRIPT
+            || entry.type == NativeSecretSafeStore.EntryType.FILE) {
+            btnRow2.addView(mixerBtn);
+        }
         if (entry.type == NativeSecretSafeStore.EntryType.SCRIPT || entry.name.endsWith(".sh") || entry.name.endsWith(".py")) {
             btnRow2.addView(execBtn);
         }
@@ -1121,7 +1126,24 @@ public class StudioVaultActivity extends AppCompatActivity {
         AlertDialog dlg = b.create();
         if (dlg.getWindow() != null) dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dlg.show();
-        StudioFontHelper.applyToDialog(this, dlg);
+        StudioDialogHelper.styleCreatedDialog(this, dlg);
+
+        mixerBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            if (entry.isBinary) {
+                byte[] data = NativeSecretSafeStore.decodeEntryBytes(entry);
+                StudioCodePreviewDialog.CodeType ct =
+                    StudioCodePreviewEngine.classifyPayload(entry.name, data);
+                new StudioCodePreviewDialog(this, ct, null, data, null, entry.name)
+                    .preRenderAndShow(null, null);
+            } else {
+                byte[] utf8 = entry.secretValue.getBytes(StandardCharsets.UTF_8);
+                StudioCodePreviewDialog.CodeType ct =
+                    StudioCodePreviewEngine.classifyPayload(entry.name, utf8);
+                new StudioCodePreviewDialog(this, ct, entry.secretValue, null, null, entry.name)
+                    .preRenderAndShow(null, null);
+            }
+        });
 
         revealBtn.setOnClickListener(v -> {
             if (entry.isBinary) {
@@ -1514,7 +1536,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         AlertDialog dlg = b.create();
         if (dlg.getWindow() != null) dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dlg.show();
-        StudioFontHelper.applyToDialog(this, dlg);
+        StudioDialogHelper.styleCreatedDialog(this, dlg);
 
         Button ok = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
         if (ok != null) {
@@ -1777,7 +1799,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         AlertDialog dlg = b.create();
         if (dlg.getWindow() != null) dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dlg.show();
-        StudioFontHelper.applyToDialog(this, dlg);
+        StudioDialogHelper.styleCreatedDialog(this, dlg);
 
         encSwitch.setOnCheckedChangeListener((v, checked) -> {
             NativeSecretSafeStore.setEncryptionEnabled(this, checked);
@@ -1997,10 +2019,10 @@ public class StudioVaultActivity extends AppCompatActivity {
         et.setTextColor(COLOR_TEXT_PRIMARY);
         et.setTextSize(13.5f);
         et.setInputType(inputType);
-        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        et.setPadding(dp(14), dp(11), dp(14), dp(11));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COLOR_SURFACE_ELEVATED);
-        bg.setCornerRadius(dp(10));
+        bg.setCornerRadius(dp(16));
         bg.setStroke(dp(1), COLOR_BORDER);
         et.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -2021,7 +2043,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         b.setMinimumHeight(0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
         styleSmallChip(b, false);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2033,7 +2055,7 @@ public class StudioVaultActivity extends AppCompatActivity {
     private void styleSmallChip(@NonNull Button b, boolean selected) {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(selected ? ((mPalette.primary & 0x00FFFFFF) | 0x3A000000) : COLOR_SURFACE_ELEVATED);
-        bg.setCornerRadius(dp(10));
+        bg.setCornerRadius(dp(999));
         bg.setStroke(dp(1), selected ? mPalette.primary : COLOR_BORDER);
         b.setBackground(bg);
     }

@@ -223,7 +223,7 @@ public final class NativeSecretSafeDialog {
             if (!handled[0] && onCancelled != null) onCancelled.run();
         });
         dlg.show();
-        StudioFontHelper.applyToDialog(activity, dlg);
+        StudioDialogHelper.styleCreatedDialog(activity, dlg);
 
         Button okBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
         if (okBtn != null) {
@@ -286,7 +286,7 @@ public final class NativeSecretSafeDialog {
             if (!handled[0] && onCancelled != null) onCancelled.run();
         });
         dlg.show();
-        StudioFontHelper.applyToDialog(activity, dlg);
+        StudioDialogHelper.styleCreatedDialog(activity, dlg);
 
         Button okBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
         if (okBtn != null) {
@@ -469,7 +469,7 @@ public final class NativeSecretSafeDialog {
             if (!decided[0]) callback.onChosen(true, null);
         });
         dlg.show();
-        StudioFontHelper.applyToDialog(activity, dlg);
+        StudioDialogHelper.styleCreatedDialog(activity, dlg);
 
         Button ok = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
         if (ok != null) {
@@ -739,10 +739,10 @@ public final class NativeSecretSafeDialog {
         et.setTextSize(13.5f);
         et.setInputType(inputType);
         et.setSingleLine(true);
-        et.setPadding((int) (12 * density), (int) (10 * density), (int) (12 * density), (int) (10 * density));
+        et.setPadding((int) (14 * density), (int) (11 * density), (int) (14 * density), (int) (11 * density));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF1F242B);
-        bg.setCornerRadius(10f * density);
+        bg.setColor(0xFF222730);
+        bg.setCornerRadius(16f * density);
         bg.setStroke((int) (1f * density), 0xFF333B45);
         et.setBackground(bg);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(

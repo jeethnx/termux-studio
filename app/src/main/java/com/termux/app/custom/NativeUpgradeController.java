@@ -81,6 +81,15 @@ public class NativeUpgradeController {
     private View mAiIconContainer;
     private ImageView mIconAi;
     private View mIconAiDot;
+    private View mBlankAdminBtn;
+    private View mBlankAdminPill;
+    private final android.content.BroadcastReceiver mAdminStateReceiver = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, Intent intent) {
+            refreshStatusIcons();
+        }
+    };
+    private boolean mAdminReceiverRegistered = false;
     private StudioAiPanelController mAiPanelController;
     private StudioAiCopilotEngine mAiCopilotEngine;
     private StudioCodePreviewEngine mCodePreviewEngine;
@@ -185,6 +194,13 @@ public class NativeUpgradeController {
         registerAdbSettingsObserver();
         registerShizukuListeners();
         StudioUsbOtgBridge.getInstance(mActivity).addListener(mUsbBridgeListener);
+        try {
+            android.content.IntentFilter adminFilter =
+                new android.content.IntentFilter(StudioAdminPrivilegeController.ACTION_ADMIN_STATE_CHANGED);
+            androidx.core.content.ContextCompat.registerReceiver(
+                mActivity, mAdminStateReceiver, adminFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
+            mAdminReceiverRegistered = true;
+        } catch (Throwable ignored) {}
 
         // The terminal colors were already loaded by TermuxTerminalSessionActivityClient.onCreate()
         // using the current preference value, so just record it.
@@ -243,6 +259,10 @@ public class NativeUpgradeController {
         StudioErrorLogManager.getInstance(mActivity).stopWatching();
         StudioErrorLogManager.getInstance(mActivity).removeListener(mErrorLogListener);
         StudioUsbOtgBridge.getInstance(mActivity).removeListener(mUsbBridgeListener);
+        if (mAdminReceiverRegistered) {
+            try { mActivity.unregisterReceiver(mAdminStateReceiver); } catch (Throwable ignored) {}
+            mAdminReceiverRegistered = false;
+        }
         NativeSecretSafeMonitor.getInstance().detach(mActivity);
         if (mErrorLogPanel != null) mErrorLogPanel.detach();
         if (mLoadingOverlay != null) mLoadingOverlay.destroy();
@@ -370,6 +390,8 @@ public class NativeUpgradeController {
         mAiIconContainer = mWelcomeHud.findViewById(R.id.icon_status_ai_container);
         mIconAi = mWelcomeHud.findViewById(R.id.icon_status_ai);
         mIconAiDot = mWelcomeHud.findViewById(R.id.icon_status_ai_dot);
+        mBlankAdminBtn = mWelcomeHud.findViewById(R.id.btn_hud_blank_admin);
+        mBlankAdminPill = mWelcomeHud.findViewById(R.id.view_hud_blank_admin_pill);
         mTvTerminalFact = mWelcomeHud.findViewById(R.id.tv_terminal_fact);
         TextView welcomeTitle = mWelcomeHud.findViewById(R.id.tv_welcome_title);
         if (welcomeTitle != null) {
@@ -444,6 +466,15 @@ public class NativeUpgradeController {
                 boolean nowOn = StudioErrorLogManager.getInstance(mActivity).toggleEnabled();
                 mActivity.showToast(nowOn ? "Error log recording on" : "Error log recording off", true);
                 refreshErrorLogIcon();
+                return true;
+            });
+        }
+        if (mBlankAdminBtn != null) {
+            mBlankAdminBtn.setOnClickListener(v ->
+                StudioAdminPrivilegeController.onBlankAdminButtonClicked(mActivity, this::refreshStatusIcons));
+            mBlankAdminBtn.setOnLongClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                StudioAdminPrivilegeController.showAdminControlDialog(mActivity, this::refreshStatusIcons);
                 return true;
             });
         }
@@ -963,8 +994,28 @@ public class NativeUpgradeController {
         if (!aiActivated && mAiPanelController != null && mAiPanelController.isOpen()) {
             mAiPanelController.setMode(StudioAiPanelController.Mode.CLOSED);
         }
+        refreshBlankAdminPill();
         updateRightEdgeGestureExclusion();
         refreshErrorLogIcon();
+    }
+
+    private void refreshBlankAdminPill() {
+        if (mBlankAdminPill == null) return;
+        boolean adminActive = StudioAdminPrivilegeController.isAdminActive(mActivity);
+        StudioThemeEngine.Palette palette = StudioThemeEngine.getActivePalette(mActivity);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(StudioThemeEngine.dpToPx(mActivity, 999));
+        if (adminActive) {
+            bg.setColor(palette.primary);
+            bg.setStroke(StudioThemeEngine.dpToPx(mActivity, 1), 0xFFFFFFFF);
+            mBlankAdminPill.setAlpha(1.0f);
+        } else {
+            bg.setColor(0xFF1F242B);
+            bg.setStroke(StudioThemeEngine.dpToPx(mActivity, 1.2f), 0xFF7B8594);
+            mBlankAdminPill.setAlpha(0.90f);
+        }
+        mBlankAdminPill.setBackground(bg);
     }
 
     /**
