@@ -167,9 +167,13 @@ public final class StudioNfcHardwareEngine {
 
     @Nullable private volatile WeakReference<Tag> mLastTagRef;
     @Nullable private volatile JSONObject mLastTagJson;
+    @Nullable private volatile NdefMessage mLastNdefMessage;
     @Nullable private volatile PendingTagAction mPendingAction;
     @Nullable private volatile String mLastActionResult;
     private volatile boolean mReaderModeActive = false;
+    private static final String KEY_TAG_HISTORY_JSON = "nfc_tag_history_v1";
+    public static final String MIME_WIFI_WSC = "application/vnd.wfa.wsc";
+    public static final String MIME_VCARD = "text/vcard";
 
     // Torch state
     @Nullable private volatile String mTorchCameraId;
@@ -337,6 +341,7 @@ public final class StudioNfcHardwareEngine {
 
         JSONObject snapshot = inspectTagToJson(tag);
         mLastTagJson = snapshot;
+        recordTagHistory(snapshot);
         String uidHex = snapshot.optString("uid", "");
         String primaryText = snapshot.optString("primary_text", "");
         mLastActionResult = "Read NFC Tag " + uidHex
@@ -495,6 +500,7 @@ public final class StudioNfcHardwareEngine {
                 }
 
                 if (msg != null) {
+                    mLastNdefMessage = msg;
                     JSONObject decoded = decodeNdefMessageToJson(msg);
                     out.put("records", decoded.optJSONArray("records"));
                     out.put("primary_text", decoded.optString("primary_text", ""));
@@ -622,6 +628,161 @@ public final class StudioNfcHardwareEngine {
             "Write Termux Task Tag ('" + label + "')",
             new NdefMessage(new NdefRecord[]{taskRec}),
             null));
+    }
+
+    /**
+     * Builds a standard Wi-Fi Alliance WSC ({@code application/vnd.wfa.wsc}) binary credential
+     * payload so tapping the written NFC tag prompts Android devices to join the Wi-Fi network.
+     */
+    @NonNull
+    public static byte[] buildWifiWscPayload(@NonNull String ssid, @NonNull String password, boolean openNetwork) {
+        byte[] ssidBytes = ssid.getBytes(StandardCharsets.UTF_8);
+        byte[] passBytes = openNetwork ? new byte[0] : password.getBytes(StandardCharsets.UTF_8);
+        int authType = openNetwork ? 0x0001 : 0x0020; // OPEN vs WPA2-Personal
+        int encType = openNetwork ? 0x0001 : 0x0008;  // NONE vs AES
+
+        int innerLen = (4 + 1) // Network Index (0x1026)
+            + (4 + ssidBytes.length) // SSID (0x1045)
+            + (4 + 2) // Auth Type (0x1003)
+            + (4 + 2) // Enc Type (0x100F)
+            + (4 + passBytes.length) // Network Key (0x1027)
+            + (4 + 6); // Wildcard MAC (0x1020)
+
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(4 + innerLen).order(java.nio.ByteOrder.BIG_ENDIAN);
+        // Credential Container (0x100E)
+        buf.putShort((short) 0x100E).putShort((short) innerLen);
+        // Network Index = 1
+        buf.putShort((short) 0x1026).putShort((short) 1).put((byte) 1);
+        // SSID
+        buf.putShort((short) 0x1045).putShort((short) ssidBytes.length).put(ssidBytes);
+        // Auth Type
+        buf.putShort((short) 0x1003).putShort((short) 2).putShort((short) authType);
+        // Encryption Type
+        buf.putShort((short) 0x100F).putShort((short) 2).putShort((short) encType);
+        // Network Key
+        buf.putShort((short) 0x1027).putShort((short) passBytes.length).put(passBytes);
+        // MAC Address FF:FF:FF:FF:FF:FF
+        buf.putShort((short) 0x1020).putShort((short) 6)
+            .put(new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF});
+        return buf.array();
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteWifiTagWrite(@NonNull String ssid,
+                                                                       @NonNull String password,
+                                                                       boolean openNetwork) {
+        byte[] payload = buildWifiWscPayload(ssid.trim(), password, openNetwork);
+        NdefRecord rec = NdefRecord.createMime(MIME_WIFI_WSC, payload);
+        return queueOrExecuteAction(new PendingTagAction(
+            PendingOpKind.WRITE_NDEF,
+            "Write Wi-Fi Tag ('" + ssid.trim() + "')",
+            new NdefMessage(new NdefRecord[]{rec}),
+            null));
+    }
+
+    @NonNull
+    public static String buildVcardPayload(@NonNull String fullName, @NonNull String phone, @NonNull String email) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("BEGIN:VCARD\nVERSION:3.0\n");
+        sb.append("FN:").append(fullName.trim()).append('\n');
+        if (!phone.trim().isEmpty()) sb.append("TEL:").append(phone.trim()).append('\n');
+        if (!email.trim().isEmpty()) sb.append("EMAIL:").append(email.trim()).append('\n');
+        sb.append("END:VCARD");
+        return sb.toString();
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteVcardWrite(@NonNull String fullName,
+                                                                     @NonNull String phone,
+                                                                     @NonNull String email) {
+        String vc = buildVcardPayload(fullName, phone, email);
+        NdefRecord rec = NdefRecord.createMime(MIME_VCARD, vc.getBytes(StandardCharsets.UTF_8));
+        return queueOrExecuteAction(new PendingTagAction(
+            PendingOpKind.WRITE_NDEF,
+            "Write Contact vCard ('" + fullName.trim() + "')",
+            new NdefMessage(new NdefRecord[]{rec}),
+            null));
+    }
+
+    public boolean hasCachedNdefToClone() {
+        return mLastNdefMessage != null;
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult queueOrExecuteCloneLastTag() {
+        NdefMessage cached = mLastNdefMessage;
+        if (cached == null) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1,
+                "Scan a source NFC tag with NDEF records first, then tap Clone.");
+        }
+        mPendingAction = new PendingTagAction(
+            PendingOpKind.WRITE_NDEF,
+            "Clone NDEF (" + cached.toByteArray().length + " B) onto next tag",
+            cached,
+            null);
+        String msg = "Armed: Tap a blank/writable target NFC tag to clone (" + cached.toByteArray().length + " B).";
+        mLastActionResult = msg;
+        notifyListeners(msg);
+        return new StudioUsbOtgBridge.CommandResult(true, 0, msg);
+    }
+
+    private void recordTagHistory(@NonNull JSONObject tagJson) {
+        try {
+            JSONArray existing = new JSONArray(prefs().getString(KEY_TAG_HISTORY_JSON, "[]"));
+            JSONArray next = new JSONArray();
+            JSONObject entry = new JSONObject();
+            entry.put("uid", tagJson.optString("uid", ""));
+            entry.put("primary_text", tagJson.optString("primary_text", ""));
+            entry.put("ndef_type", tagJson.optString("ndef_type", ""));
+            entry.put("timestamp_ms", System.currentTimeMillis());
+            next.put(entry);
+            for (int i = 0; i < existing.length() && next.length() < 20; i++) {
+                next.put(existing.optJSONObject(i));
+            }
+            prefs().edit().putString(KEY_TAG_HISTORY_JSON, next.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    @NonNull
+    public JSONArray getTagHistoryJson() {
+        try {
+            return new JSONArray(prefs().getString(KEY_TAG_HISTORY_JSON, "[]"));
+        } catch (Throwable ignored) {
+            return new JSONArray();
+        }
+    }
+
+    public void clearTagHistory() {
+        prefs().edit().remove(KEY_TAG_HISTORY_JSON).apply();
+        notifyListeners("Cleared NFC scan history");
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setMediaVolumePercent(int percent) {
+        try {
+            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return new StudioUsbOtgBridge.CommandResult(false, 1, "AudioManager unavailable");
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int target = Math.max(0, Math.min(max, Math.round((Math.max(0, Math.min(100, percent)) / 100f) * max)));
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+            return new StudioUsbOtgBridge.CommandResult(true, 0, "Media volume set to " + target + "/" + max);
+        } catch (Throwable t) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Audio volume error: " + t.getMessage());
+        }
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setRingerMode(int mode) {
+        try {
+            AudioManager am = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return new StudioUsbOtgBridge.CommandResult(false, 1, "AudioManager unavailable");
+            am.setRingerMode(mode);
+            String label = mode == AudioManager.RINGER_MODE_SILENT ? "Silent"
+                : (mode == AudioManager.RINGER_MODE_VIBRATE ? "Vibrate" : "Normal");
+            return new StudioUsbOtgBridge.CommandResult(true, 0, "Ringer mode: " + label);
+        } catch (Throwable t) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Ringer mode requires Do Not Disturb access or failed: " + t.getMessage());
+        }
     }
 
     @NonNull

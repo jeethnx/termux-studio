@@ -2187,14 +2187,94 @@ public final class StudioUsbOtgBridge {
                     if (fgActivity == null || fgActivity.isFinishing()) {
                         return new CommandResult(false, 1, "Foreground Termux Studio window required to open UI");
                     }
-                    fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.show(fgActivity));
-                    return new CommandResult(true, 0, "Opened Wired USB, OTG & ADB Suite");
+                    fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.showUsbOtg(fgActivity));
+                    return new CommandResult(true, 0, "Opened USB & OTG Suite");
                 default:
                     return new CommandResult(false, 1, "Unknown usb-bridge subcommand '" + sub + "'. Run 'usb-bridge --help'.");
             }
         } catch (Throwable t) {
             return new CommandResult(false, 1, "usb-bridge error: " + t.getMessage());
         }
+    }
+
+    /** Sends UTF-8 text or hex bytes through an active local USB-Serial TCP bridge and reads immediate reply. */
+    @NonNull
+    public CommandResult sendToActiveSerialBridge(int port, @NonNull String payload, boolean asHex) {
+        if (!mSerialBridges.containsKey(port)) {
+            return new CommandResult(false, 1, "No active USB-Serial TCP bridge on port " + port);
+        }
+        try (java.net.Socket sock = new java.net.Socket("127.0.0.1", port)) {
+            sock.setSoTimeout(700);
+            byte[] tx = asHex ? parseHexBytes(payload) : (payload + "\r\n").getBytes(StandardCharsets.UTF_8);
+            sock.getOutputStream().write(tx);
+            sock.getOutputStream().flush();
+            byte[] rx = new byte[2048];
+            int n = 0;
+            try {
+                n = sock.getInputStream().read(rx);
+            } catch (java.net.SocketTimeoutException ignored) {}
+            if (n > 0) {
+                return new CommandResult(true, 0,
+                    "TX (" + tx.length + " B) -> RX (" + n + " B):\n"
+                        + new String(rx, 0, n, StandardCharsets.UTF_8));
+            }
+            return new CommandResult(true, 0, "TX (" + tx.length + " B) sent to 127.0.0.1:" + port + " (no immediate RX reply)");
+        } catch (Throwable t) {
+            return new CommandResult(false, 1, "Serial send error: " + t.getMessage());
+        }
+    }
+
+    /** Captures a wired target screenshot (when hosting OTG ADB) or local screenshot into Termux tmp dir. */
+    @NonNull
+    public CommandResult captureWiredScreenshotToFile() {
+        File outFile = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH,
+            "wired_adb_screen_" + System.currentTimeMillis() + ".png");
+        try {
+            File bash = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "bash");
+            String shExe = bash.canExecute() ? bash.getAbsolutePath() : "/system/bin/sh";
+            ConnectionRole role = detectConnectionRole();
+            if (role == ConnectionRole.HOSTING_OTG_ADB && isAdbBinaryInstalled()) {
+                CommandResult r = runLocalProcess(Arrays.asList(
+                    shExe, "-c",
+                    "\"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -d exec-out screencap -p > \""
+                        + outFile.getAbsolutePath() + "\""), 15);
+                if (outFile.isFile() && outFile.length() > 128) {
+                    return new CommandResult(true, 0, outFile.getAbsolutePath());
+                }
+                return new CommandResult(false, 1, "Wired target screencap failed: " + r.output);
+            }
+            CommandResult r = runLocalProcess(Arrays.asList(
+                shExe, "-c", "screencap -p \"" + outFile.getAbsolutePath() + "\""), 10);
+            if (outFile.isFile() && outFile.length() > 128) {
+                return new CommandResult(true, 0, outFile.getAbsolutePath());
+            }
+            return new CommandResult(false, 1,
+                "Screencap requires a wired OTG ADB target or elevated shell. " + r.output);
+        } catch (Throwable t) {
+            return new CommandResult(false, 1, "Screenshot capture error: " + t.getMessage());
+        }
+    }
+
+    /** Lists third-party packages on a wired ADB target (or local device when acting as receiver). */
+    @NonNull
+    public CommandResult listWiredThirdPartyPackages() {
+        return runAdaptiveWiredShell("pm list packages -3 | sort", 15);
+    }
+
+    /** Sends a wired power/boot command (`reboot`, `recovery`, `bootloader`, `wake`). */
+    @NonNull
+    public CommandResult runWiredPowerAction(@NonNull String mode) {
+        String clean = mode.trim().toLowerCase(Locale.ROOT);
+        if ("wake".equals(clean)) {
+            return runAdaptiveWiredShell("input keyevent KEYCODE_WAKEUP", 10);
+        }
+        if ("reboot".equals(clean)) {
+            return runAdbCommand(Arrays.asList("-d", "reboot"), 15);
+        }
+        if ("recovery".equals(clean) || "bootloader".equals(clean) || "fastboot".equals(clean)) {
+            return runAdbCommand(Arrays.asList("-d", "reboot", clean), 15);
+        }
+        return new CommandResult(false, 1, "Unknown power action: " + mode);
     }
 
     /** Handles {@code ADB_BRIDGE <subcommand> [args...]} from {@code adb-bridge} CLI. */
@@ -2213,8 +2293,8 @@ public final class StudioUsbOtgBridge {
                 if (fgActivity == null || fgActivity.isFinishing()) {
                     return new CommandResult(false, 1, "Foreground Termux Studio window required to open UI");
                 }
-                fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.show(fgActivity));
-                return new CommandResult(true, 0, "Opened Wired USB, OTG & ADB Suite");
+                fgActivity.runOnUiThread(() -> StudioUsbAdbDialog.showAdb(fgActivity));
+                return new CommandResult(true, 0, "Opened Wired ADB Suite");
             }
             if ("wireless-settings".equals(lower)) {
                 if (fgActivity == null || fgActivity.isFinishing()) {

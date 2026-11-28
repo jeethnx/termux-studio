@@ -218,5 +218,70 @@ public class StudioByteMixerAndUsbTest {
         assertEquals("Backup", rule.label);
         assertEquals("tar -czf ~/b.tgz ~/src", rule.command);
         assertTrue(rule.autoExecute);
+
+        // Wi-Fi WSC TLV builder (WPA2-Personal & Open)
+        byte[] wscWpa = StudioNfcHardwareEngine.buildWifiWscPayload("StudioNet", "Secret1234", false);
+        assertTrue(wscWpa.length > 20);
+        // Credential TLV header = 0x10 0x0E
+        assertEquals(0x10, wscWpa[0] & 0xFF);
+        assertEquals(0x0E, wscWpa[1] & 0xFF);
+        String wscText = new String(wscWpa, StandardCharsets.UTF_8);
+        assertTrue(wscText.contains("StudioNet"));
+        assertTrue(wscText.contains("Secret1234"));
+
+        byte[] wscOpen = StudioNfcHardwareEngine.buildWifiWscPayload("GuestWiFi", "", true);
+        assertTrue(new String(wscOpen, StandardCharsets.UTF_8).contains("GuestWiFi"));
+
+        // vCard 3.0 payload builder
+        String vc = StudioNfcHardwareEngine.buildVcardPayload("TJ Studio", "+15551234", "tj@termux.dev");
+        assertTrue(vc.contains("BEGIN:VCARD"));
+        assertTrue(vc.contains("FN:TJ Studio"));
+        assertTrue(vc.contains("TEL:+15551234"));
+        assertTrue(vc.contains("EMAIL:tj@termux.dev"));
+        assertTrue(vc.contains("END:VCARD"));
+    }
+
+    @Test
+    public void vaultCryptographicGeneratorsProduceValidHighEntropySecrets() {
+        String pwd = NativeSecretSafeStore.generateStrongPassword(24, true);
+        assertEquals(24, pwd.length());
+        assertTrue(pwd.matches(".*[A-Z].*"));
+        assertTrue(pwd.matches(".*[a-z].*"));
+        assertTrue(pwd.matches(".*[0-9].*"));
+
+        String pin = NativeSecretSafeStore.generateNumericPin(6);
+        assertEquals(6, pin.length());
+        assertTrue(pin.matches("[0-9]{6}"));
+
+        String api = NativeSecretSafeStore.generateApiToken("ts_live_", 32);
+        assertTrue(api.startsWith("ts_live_"));
+        assertEquals("ts_live_".length() + 32, api.length());
+
+        String key256 = NativeSecretSafeStore.generateEncryptionKeyHex(256);
+        assertEquals(64, key256.length());
+        assertTrue(key256.matches("[0-9A-F]{64}"));
+    }
+
+    @Test
+    public void perServerSshKeyBindingCanonicalKeysAndVaultRefsValidateCleanly() {
+        assertEquals("tj@192.168.1.50:22",
+            NativeSecretSafeStore.buildServerConnectionKey("tj", "192.168.1.50", 22));
+        assertEquals("tj@prod.example.com:2222",
+            NativeSecretSafeStore.buildServerConnectionKey("tj", "PROD.Example.COM", 2222));
+        assertEquals("10.0.0.5:22",
+            NativeSecretSafeStore.buildServerConnectionKey("", "10.0.0.5", 0));
+        assertEquals("root@2001:db8::1:2200",
+            NativeSecretSafeStore.buildServerConnectionKey("root", "[2001:db8::1]", 2200));
+
+        assertTrue(NativeSecretSafeStore.isVaultKeyRef("vault:a1b2c3d4-e5f6"));
+        assertFalse(NativeSecretSafeStore.isVaultKeyRef("vault:"));
+        assertFalse(NativeSecretSafeStore.isVaultKeyRef("~/.ssh/id_ed25519"));
+        assertFalse(NativeSecretSafeStore.isVaultKeyRef(null));
+
+        assertTrue(RemoteServerManager.isValidKeyPath("vault:a1b2c3d4-e5f6"));
+        assertFalse(RemoteServerManager.isValidKeyPath("vault:bad;rm -rf /"));
+        assertTrue(RemoteServerManager.isValidKeyPath("~/.ssh/prod_key"));
+        assertTrue(RemoteServerManager.isValidKeyPath(""));
+        assertEquals("vault:MyKey_01", RemoteServerManager.normalizeKeyPath("vault:MyKey_01"));
     }
 }

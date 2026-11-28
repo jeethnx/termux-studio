@@ -58,6 +58,7 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
     private static final Pattern ISSUED_API_KEY = Pattern.compile("\\b((?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})|(?:ghp_[A-Za-z0-9]{30,})|(?:github_pat_[A-Za-z0-9_]{30,})|(?:hf_[A-Za-z0-9]{25,})|(?:AIza[0-9A-Za-z_-]{30,})|(?:AKIA[0-9A-Z]{16}))\\b");
 
     private static final Pattern NEED_SSH_KEY = Pattern.compile("Permission denied \\(publickey|no such identity|Could not open a connection to your authentication agent", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SSH_TARGET_IN_OUTPUT = Pattern.compile("([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)(?::(\\d{1,5}))?");
     private static final Pattern NEED_API_KEY = Pattern.compile("(?:missing|unset|invalid|required|please set)\\s+([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET))|([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN))\\s+(?:is not set|not found|required|missing)", Pattern.CASE_INSENSITIVE);
 
     private static final String[] REJECT_MARKERS = new String[] {
@@ -281,12 +282,23 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
                 if (!NativeSecretSafeStore.listByType(activity, NativeSecretSafeStore.EntryType.KEY).isEmpty()) {
                     mLastPromptCooldownMs.put(coolKey, now);
                     mPopupInFlight = true;
+                    final String detectedServerKey = extractSshServerKeyFromOutput(tail);
+                    String subtitle = detectedServerKey != null
+                        ? ("Bind a Vault key for " + detectedServerKey)
+                        : "SSH authentication requires an encryption key";
                     NativeSecretSafeDialog.promptKeyNeeded(
                         activity,
-                        "SSH authentication requires an encryption key",
+                        subtitle,
                         chosen -> {
                             mPopupInFlight = false;
-                            injectPrivateKeyIntoSshAgent(activity, session, chosen);
+                            if (detectedServerKey != null) {
+                                NativeSecretSafeStore.saveServerKeyBinding(
+                                    activity,
+                                    detectedServerKey,
+                                    NativeSecretSafeStore.VAULT_KEY_PREFIX + chosen.id
+                                );
+                            }
+                            injectPrivateKeyIntoSshAgent(activity, session, chosen, detectedServerKey);
                         },
                         () -> mPopupInFlight = false
                     );
@@ -295,19 +307,51 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
         }
     }
 
+    @Nullable
+    private static String extractSshServerKeyFromOutput(@NonNull String tail) {
+        String lastMatch = null;
+        Matcher m = SSH_TARGET_IN_OUTPUT.matcher(tail);
+        while (m.find()) {
+            String u = m.group(1);
+            String h = m.group(2);
+            String pStr = m.group(3);
+            if (u == null || h == null) continue;
+            // Skip local Termux/proot prompt hosts like tj@debian, tj@ubuntu, u0_a@localhost
+            String hl = h.toLowerCase(Locale.ROOT);
+            if (hl.equals("localhost") || hl.equals("debian") || hl.equals("ubuntu")
+                || hl.equals("alpine") || hl.equals("termux") || hl.equals("kali")) {
+                continue;
+            }
+            int port = 22;
+            if (pStr != null && !pStr.isEmpty()) {
+                try {
+                    int parsed = Integer.parseInt(pStr);
+                    if (parsed >= 1 && parsed <= 65535) port = parsed;
+                } catch (NumberFormatException ignored) {}
+            }
+            lastMatch = NativeSecretSafeStore.buildServerConnectionKey(u, h, port);
+        }
+        return lastMatch;
+    }
+
     private void injectPrivateKeyIntoSshAgent(@NonNull Activity activity,
                                               @NonNull TerminalSession session,
-                                              @NonNull NativeSecretSafeStore.SafeEntry keyEntry) {
+                                              @NonNull NativeSecretSafeStore.SafeEntry keyEntry,
+                                              @Nullable String boundServerKey) {
         try {
             File tmp = StudioBridgeSupport.tmpDir();
             if (!tmp.isDirectory()) return;
             File tmpKey = new File(tmp, ".vault_key_" + UUID.randomUUID().toString().substring(0, 8));
             String content = keyEntry.secretValue.endsWith("\n") ? keyEntry.secretValue : (keyEntry.secretValue + "\n");
             StudioBridgeSupport.writeFile(tmpKey, content.getBytes(StandardCharsets.UTF_8), 0600);
-            String cmd = "( [ -z \"$SSH_AUTH_SOCK\" ] && eval \"$(ssh-agent -s)\" >/dev/null; ssh-add \""
+            // Short 60-second TTL (-t 60) prevents permanently leaking this key to unrelated future SSH servers.
+            String cmd = "( [ -z \"$SSH_AUTH_SOCK\" ] && eval \"$(ssh-agent -s)\" >/dev/null; ssh-add -t 60 \""
                 + tmpKey.getAbsolutePath() + "\" && rm -f \"" + tmpKey.getAbsolutePath() + "\" )\r";
             writeToSessionSilently(session, cmd);
-            Toast.makeText(activity, "Loaded '" + keyEntry.name + "' into ssh-agent", Toast.LENGTH_SHORT).show();
+            String toastMsg = boundServerKey != null
+                ? ("Bound '" + keyEntry.name + "' to " + boundServerKey + " (loaded 60s)")
+                : ("Loaded '" + keyEntry.name + "' into ssh-agent (60s TTL)");
+            Toast.makeText(activity, toastMsg, Toast.LENGTH_SHORT).show();
         } catch (Throwable t) {
             Toast.makeText(activity, "Failed loading key: " + t.getMessage(), Toast.LENGTH_SHORT).show();
         }

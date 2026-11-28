@@ -66,6 +66,7 @@ public final class StudioTapGestureMapper {
     public static final String ACTION_SECRET_SAFE = "secret_safe";
     public static final String ACTION_BYTE_MIXER_CANVAS = "byte_mixer_canvas";
     public static final String ACTION_USB_OTG_SUITE = "usb_otg_suite";
+    public static final String ACTION_WIRED_ADB_SUITE = "wired_adb_suite";
     public static final String ACTION_NFC_HARDWARE_SUITE = "nfc_hardware_suite";
     public static final String ACTION_ONE_TAP_ADMIN = "one_tap_admin";
     public static final String ACTION_RESET_TERMINAL = "reset_terminal";
@@ -96,9 +97,10 @@ public final class StudioTapGestureMapper {
         new ActionSpec(ACTION_NONE, "Disabled (Off)", "No action triggered on multi-tap"),
         new ActionSpec(ACTION_HINT_MODE, "Hint Mode", "Highlight & navigate URLs, paths, IPs, UUIDs & git hashes"),
         new ActionSpec(ACTION_BYTE_MIXER_CANVAS, "Byte Mixer Canvas", "Open the interactive Byte Mixer Canvas & Sandbox"),
-        new ActionSpec(ACTION_USB_OTG_SUITE, "Wired USB, OTG & ADB Suite", "Adaptive USB Host/Peripheral bridge, wired ADB & SD/USB formatter"),
-        new ActionSpec(ACTION_NFC_HARDWARE_SUITE, "NFC & Hardware Bridge Suite", "Read/write NFC tags, run tag tasks, Torch, Sensors & IR"),
-        new ActionSpec(ACTION_ONE_TAP_ADMIN, "One-Tap Admin Privileges", "Grant Device Admin in one tap or revoke privileges inside app"),
+        new ActionSpec(ACTION_USB_OTG_SUITE, "USB & OTG Suite", "Adaptive USB Host/Peripheral telemetry, Serial & SD/USB formatter"),
+        new ActionSpec(ACTION_WIRED_ADB_SUITE, "Wired ADB Suite", "Bidirectional wired ADB shell, logcat, tunnels & APK install"),
+        new ActionSpec(ACTION_NFC_HARDWARE_SUITE, "NFC & Hardware Suite", "Read, write, clone & automate NFC tags, Torch, Sensors & IR"),
+        new ActionSpec(ACTION_ONE_TAP_ADMIN, "Admin Privileges", "Grant Device Admin in one tap or revoke privileges inside app"),
         new ActionSpec(ACTION_AI_DRAWER, "Atlas AI Chat Drawer", "Slide open the right-side AI chat drawer"),
         new ActionSpec(ACTION_AI_HUD, "Atlas AI Transparent HUD", "Drop down the quick transparent AI prompt box"),
         new ActionSpec(ACTION_WELCOME_HUD, "Toggle Welcome Header", "Summon or hide the top status header"),
@@ -266,7 +268,11 @@ public final class StudioTapGestureMapper {
                 return true;
 
             case ACTION_USB_OTG_SUITE:
-                StudioUsbAdbDialog.show(activity);
+                StudioUsbAdbDialog.showUsbOtg(activity);
+                return true;
+
+            case ACTION_WIRED_ADB_SUITE:
+                StudioUsbAdbDialog.showAdb(activity);
                 return true;
 
             case ACTION_NFC_HARDWARE_SUITE:

@@ -226,7 +226,7 @@ public final class StudioPermissionWizard {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || pm == null || pm.isIgnoringBatteryOptimizations(activity.getPackageName())) grantedGates++;
 
         String msg = grantedGates == totalGates
-            ? "All Quickstart permissions and system gates are granted!\n\nFor elevated ADB/Shizuku privileges or Device Admin, open the Native Authority & Privilege Dashboard."
+            ? "All Quickstart permissions and system gates are granted!\n\nFor elevated ADB/Shizuku privileges, open the Native Authority & Privilege Dashboard."
             : "Quickstart Permissions finished (" + grantedGates + " / " + totalGates + " core system gates enabled).\n\nYou can inspect or self-elevate any remaining privileges in the Native Authority & Privilege Dashboard.";
 
         MaterialAlertDialogBuilder builder = StudioDialogHelper.newThemedBuilder(activity);

@@ -72,13 +72,14 @@ public class StudioVaultActivity extends AppCompatActivity {
     public static final String EXTRA_INITIAL_FOLDER = "initial_folder";
 
     private static final int COLOR_BG = 0xFF101318;
-    private static final int COLOR_SURFACE = 0xFF161B22;
-    private static final int COLOR_SURFACE_ELEVATED = 0xFF1E252E;
-    private static final int COLOR_BORDER = 0xFF2D3540;
+    private static final int COLOR_SURFACE = 0xFF1B1E23;
+    private static final int COLOR_SURFACE_ELEVATED = 0xFF232830;
+    private static final int COLOR_BORDER = 0xFF2D333B;
     private static final int COLOR_TEXT_PRIMARY = 0xFFFFFFFF;
     private static final int COLOR_TEXT_SECONDARY = 0xFF9AA4B2;
     private static final int COLOR_DANGER = 0xFFFF453A;
     private static final int MAX_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MB encrypted vault file limit
+    private static final long CLIPBOARD_AUTO_CLEAR_MS = 45_000L;
 
     private StudioThemeEngine.Palette mPalette;
     private float mDensity;
@@ -86,6 +87,9 @@ public class StudioVaultActivity extends AppCompatActivity {
     @Nullable private String mCurrentFolder = null;
     private String mSearchQuery = "";
     private String mViewMode = NativeSecretSafeStore.VIEW_MODE_GRID;
+    private final android.os.Handler mMainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    @Nullable private Runnable mPendingClipboardClear;
+    @Nullable private String mLastCopiedSecret;
 
     private TextView mHeaderTitle;
     private TextView mHeaderSubtitle;
@@ -95,10 +99,11 @@ public class StudioVaultActivity extends AppCompatActivity {
     private LinearLayout mViewListBtn;
     private LinearLayout mViewPreviewBtn;
     private TextView mFlagChip;
-    private TextView mFlagCmdsChip;
+    private LinearLayout mSubStrip;
     private TextView mBreadcrumbBar;
     private LinearLayout mContentContainer;
     private Button mAddPrimaryBtn;
+    private Button mGenerateBtn;
     private Button mImportFileBtn;
 
     @Nullable private String mPendingBackupPin;
@@ -179,6 +184,59 @@ public class StudioVaultActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (mPendingClipboardClear != null) {
+            mMainHandler.removeCallbacks(mPendingClipboardClear);
+            mPendingClipboardClear = null;
+        }
+    }
+
+    private void copySecretWithAutoClear(@NonNull String label, @NonNull String secret) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null) return;
+        cm.setPrimaryClip(ClipData.newPlainText(label, secret));
+        mLastCopiedSecret = secret;
+        if (mPendingClipboardClear != null) {
+            mMainHandler.removeCallbacks(mPendingClipboardClear);
+        }
+        mPendingClipboardClear = () -> clearClipboardIfMatches(secret);
+        mMainHandler.postDelayed(mPendingClipboardClear, CLIPBOARD_AUTO_CLEAR_MS);
+        Toast.makeText(this, "Copied '" + label + "' (auto-clears in 45s)", Toast.LENGTH_SHORT).show();
+    }
+
+    private void clearClipboardIfMatches(@Nullable String expectedSecret) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return;
+            if (expectedSecret != null && cm.hasPrimaryClip()) {
+                ClipData cd = cm.getPrimaryClip();
+                if (cd != null && cd.getItemCount() > 0) {
+                    CharSequence cur = cd.getItemAt(0).getText();
+                    if (cur != null && !expectedSecret.contentEquals(cur)) return;
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                cm.clearPrimaryClip();
+            } else {
+                cm.setPrimaryClip(ClipData.newPlainText("", ""));
+            }
+            mLastCopiedSecret = null;
+        } catch (Throwable ignored) {}
+    }
+
+    private void lockVaultNow() {
+        clearClipboardIfMatches(mLastCopiedSecret);
+        if (NativeSecretSafeStore.isAuthLockRequired(this)) {
+            mUnlocked = false;
+            mContentContainer.removeAllViews();
+            handleStartupSecurityGate();
+        } else {
+            Toast.makeText(this, "Enable Master PIN Lock in Security to lock Vault", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
     public void onBackPressed() {
         if (!TextUtils.isEmpty(mSearchQuery) && mSearchInput != null) {
             mSearchInput.setText("");
@@ -243,20 +301,27 @@ public class StudioVaultActivity extends AppCompatActivity {
         root.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 1. Top App Bar
+        // 1. Seamless Material 3 Top App Bar
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(COLOR_SURFACE);
-        topBar.setPadding(dp(12), dp(14), dp(12), dp(12));
+        topBar.setBackgroundColor(COLOR_BG);
+        topBar.setPadding(dp(14), dp(14), dp(14), dp(6));
 
         TextView backBtn = new TextView(this);
         backBtn.setText("\u2190");
         backBtn.setTextColor(COLOR_TEXT_PRIMARY);
-        backBtn.setTextSize(22f);
-        backBtn.setPadding(dp(8), dp(4), dp(12), dp(4));
+        backBtn.setTextSize(19f);
+        backBtn.setGravity(Gravity.CENTER);
+        GradientDrawable backBg = new GradientDrawable();
+        backBg.setColor(COLOR_SURFACE);
+        backBg.setCornerRadius(dp(999));
+        backBg.setStroke(dp(1), COLOR_BORDER);
+        backBtn.setBackground(backBg);
         backBtn.setOnClickListener(v -> onBackPressed());
-        topBar.addView(backBtn);
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        backLp.setMargins(0, 0, dp(12), 0);
+        topBar.addView(backBtn, backLp);
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -265,7 +330,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         mHeaderTitle = new TextView(this);
         mHeaderTitle.setText("Secret Vault");
         mHeaderTitle.setTextColor(COLOR_TEXT_PRIMARY);
-        mHeaderTitle.setTextSize(19f);
+        mHeaderTitle.setTextSize(20f);
         mHeaderTitle.setTypeface(Typeface.DEFAULT_BOLD);
         mHeaderTitle.setSingleLine(true);
         mHeaderTitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -273,13 +338,13 @@ public class StudioVaultActivity extends AppCompatActivity {
 
         mHeaderSubtitle = new TextView(this);
         mHeaderSubtitle.setTextColor(mPalette.primaryLight);
-        mHeaderSubtitle.setTextSize(10.5f);
+        mHeaderSubtitle.setTextSize(11f);
         mHeaderSubtitle.setSingleLine(true);
         mHeaderSubtitle.setEllipsize(TextUtils.TruncateAt.END);
         titleCol.addView(mHeaderSubtitle);
         topBar.addView(titleCol);
 
-        // Backup Button (PIN-protected .tsvault export/restore)
+        // Compact curved action pills (Backup & Security)
         LinearLayout backupBtn = createTopActionButton(StudioVaultIcons.Kind.BACKUP, "Backup");
         backupBtn.setOnClickListener(v -> showBackupRestoreDialog());
         LinearLayout.LayoutParams topBtnLp = new LinearLayout.LayoutParams(
@@ -287,23 +352,17 @@ public class StudioVaultActivity extends AppCompatActivity {
         topBtnLp.setMargins(dp(6), 0, 0, 0);
         topBar.addView(backupBtn, topBtnLp);
 
-        // Security / Settings Button (PIN, -v Flag, AI Recovery & Panic Wake Words)
         LinearLayout secBtn = createTopActionButton(StudioVaultIcons.Kind.SHIELD, "Security");
         secBtn.setOnClickListener(v -> showVaultSecurityDialog());
         topBar.addView(secBtn, topBtnLp);
 
         root.addView(topBar);
 
-        // Thin divider
-        View divider = new View(this);
-        divider.setBackgroundColor(COLOR_BORDER);
-        root.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        // 2. Search Bar (supports both file-path searches and standard searches)
+        // 2. Floating Material 3 Search Capsule (supports file-path and standard queries)
         LinearLayout searchWrap = new LinearLayout(this);
         searchWrap.setOrientation(LinearLayout.HORIZONTAL);
         searchWrap.setGravity(Gravity.CENTER_VERTICAL);
-        searchWrap.setPadding(dp(12), dp(6), dp(10), dp(6));
+        searchWrap.setPadding(dp(16), dp(6), dp(12), dp(6));
         GradientDrawable searchBg = new GradientDrawable();
         searchBg.setColor(COLOR_SURFACE);
         searchBg.setCornerRadius(dp(999));
@@ -311,7 +370,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         searchWrap.setBackground(searchBg);
         LinearLayout.LayoutParams searchWrapLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        searchWrapLp.setMargins(dp(14), dp(10), dp(14), dp(8));
+        searchWrapLp.setMargins(dp(14), dp(8), dp(14), dp(10));
 
         mSearchInput = new EditText(this);
         mSearchInput.setHint("Search secrets, files, or paths (/scripts/..., ~/...)");
@@ -320,7 +379,7 @@ public class StudioVaultActivity extends AppCompatActivity {
         mSearchInput.setTextSize(13.5f);
         mSearchInput.setSingleLine(true);
         mSearchInput.setBackground(null);
-        mSearchInput.setPadding(dp(4), dp(6), dp(4), dp(6));
+        mSearchInput.setPadding(dp(2), dp(6), dp(4), dp(6));
         mSearchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -330,7 +389,10 @@ public class StudioVaultActivity extends AppCompatActivity {
                 if (mSearchClearBtn != null) {
                     mSearchClearBtn.setVisibility(mSearchQuery.isEmpty() ? View.GONE : View.VISIBLE);
                 }
-                if (mUnlocked) renderVaultContent();
+                if (mUnlocked) {
+                    refreshBreadcrumbVisibility();
+                    renderVaultContent();
+                }
             }
         });
         searchWrap.addView(mSearchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -339,18 +401,28 @@ public class StudioVaultActivity extends AppCompatActivity {
         mSearchClearBtn.setText("\u2715");
         mSearchClearBtn.setTextColor(COLOR_TEXT_SECONDARY);
         mSearchClearBtn.setTextSize(14f);
-        mSearchClearBtn.setPadding(dp(8), dp(4), dp(6), dp(4));
+        mSearchClearBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
         mSearchClearBtn.setVisibility(View.GONE);
         mSearchClearBtn.setOnClickListener(v -> mSearchInput.setText(""));
         searchWrap.addView(mSearchClearBtn);
 
         root.addView(searchWrap, searchWrapLp);
 
-        // 3. Controls Row: View Mode Switcher (Grid / List / Preview) + Quick -v Flag Toggle
+        // 3. Single Tidy Controls Row: Segmented View Switcher (Grid | List | Preview) + Compact -v Flag Pill
         LinearLayout controlsRow = new LinearLayout(this);
         controlsRow.setOrientation(LinearLayout.HORIZONTAL);
         controlsRow.setGravity(Gravity.CENTER_VERTICAL);
-        controlsRow.setPadding(dp(14), dp(2), dp(14), dp(8));
+        controlsRow.setPadding(dp(14), 0, dp(14), dp(10));
+
+        LinearLayout segWrap = new LinearLayout(this);
+        segWrap.setOrientation(LinearLayout.HORIZONTAL);
+        segWrap.setGravity(Gravity.CENTER_VERTICAL);
+        segWrap.setPadding(dp(3), dp(3), dp(3), dp(3));
+        GradientDrawable segBg = new GradientDrawable();
+        segBg.setColor(COLOR_SURFACE);
+        segBg.setCornerRadius(dp(999));
+        segBg.setStroke(dp(1), COLOR_BORDER);
+        segWrap.setBackground(segBg);
 
         mViewGridBtn = createViewModeChip(StudioVaultIcons.Kind.VIEW_GRID, "Grid", NativeSecretSafeStore.VIEW_MODE_GRID);
         mViewListBtn = createViewModeChip(StudioVaultIcons.Kind.VIEW_LIST, "List", NativeSecretSafeStore.VIEW_MODE_LIST);
@@ -358,38 +430,42 @@ public class StudioVaultActivity extends AppCompatActivity {
 
         LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        modeLp.setMargins(0, 0, dp(6), 0);
-        controlsRow.addView(mViewGridBtn, modeLp);
-        controlsRow.addView(mViewListBtn, modeLp);
-        controlsRow.addView(mViewPreviewBtn, modeLp);
+        segWrap.addView(mViewGridBtn, modeLp);
+        segWrap.addView(mViewListBtn, modeLp);
+        segWrap.addView(mViewPreviewBtn, modeLp);
+        controlsRow.addView(segWrap);
 
         View spacer = new View(this);
         controlsRow.addView(spacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-        // Quick -v Terminal Flag Toggle right inside the Vault interface
+        // Compact -v Flag Pill (tap toggles ON/OFF, long-press edits preferred commands)
         mFlagChip = new TextView(this);
         mFlagChip.setTextSize(11.5f);
         mFlagChip.setTypeface(Typeface.DEFAULT_BOLD);
-        mFlagChip.setPadding(dp(10), dp(6), dp(10), dp(6));
+        mFlagChip.setPadding(dp(12), dp(7), dp(12), dp(7));
         mFlagChip.setOnClickListener(v -> {
             boolean nowOn = !NativeSecretSafeStore.isVaultFlagEnabled(this);
             NativeSecretSafeStore.setVaultFlagEnabled(this, nowOn);
             refreshFlagChips();
             Toast.makeText(this,
-                nowOn ? "Vault -v flag ON (e.g. nano file.txt -v)" : "Vault -v flag OFF",
+                nowOn ? "Vault -v flag ON (long-press to edit commands)" : "Vault -v flag OFF",
                 Toast.LENGTH_SHORT).show();
+        });
+        mFlagChip.setOnLongClickListener(v -> {
+            showPreferredCommandsDialog();
+            return true;
         });
         controlsRow.addView(mFlagChip);
         root.addView(controlsRow);
 
-        // 4. Preferred -v Commands + Breadcrumb strip
-        LinearLayout subStrip = new LinearLayout(this);
-        subStrip.setOrientation(LinearLayout.HORIZONTAL);
-        subStrip.setGravity(Gravity.CENTER_VERTICAL);
-        subStrip.setPadding(dp(16), dp(0), dp(14), dp(8));
+        // 4. Contextual Breadcrumb (shown cleanly only inside a folder or when searching)
+        mSubStrip = new LinearLayout(this);
+        mSubStrip.setOrientation(LinearLayout.HORIZONTAL);
+        mSubStrip.setGravity(Gravity.CENTER_VERTICAL);
+        mSubStrip.setPadding(dp(16), 0, dp(16), dp(8));
 
         mBreadcrumbBar = new TextView(this);
-        mBreadcrumbBar.setTextColor(COLOR_TEXT_SECONDARY);
+        mBreadcrumbBar.setTextColor(mPalette.primaryLight);
         mBreadcrumbBar.setTextSize(12f);
         mBreadcrumbBar.setTypeface(Typeface.MONOSPACE);
         mBreadcrumbBar.setSingleLine(true);
@@ -400,46 +476,53 @@ public class StudioVaultActivity extends AppCompatActivity {
                 refreshHeaderAndContent();
             }
         });
-        subStrip.addView(mBreadcrumbBar, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        mFlagCmdsChip = new TextView(this);
-        mFlagCmdsChip.setTextSize(11f);
-        mFlagCmdsChip.setTextColor(mPalette.primaryLight);
-        mFlagCmdsChip.setPadding(dp(8), dp(4), dp(8), dp(4));
-        mFlagCmdsChip.setOnClickListener(v -> showPreferredCommandsDialog());
-        subStrip.addView(mFlagCmdsChip);
-        root.addView(subStrip);
+        mSubStrip.addView(mBreadcrumbBar, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mSubStrip.setVisibility(View.GONE);
+        root.addView(mSubStrip);
 
         // 5. Scrollable Main Vault Area (Folder View or Folder Contents or Search Results)
         ScrollView scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
         mContentContainer = new LinearLayout(this);
         mContentContainer.setOrientation(LinearLayout.VERTICAL);
-        mContentContainer.setPadding(dp(14), dp(4), dp(14), dp(18));
+        mContentContainer.setPadding(dp(14), dp(2), dp(14), dp(18));
         scrollView.addView(mContentContainer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollView, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 6. Bottom Action Bar (+ Add Secret/Script & Import File)
-        LinearLayout bottomBar = new LinearLayout(this);
-        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
-        bottomBar.setBackgroundColor(COLOR_SURFACE);
-        bottomBar.setPadding(dp(14), dp(10), dp(14), dp(12));
+        // 6. Floating Curved Material 3 Bottom Pill Bar (+ Add, Generate, Import)
+        LinearLayout bottomWrap = new LinearLayout(this);
+        bottomWrap.setOrientation(LinearLayout.HORIZONTAL);
+        bottomWrap.setGravity(Gravity.CENTER_VERTICAL);
+        bottomWrap.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GradientDrawable bottomBg = new GradientDrawable();
+        bottomBg.setColor(COLOR_SURFACE);
+        bottomBg.setCornerRadius(dp(26));
+        bottomBg.setStroke(dp(1), COLOR_BORDER);
+        bottomWrap.setBackground(bottomBg);
+        LinearLayout.LayoutParams bottomLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bottomLp.setMargins(dp(14), dp(4), dp(14), dp(12));
 
-        mAddPrimaryBtn = createActionButton("+ Add Entry", mPalette.primary, 0xFF0A0D10);
+        mAddPrimaryBtn = createActionButton("+ Add", mPalette.primary, 0xFF0A0D10);
         mAddPrimaryBtn.setOnClickListener(v -> showAddEntryDialog());
-        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(0, dp(42), 1.15f);
         addLp.setMargins(0, 0, dp(8), 0);
-        bottomBar.addView(mAddPrimaryBtn, addLp);
+        bottomWrap.addView(mAddPrimaryBtn, addLp);
 
-        mImportFileBtn = createActionButton("Import File", COLOR_SURFACE_ELEVATED, COLOR_TEXT_PRIMARY);
+        mGenerateBtn = createActionButton("Generate", COLOR_SURFACE_ELEVATED, COLOR_TEXT_PRIMARY);
+        mGenerateBtn.setOnClickListener(v -> showSecretGeneratorDialog());
+        LinearLayout.LayoutParams genLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        genLp.setMargins(0, 0, dp(8), 0);
+        bottomWrap.addView(mGenerateBtn, genLp);
+
+        mImportFileBtn = createActionButton("Import", COLOR_SURFACE_ELEVATED, COLOR_TEXT_PRIMARY);
         mImportFileBtn.setOnClickListener(v -> showImportFileOptionsDialog());
-        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        bottomBar.addView(mImportFileBtn, impLp);
+        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(0, dp(42), 0.95f);
+        bottomWrap.addView(mImportFileBtn, impLp);
 
-        root.addView(bottomBar);
+        root.addView(bottomWrap, bottomLp);
         return root;
     }
 
@@ -525,38 +608,47 @@ public class StudioVaultActivity extends AppCompatActivity {
 
     private void refreshHeaderAndContent() {
         mHeaderTitle.setText(mCurrentFolder == null ? "Secret Vault" : mCurrentFolder);
-        String tier = NativeSecretSafeStore.getEncryptionTierLabel(this);
         boolean panicArmed = NativeSecretSafeStore.isPanicSelfDestructArmed(this);
-        mHeaderSubtitle.setText(panicArmed ? tier + " \u00b7 PANIC ARMED" : tier);
+        String backend = NativeSecretSafeStore.getHardwareBackendName(this);
+        String encState = NativeSecretSafeStore.isEncryptionEnabled(this)
+            ? backend + " \u00b7 AES-256-GCM" : "Standard Storage";
+        mHeaderSubtitle.setText(panicArmed ? encState + " \u00b7 PANIC ARMED" : encState);
         mHeaderSubtitle.setTextColor(panicArmed ? COLOR_DANGER : mPalette.primaryLight);
 
-        if (!TextUtils.isEmpty(mSearchQuery)) {
-            mBreadcrumbBar.setText("search:// " + mSearchQuery);
-        } else if (mCurrentFolder == null) {
-            mBreadcrumbBar.setText("vault:// (Tap any folder)");
-        } else {
-            mBreadcrumbBar.setText("\u2190 vault://" + mCurrentFolder + "/");
-        }
+        refreshBreadcrumbVisibility();
 
         if (mCurrentFolder == null) {
-            mAddPrimaryBtn.setText("+ Add Entry");
+            mAddPrimaryBtn.setText("+ Add");
         } else if (NativeSecretSafeStore.FOLDER_API_KEYS.equals(mCurrentFolder)) {
-            mAddPrimaryBtn.setText("+ Add API Key");
+            mAddPrimaryBtn.setText("+ API Key");
         } else if (NativeSecretSafeStore.FOLDER_SCRIPTS.equals(mCurrentFolder)) {
-            mAddPrimaryBtn.setText("+ New Script");
+            mAddPrimaryBtn.setText("+ Script");
         } else if (NativeSecretSafeStore.FOLDER_PINS.equals(mCurrentFolder)) {
-            mAddPrimaryBtn.setText("+ Add PIN");
+            mAddPrimaryBtn.setText("+ PIN");
         } else if (NativeSecretSafeStore.FOLDER_PASSWORDS.equals(mCurrentFolder)) {
-            mAddPrimaryBtn.setText("+ Add Password");
+            mAddPrimaryBtn.setText("+ Password");
         } else if (NativeSecretSafeStore.FOLDER_KEYS.equals(mCurrentFolder)) {
-            mAddPrimaryBtn.setText("+ Add Key");
+            mAddPrimaryBtn.setText("+ Key");
         } else {
-            mAddPrimaryBtn.setText("+ New File");
+            mAddPrimaryBtn.setText("+ File");
         }
 
         updateViewModeChips();
         refreshFlagChips();
         renderVaultContent();
+    }
+
+    private void refreshBreadcrumbVisibility() {
+        if (mSubStrip == null || mBreadcrumbBar == null) return;
+        if (!TextUtils.isEmpty(mSearchQuery)) {
+            mBreadcrumbBar.setText("search:// " + mSearchQuery);
+            mSubStrip.setVisibility(View.VISIBLE);
+        } else if (mCurrentFolder != null) {
+            mBreadcrumbBar.setText("\u2190 vault://" + mCurrentFolder + "/");
+            mSubStrip.setVisibility(View.VISIBLE);
+        } else {
+            mSubStrip.setVisibility(View.GONE);
+        }
     }
 
     private void updateViewModeChips() {
@@ -568,26 +660,21 @@ public class StudioVaultActivity extends AppCompatActivity {
     private void styleModeChip(@Nullable LinearLayout chip, boolean active) {
         if (chip == null) return;
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(active ? ((mPalette.primary & 0x00FFFFFF) | 0x33000000) : COLOR_SURFACE);
+        bg.setColor(active ? ((mPalette.primary & 0x00FFFFFF) | 0x38000000) : 0x00000000);
         bg.setCornerRadius(dp(999));
-        bg.setStroke(dp(1), active ? mPalette.primary : COLOR_BORDER);
+        if (active) bg.setStroke(dp(1), mPalette.primary);
         chip.setBackground(bg);
     }
 
     private void refreshFlagChips() {
         boolean flagOn = NativeSecretSafeStore.isVaultFlagEnabled(this);
-        mFlagChip.setText(flagOn ? "-v Flag: ON" : "-v Flag: OFF");
+        mFlagChip.setText(flagOn ? "-v ON" : "-v OFF");
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(flagOn ? ((mPalette.primary & 0x00FFFFFF) | 0x33000000) : COLOR_SURFACE);
         bg.setCornerRadius(dp(999));
         bg.setStroke(dp(1), flagOn ? mPalette.primary : COLOR_BORDER);
         mFlagChip.setBackground(bg);
         mFlagChip.setTextColor(flagOn ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY);
-
-        List<String> cmds = NativeSecretSafeStore.getVaultFlagCommands(this);
-        String preview = cmds.size() <= 3 ? TextUtils.join(", ", cmds)
-            : cmds.get(0) + ", " + cmds.get(1) + " +" + (cmds.size() - 2);
-        mFlagCmdsChip.setText("Cmds: " + preview + " \u270e");
     }
 
     private void renderVaultContent() {
@@ -1063,9 +1150,25 @@ public class StudioVaultActivity extends AppCompatActivity {
         box.setPadding(dp(20), dp(10), dp(20), dp(6));
 
         TextView pathTv = new TextView(this);
-        pathTv.setText("Path: " + entry.getDisplayPath()
-            + "\nProtection: " + (entry.hasCustomPin() ? "Custom Item PIN" : "Vault Master PIN")
-            + " \u00b7 Updated " + formatDate(entry.updatedAtMs));
+        StringBuilder metaText = new StringBuilder();
+        metaText.append("Path: ").append(entry.getDisplayPath())
+            .append("\nProtection: ").append(entry.hasCustomPin() ? "Custom Item PIN" : "Vault Master PIN")
+            .append(" \u00b7 Updated ").append(formatDate(entry.updatedAtMs));
+        if (entry.type == NativeSecretSafeStore.EntryType.KEY) {
+            List<String> boundServers = NativeSecretSafeStore.getBoundServersForKey(this, entry);
+            metaText.append("\nBound servers: ");
+            if (boundServers.isEmpty()) {
+                metaText.append("None (bind in Remote Servers)");
+            } else {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < boundServers.size(); i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(boundServers.get(i));
+                }
+                metaText.append(sb);
+            }
+        }
+        pathTv.setText(metaText.toString());
         pathTv.setTextColor(COLOR_TEXT_SECONDARY);
         pathTv.setTextSize(11.5f);
         pathTv.setPadding(0, 0, 0, dp(10));
@@ -1104,11 +1207,13 @@ public class StudioVaultActivity extends AppCompatActivity {
         btnRow2.setPadding(0, dp(8), 0, 0);
 
         Button editBtn = createSmallChip("Edit");
+        Button moveBtn = createSmallChip("Move");
         Button mixerBtn = createSmallChip("Byte Mixer");
-        Button execBtn = createSmallChip("Run in Terminal");
+        Button execBtn = createSmallChip("Run");
         Button delBtn = createSmallChip("Delete");
         delBtn.setTextColor(COLOR_DANGER);
         if (!entry.isBinary) btnRow2.addView(editBtn);
+        btnRow2.addView(moveBtn);
         if (entry.type == NativeSecretSafeStore.EntryType.SCRIPT
             || entry.type == NativeSecretSafeStore.EntryType.FILE) {
             btnRow2.addView(mixerBtn);
@@ -1161,11 +1266,12 @@ public class StudioVaultActivity extends AppCompatActivity {
                 Toast.makeText(this, "Binary file — use Export File instead", Toast.LENGTH_SHORT).show();
                 return;
             }
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText(entry.name, entry.secretValue));
-                Toast.makeText(this, "Copied '" + entry.name + "'", Toast.LENGTH_SHORT).show();
-            }
+            copySecretWithAutoClear(entry.name, entry.secretValue);
+        });
+
+        moveBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            showMoveToFolderDialog(entry);
         });
 
         pinModeBtn.setOnClickListener(v -> {
@@ -1381,10 +1487,11 @@ public class StudioVaultActivity extends AppCompatActivity {
     private void showImportFileOptionsDialog() {
         String[] options = {
             "Pick File from Device Storage",
-            "Import File from Termux Path (~/) "
+            "Import File from Termux Path (~/)",
+            "Create Custom Folder"
         };
         MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(this);
-        b.setTitle("Import & Lock File in Vault")
+        b.setTitle("Import or Organize")
             .setItems(options, (d, which) -> {
                 if (which == 0) {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1395,12 +1502,154 @@ public class StudioVaultActivity extends AppCompatActivity {
                     } catch (ActivityNotFoundException e) {
                         Toast.makeText(this, "No document picker available", Toast.LENGTH_SHORT).show();
                     }
-                } else {
+                } else if (which == 1) {
                     showImportTermuxPathDialog();
+                } else {
+                    showCreateCustomFolderDialog();
                 }
             })
             .setNegativeButton("Cancel", null);
         StudioDialogHelper.showThemedDialog(b);
+    }
+
+    private void showCreateCustomFolderDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(10), dp(20), dp(4));
+        EditText nameInput = createDialogInput("Folder name (e.g. Cloud Servers, SSH Keys)",
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        box.addView(nameInput);
+
+        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(this);
+        b.setTitle("New Vault Folder")
+            .setView(box)
+            .setPositiveButton("Create", (d, w) -> {
+                String folder = nameInput.getText().toString().trim();
+                if (NativeSecretSafeStore.addCustomFolder(this, folder)) {
+                    mCurrentFolder = null;
+                    refreshHeaderAndContent();
+                    Toast.makeText(this, "Created folder '" + folder + "'", Toast.LENGTH_SHORT).show();
+                }
+            })
+            .setNegativeButton("Cancel", null);
+        StudioDialogHelper.showThemedDialog(b);
+    }
+
+    private void showMoveToFolderDialog(@NonNull NativeSecretSafeStore.SafeEntry entry) {
+        List<String> folders = NativeSecretSafeStore.listFolders(this);
+        String[] items = folders.toArray(new String[0]);
+        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(this);
+        b.setTitle("Move '" + entry.name + "' to Folder")
+            .setItems(items, (d, which) -> {
+                String target = items[which];
+                if (NativeSecretSafeStore.moveEntryToFolder(this, entry.id, target)) {
+                    refreshHeaderAndContent();
+                    Toast.makeText(this, "Moved to '" + target + "'", Toast.LENGTH_SHORT).show();
+                }
+            })
+            .setNegativeButton("Cancel", null);
+        StudioDialogHelper.showThemedDialog(b);
+    }
+
+    /**
+     * Curved Material 3 Cryptographic Secret Generator: generates high-entropy Passwords,
+     * Numeric PINs, API Tokens, or 256-bit Hex Encryption Keys via SecureRandom and saves in 1 tap.
+     */
+    private void showSecretGeneratorDialog() {
+        final int[] mode = {0}; // 0=Password, 1=PIN, 2=API Token, 3=256-bit Hex Key
+        final String[] currentValue = {NativeSecretSafeStore.generateStrongPassword(20, true)};
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(10), dp(20), dp(6));
+
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRow.setPadding(0, 0, 0, dp(10));
+        String[] modeLabels = {"Password", "PIN", "API Key", "256-bit Key"};
+        Button[] modeBtns = new Button[modeLabels.length];
+
+        TextView previewTv = new TextView(this);
+        previewTv.setTypeface(Typeface.MONOSPACE);
+        previewTv.setTextSize(13.5f);
+        previewTv.setTextColor(COLOR_TEXT_PRIMARY);
+        previewTv.setPadding(dp(14), dp(14), dp(14), dp(14));
+        GradientDrawable prevBg = new GradientDrawable();
+        prevBg.setColor(COLOR_BG);
+        prevBg.setCornerRadius(dp(18));
+        prevBg.setStroke(dp(1), COLOR_BORDER);
+        previewTv.setBackground(prevBg);
+        previewTv.setText(currentValue[0]);
+
+        EditText nameInput = createDialogInput("Label to save (e.g. Production DB, Stripe Key)",
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+
+        Runnable regenerate = () -> {
+            if (mode[0] == 0) {
+                currentValue[0] = NativeSecretSafeStore.generateStrongPassword(20, true);
+            } else if (mode[0] == 1) {
+                currentValue[0] = NativeSecretSafeStore.generateNumericPin(6);
+            } else if (mode[0] == 2) {
+                currentValue[0] = NativeSecretSafeStore.generateApiToken("ts_live_", 36);
+            } else {
+                currentValue[0] = NativeSecretSafeStore.generateEncryptionKeyHex(256);
+            }
+            previewTv.setText(currentValue[0]);
+        };
+
+        for (int i = 0; i < modeLabels.length; i++) {
+            final int idx = i;
+            Button mb = createSmallChip(modeLabels[i]);
+            modeBtns[i] = mb;
+            styleSmallChip(mb, i == 0);
+            mb.setOnClickListener(v -> {
+                mode[0] = idx;
+                for (int j = 0; j < modeBtns.length; j++) styleSmallChip(modeBtns[j], j == idx);
+                regenerate.run();
+            });
+            modeRow.addView(mb);
+        }
+        box.addView(modeRow);
+        box.addView(previewTv);
+
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setPadding(0, dp(10), 0, dp(10));
+        Button regenBtn = createSmallChip("Regenerate");
+        Button copyBtn = createSmallChip("Copy (45s)");
+        regenBtn.setOnClickListener(v -> regenerate.run());
+        copyBtn.setOnClickListener(v -> copySecretWithAutoClear(modeLabels[mode[0]], currentValue[0]));
+        actionRow.addView(regenBtn);
+        actionRow.addView(copyBtn);
+        box.addView(actionRow);
+        box.addView(nameInput);
+
+        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(this);
+        b.setTitle("Cryptographic Generator")
+            .setView(box)
+            .setPositiveButton("Save to Vault", (d, w) -> {
+                String label = nameInput.getText().toString().trim();
+                NativeSecretSafeStore.EntryType t;
+                if (mode[0] == 0) t = NativeSecretSafeStore.EntryType.PASSWORD;
+                else if (mode[0] == 1) t = NativeSecretSafeStore.EntryType.PIN;
+                else if (mode[0] == 2) t = NativeSecretSafeStore.EntryType.API_KEY;
+                else t = NativeSecretSafeStore.EntryType.KEY;
+                if (label.isEmpty()) label = "Generated " + modeLabels[mode[0]];
+                String folder = mCurrentFolder != null ? mCurrentFolder : t.defaultFolder();
+                NativeSecretSafeStore.SafeEntry entry = new NativeSecretSafeStore.SafeEntry(
+                    UUID.randomUUID().toString(), t, label, currentValue[0],
+                    label.toLowerCase(Locale.ROOT), NativeSecretSafeStore.sha256Short(currentValue[0]),
+                    System.currentTimeMillis(), folder, "vault://" + folder + "/" + label,
+                    "text/plain", false, true, "", "", "");
+                NativeSecretSafeStore.upsertEntry(this, entry);
+                refreshHeaderAndContent();
+                Toast.makeText(this, "Saved '" + label + "' to " + folder, Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("Close", null);
+        AlertDialog dlg = b.create();
+        if (dlg.getWindow() != null) dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dlg.show();
+        StudioDialogHelper.styleCreatedDialog(this, dlg);
     }
 
     private void showImportTermuxPathDialog() {
@@ -1694,59 +1943,64 @@ public class StudioVaultActivity extends AppCompatActivity {
         box.setPadding(dp(18), dp(12), dp(18), dp(12));
         sv.addView(box);
 
-        // 1. Hardware Encryption Toggle + Re-Key
-        SwitchCompat encSwitch = addSecuritySwitchRow(box,
+        // 1. Lock & Encryption Card
+        LinearLayout encCard = createSecurityGroupCard();
+        SwitchCompat encSwitch = addSecuritySwitchRow(encCard,
             "Hardware Encryption (AES-256-GCM)",
             NativeSecretSafeStore.getHardwareBackendName(this) + " + HKDF-SHA512",
             NativeSecretSafeStore.isEncryptionEnabled(this));
 
-        // 2. Master PIN & Biometric Lock
-        SwitchCompat pinSwitch = addSecuritySwitchRow(box,
+        SwitchCompat pinSwitch = addSecuritySwitchRow(encCard,
             "Master PIN & Biometric Lock",
             "Required to open vault, auto-fill secrets & run -v vault files",
             NativeSecretSafeStore.isPinLockEnabled(this));
 
-        Button changePinBtn = createSmallChip(NativeSecretSafeStore.hasSafePin(this) ? "Change Master PIN" : "Set Master PIN");
-        Button rekeyBtn = createSmallChip("Rotate 256-bit Key");
+        Button changePinBtn = createSmallChip(NativeSecretSafeStore.hasSafePin(this) ? "Change PIN" : "Set PIN");
+        Button rekeyBtn = createSmallChip("Rotate Key");
+        Button lockNowBtn = createSmallChip("Lock Now");
+        Button clearClipBtn = createSmallChip("Clear Clip");
         LinearLayout keyBtns = new LinearLayout(this);
         keyBtns.setOrientation(LinearLayout.HORIZONTAL);
-        keyBtns.setPadding(0, dp(4), 0, dp(10));
+        keyBtns.setPadding(0, dp(6), 0, dp(2));
         keyBtns.addView(changePinBtn);
         keyBtns.addView(rekeyBtn);
-        box.addView(keyBtns);
+        keyBtns.addView(lockNowBtn);
+        encCard.addView(keyBtns);
 
-        // 3. Vault -v Terminal Flag
-        SwitchCompat flagSwitch = addSecuritySwitchRow(box,
+        LinearLayout clipRow = new LinearLayout(this);
+        clipRow.setOrientation(LinearLayout.HORIZONTAL);
+        clipRow.setPadding(0, dp(6), 0, 0);
+        clipRow.addView(clearClipBtn);
+        encCard.addView(clipRow);
+        box.addView(encCard);
+
+        // 2. Terminal -v Integration Card
+        LinearLayout cliCard = createSecurityGroupCard();
+        SwitchCompat flagSwitch = addSecuritySwitchRow(cliCard,
             "Terminal -v Vault Flag",
-            "Save/lock edited files & scripts directly into Vault (e.g. nano file.txt -v)",
+            "Commands: " + NativeSecretSafeStore.getVaultFlagCommandsCsv(this),
             NativeSecretSafeStore.isVaultFlagEnabled(this));
-
         Button editCmdsBtn = createSmallChip("Edit Preferred Commands");
-        box.addView(editCmdsBtn);
+        cliCard.addView(editCmdsBtn);
+        box.addView(cliCard);
 
-        // Divider
-        View div1 = new View(this);
-        div1.setBackgroundColor(COLOR_BORDER);
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-        divLp.setMargins(0, dp(12), 0, dp(10));
-        box.addView(div1, divLp);
-
-        // 4. AI Backup Passcode (Recovery Wake Word)
+        // 3. AI Wake Words Card (Recovery & Manually-Armed Panic Self-Destruct)
+        LinearLayout wakeCard = createSecurityGroupCard();
         TextView aiRecTitle = new TextView(this);
-        aiRecTitle.setText("AI Backup Passcode (Recovery Wake Word)");
+        aiRecTitle.setText("AI Backup Passcode (Recovery)");
         aiRecTitle.setTextColor(COLOR_TEXT_PRIMARY);
         aiRecTitle.setTextSize(13.5f);
         aiRecTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(aiRecTitle);
+        wakeCard.addView(aiRecTitle);
 
         TextView aiRecSub = new TextView(this);
         aiRecSub.setText(NativeSecretSafeStore.hasAiRecoveryWakeWord(this)
-            ? "Configured \u00b7 Typing this wake word in the AI chatbox removes PIN, biometric lock & passwords."
-            : "Not set \u00b7 Set a secret phrase to type into AI chatbox to remove PIN/biometric locks if locked out.");
+            ? "Configured \u00b7 Typing in AI chatbox removes PIN & biometric locks."
+            : "Not set \u00b7 Secret phrase for AI chatbox lock recovery.");
         aiRecSub.setTextColor(COLOR_TEXT_SECONDARY);
         aiRecSub.setTextSize(11.5f);
         aiRecSub.setPadding(0, dp(2), 0, dp(6));
-        box.addView(aiRecSub);
+        wakeCard.addView(aiRecSub);
 
         LinearLayout recRow = new LinearLayout(this);
         recRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1754,29 +2008,29 @@ public class StudioVaultActivity extends AppCompatActivity {
         Button clearRecBtn = createSmallChip("Clear");
         recRow.addView(setRecBtn);
         if (NativeSecretSafeStore.hasAiRecoveryWakeWord(this)) recRow.addView(clearRecBtn);
-        box.addView(recRow);
+        wakeCard.addView(recRow);
 
-        // Divider
         View div2 = new View(this);
         div2.setBackgroundColor(COLOR_BORDER);
-        box.addView(div2, divLp);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.setMargins(0, dp(10), 0, dp(10));
+        wakeCard.addView(div2, divLp);
 
-        // 5. Manually-Armed Panic Self-Destruct Wake Word
         TextView panicTitle = new TextView(this);
         panicTitle.setText("Panic Self-Destruct Wake Word");
         panicTitle.setTextColor(COLOR_DANGER);
         panicTitle.setTextSize(13.5f);
         panicTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(panicTitle);
+        wakeCard.addView(panicTitle);
 
         TextView panicSub = new TextView(this);
         panicSub.setText(NativeSecretSafeStore.hasAiPanicWakeWord(this)
-            ? "Phrase configured \u00b7 Must be manually ARMED below. When armed & typed in AI chatbox, permanently shreds the vault."
-            : "Not set \u00b7 Configure a separate wake word for permanent vault self-destruct (must be manually armed).");
+            ? "Configured \u00b7 Must be manually ARMED below to shred vault from AI chatbox."
+            : "Not set \u00b7 Separate wake word for permanent vault self-destruct.");
         panicSub.setTextColor(COLOR_TEXT_SECONDARY);
         panicSub.setTextSize(11.5f);
         panicSub.setPadding(0, dp(2), 0, dp(6));
-        box.addView(panicSub);
+        wakeCard.addView(panicSub);
 
         LinearLayout panicRow = new LinearLayout(this);
         panicRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1784,22 +2038,32 @@ public class StudioVaultActivity extends AppCompatActivity {
         Button clearPanicBtn = createSmallChip("Clear");
         panicRow.addView(setPanicBtn);
         if (NativeSecretSafeStore.hasAiPanicWakeWord(this)) panicRow.addView(clearPanicBtn);
-        box.addView(panicRow);
+        wakeCard.addView(panicRow);
 
-        SwitchCompat armPanicSwitch = addSecuritySwitchRow(box,
+        SwitchCompat armPanicSwitch = addSecuritySwitchRow(wakeCard,
             "ARM Panic Self-Destruct",
-            "OFF by default \u00b7 Manually arm to enable AI chatbox self-destruct wake word",
+            "OFF by default \u00b7 Manually arm to enable AI chatbox self-destruct",
             NativeSecretSafeStore.isPanicSelfDestructArmed(this));
         armPanicSwitch.setEnabled(NativeSecretSafeStore.hasAiPanicWakeWord(this));
+        box.addView(wakeCard);
 
         MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(this);
-        b.setTitle("Vault Security & Wake Words")
+        b.setTitle("Vault Security")
             .setView(sv)
             .setPositiveButton("Done", (d, w) -> refreshHeaderAndContent());
         AlertDialog dlg = b.create();
         if (dlg.getWindow() != null) dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dlg.show();
         StudioDialogHelper.styleCreatedDialog(this, dlg);
+
+        lockNowBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            lockVaultNow();
+        });
+        clearClipBtn.setOnClickListener(v -> {
+            clearClipboardIfMatches(null);
+            Toast.makeText(this, "Clipboard cleared", Toast.LENGTH_SHORT).show();
+        });
 
         encSwitch.setOnCheckedChangeListener((v, checked) -> {
             NativeSecretSafeStore.setEncryptionEnabled(this, checked);
@@ -1960,6 +2224,23 @@ public class StudioVaultActivity extends AppCompatActivity {
             })
             .setNegativeButton("Cancel", null);
         StudioDialogHelper.showThemedDialog(b);
+    }
+
+    @NonNull
+    private LinearLayout createSecurityGroupCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COLOR_SURFACE);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), COLOR_BORDER);
+        card.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(10));
+        card.setLayoutParams(lp);
+        return card;
     }
 
     @NonNull

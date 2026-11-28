@@ -90,6 +90,10 @@ public final class NativeSecretSafeStore {
     private static final String PREF_VAULT_VIEW_MODE = "studio_vault_view_mode_v1";
     private static final String PREF_VAULT_FLAG_ENABLED = "studio_vault_cli_flag_enabled_v1";
     private static final String PREF_VAULT_FLAG_COMMANDS = "studio_vault_cli_flag_commands_v1";
+    private static final String PREF_VAULT_CUSTOM_FOLDERS = "studio_vault_custom_folders_v1";
+    private static final String PREF_SERVER_KEY_BINDINGS = "studio_vault_server_key_bindings_v1";
+
+    public static final String VAULT_KEY_PREFIX = "vault:";
 
     // AI Backup Passcode (Recovery Wake Word)
     private static final String PREF_AI_RECOVERY_HASH = "studio_vault_ai_recovery_hash_v1";
@@ -630,7 +634,8 @@ public final class NativeSecretSafeStore {
                     if (files != null) {
                         for (File f : files) {
                             String n = f.getName();
-                            if (n.startsWith(".vault_work_") || ".studio_vault_paths".equals(n)) {
+                            if (n.startsWith(".vault_work_") || n.startsWith(".vault_srv_key_")
+                                || n.startsWith(".vault_key_") || ".studio_vault_paths".equals(n)) {
                                 secureShredFile(f);
                             }
                         }
@@ -649,6 +654,7 @@ public final class NativeSecretSafeStore {
                     .remove(PREF_AI_PANIC_HASH)
                     .remove(PREF_AI_PANIC_SALT)
                     .remove(PREF_AI_PANIC_ALGO)
+                    .remove(PREF_SERVER_KEY_BINDINGS)
                     .putBoolean(PREF_AI_PANIC_ARMED, false)
                     .putBoolean(PREF_VAULT_INITIALIZED, false)
                     .putBoolean(StudioPrefsManager.KEY_STUDIO_APP_LOCK_ENABLED, false)
@@ -918,10 +924,132 @@ public final class NativeSecretSafeStore {
         folders.add(FOLDER_API_KEYS);
         folders.add(FOLDER_SCRIPTS);
         folders.add(FOLDER_FILES);
+        String customCsv = StudioPrefsManager.getSharedPreferences(context)
+            .getString(PREF_VAULT_CUSTOM_FOLDERS, "");
+        if (customCsv != null && !customCsv.trim().isEmpty()) {
+            for (String part : customCsv.split("\\|")) {
+                String clean = part.trim();
+                if (!clean.isEmpty()) folders.add(clean);
+            }
+        }
         for (SafeEntry e : listAll(context)) {
             if (!e.folder.isEmpty()) folders.add(e.folder);
         }
         return new ArrayList<>(folders);
+    }
+
+    public static boolean addCustomFolder(@NonNull Context context, @NonNull String folderName) {
+        String clean = folderName.trim().replace("|", "").replace("/", "");
+        if (clean.isEmpty()) return false;
+        SharedPreferences sp = StudioPrefsManager.getSharedPreferences(context);
+        String existing = sp.getString(PREF_VAULT_CUSTOM_FOLDERS, "");
+        Set<String> set = new LinkedHashSet<>();
+        if (existing != null && !existing.trim().isEmpty()) {
+            for (String part : existing.split("\\|")) {
+                if (!part.trim().isEmpty()) set.add(part.trim());
+            }
+        }
+        set.add(clean);
+        StringBuilder sb = new StringBuilder();
+        for (String s : set) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append(s);
+        }
+        sp.edit().putString(PREF_VAULT_CUSTOM_FOLDERS, sb.toString()).apply();
+        return true;
+    }
+
+    public static boolean moveEntryToFolder(@NonNull Context context,
+                                            @NonNull String entryId,
+                                            @NonNull String targetFolder) {
+        String cleanFolder = targetFolder.trim();
+        if (cleanFolder.isEmpty()) return false;
+        synchronized (LOCK) {
+            List<SafeEntry> all = loadAllInternal(context);
+            for (SafeEntry e : all) {
+                if (e.id.equals(entryId)) {
+                    e.folder = cleanFolder;
+                    if (e.filePath.startsWith("vault://")) {
+                        e.filePath = "vault://" + cleanFolder + "/" + e.name;
+                    }
+                    e.updatedAtMs = System.currentTimeMillis();
+                    boolean ok = saveAllInternal(context, all, isEncryptionEnabled(context));
+                    if (ok) syncVaultCliStateToPrefix(context);
+                    return ok;
+                }
+            }
+        }
+        return false;
+    }
+
+    /* ------------------------------------------------------------------------------------ */
+    /* Cryptographic Secret Generators (CSPRNG via SecureRandom)                            */
+    /* ------------------------------------------------------------------------------------ */
+
+    private static final String GEN_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    private static final String GEN_LOWER = "abcdefghijkmnopqrstuvwxyz";
+    private static final String GEN_DIGITS = "23456789";
+    private static final String GEN_SYMBOLS = "!@#$%^&*-_=+?";
+    private static final String GEN_URLSAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    private static final char[] HEX_UPPER = "0123456789ABCDEF".toCharArray();
+
+    @NonNull
+    public static String generateStrongPassword(int length, boolean includeSymbols) {
+        int len = Math.max(8, Math.min(64, length));
+        String pool = GEN_UPPER + GEN_LOWER + GEN_DIGITS + (includeSymbols ? GEN_SYMBOLS : "");
+        char[] out = new char[len];
+        int idx = 0;
+        out[idx++] = GEN_UPPER.charAt(SECURE_RANDOM.nextInt(GEN_UPPER.length()));
+        out[idx++] = GEN_LOWER.charAt(SECURE_RANDOM.nextInt(GEN_LOWER.length()));
+        out[idx++] = GEN_DIGITS.charAt(SECURE_RANDOM.nextInt(GEN_DIGITS.length()));
+        if (includeSymbols) {
+            out[idx++] = GEN_SYMBOLS.charAt(SECURE_RANDOM.nextInt(GEN_SYMBOLS.length()));
+        }
+        while (idx < len) {
+            out[idx++] = pool.charAt(SECURE_RANDOM.nextInt(pool.length()));
+        }
+        for (int i = len - 1; i > 0; i--) {
+            int j = SECURE_RANDOM.nextInt(i + 1);
+            char tmp = out[i];
+            out[i] = out[j];
+            out[j] = tmp;
+        }
+        return new String(out);
+    }
+
+    @NonNull
+    public static String generateNumericPin(int digits) {
+        int len = Math.max(4, Math.min(12, digits));
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            sb.append(SECURE_RANDOM.nextInt(10));
+        }
+        return sb.toString();
+    }
+
+    @NonNull
+    public static String generateApiToken(@Nullable String prefix, int randomChars) {
+        int len = Math.max(16, Math.min(96, randomChars));
+        StringBuilder sb = new StringBuilder((prefix != null ? prefix.length() : 0) + len);
+        if (prefix != null && !prefix.isEmpty()) sb.append(prefix);
+        for (int i = 0; i < len; i++) {
+            sb.append(GEN_URLSAFE.charAt(SECURE_RANDOM.nextInt(GEN_URLSAFE.length())));
+        }
+        return sb.toString();
+    }
+
+    @NonNull
+    public static String generateEncryptionKeyHex(int bits) {
+        int byteLen = Math.max(16, Math.min(64, bits / 8));
+        byte[] raw = new byte[byteLen];
+        SECURE_RANDOM.nextBytes(raw);
+        char[] out = new char[byteLen * 2];
+        for (int i = 0; i < byteLen; i++) {
+            int v = raw[i] & 0xFF;
+            out[i * 2] = HEX_UPPER[v >>> 4];
+            out[i * 2 + 1] = HEX_UPPER[v & 0x0F];
+        }
+        return new String(out);
     }
 
     @NonNull
@@ -1140,9 +1268,172 @@ public final class NativeSecretSafeStore {
             }
             if (removed) {
                 saveAllInternal(context, all, isEncryptionEnabled(context));
+                removeServerKeyBindingsForRef(context, VAULT_KEY_PREFIX + id);
                 syncVaultCliStateToPrefix(context);
             }
             return removed;
+        }
+    }
+
+    /* ------------------------------------------------------------------------------------ */
+    /* Per-Server SSH Key Bindings (Zero Auto-Key-Spray)                                    */
+    /* ------------------------------------------------------------------------------------ */
+
+    public static boolean isVaultKeyRef(@Nullable String keyRef) {
+        return keyRef != null
+            && keyRef.startsWith(VAULT_KEY_PREFIX)
+            && keyRef.length() > VAULT_KEY_PREFIX.length();
+    }
+
+    /**
+     * Canonical per-server identifier used to bind a single SSH key (if any) to a server connection.
+     * Format: {@code user@host:port} (or {@code host:port} when user is empty), lowercased.
+     */
+    @NonNull
+    public static String buildServerConnectionKey(@Nullable String user, @NonNull String host, int port) {
+        String cleanHost = host.trim();
+        if (cleanHost.startsWith("[") && cleanHost.endsWith("]") && cleanHost.length() > 2) {
+            cleanHost = cleanHost.substring(1, cleanHost.length() - 1);
+        }
+        cleanHost = cleanHost.toLowerCase(Locale.ROOT);
+        int effectivePort = (port >= 1 && port <= 65535) ? port : 22;
+        String cleanUser = user == null ? "" : user.trim();
+        if (cleanUser.isEmpty()) {
+            return cleanHost + ":" + effectivePort;
+        }
+        return cleanUser + "@" + cleanHost + ":" + effectivePort;
+    }
+
+    /**
+     * Saves which specific key (local path or {@code vault:<entryId>}) belongs to a server connection.
+     * Passing a null or blank {@code keyRef} clears the binding so the server uses password/interactive
+     * authentication without auto-trying other keys.
+     */
+    public static void saveServerKeyBinding(@NonNull Context context,
+                                            @NonNull String serverKey,
+                                            @Nullable String keyRef) {
+        String normServer = serverKey.trim().toLowerCase(Locale.ROOT);
+        if (normServer.isEmpty()) return;
+        String cleanRef = keyRef == null ? "" : keyRef.trim();
+        synchronized (LOCK) {
+            JSONObject map = loadServerKeyBindingsObject(context);
+            try {
+                if (cleanRef.isEmpty()) {
+                    map.remove(normServer);
+                } else {
+                    map.put(normServer, cleanRef);
+                }
+                StudioPrefsManager.getSharedPreferences(context).edit()
+                    .putString(PREF_SERVER_KEY_BINDINGS, map.toString())
+                    .apply();
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Failed saving server key binding: " + t.getMessage());
+            }
+        }
+    }
+
+    /** Returns the bound key reference for this exact server connection, or {@code null} if none. */
+    @Nullable
+    public static String getServerKeyBinding(@NonNull Context context, @NonNull String serverKey) {
+        String normServer = serverKey.trim().toLowerCase(Locale.ROOT);
+        if (normServer.isEmpty()) return null;
+        synchronized (LOCK) {
+            JSONObject map = loadServerKeyBindingsObject(context);
+            String bound = map.optString(normServer, "");
+            if (!bound.isEmpty()) return bound;
+            // Fallback for default SSH port 22 bindings stored without explicit ":22"
+            if (normServer.endsWith(":22")) {
+                String withoutPort = normServer.substring(0, normServer.length() - 3);
+                bound = map.optString(withoutPort, "");
+                if (!bound.isEmpty()) return bound;
+            }
+            return null;
+        }
+    }
+
+    public static void removeServerKeyBinding(@NonNull Context context, @NonNull String serverKey) {
+        saveServerKeyBinding(context, serverKey, null);
+    }
+
+    public static void removeServerKeyBindingsForRef(@NonNull Context context, @NonNull String keyRef) {
+        String cleanRef = keyRef.trim();
+        if (cleanRef.isEmpty()) return;
+        synchronized (LOCK) {
+            JSONObject map = loadServerKeyBindingsObject(context);
+            List<String> toRemove = new ArrayList<>();
+            java.util.Iterator<String> it = map.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (cleanRef.equals(map.optString(k, ""))) {
+                    toRemove.add(k);
+                }
+            }
+            if (!toRemove.isEmpty()) {
+                for (String k : toRemove) map.remove(k);
+                StudioPrefsManager.getSharedPreferences(context).edit()
+                    .putString(PREF_SERVER_KEY_BINDINGS, map.toString())
+                    .apply();
+            }
+        }
+    }
+
+    @NonNull
+    public static List<String> getBoundServersForKey(@NonNull Context context, @NonNull SafeEntry entry) {
+        List<String> out = new ArrayList<>();
+        String vaultRef = VAULT_KEY_PREFIX + entry.id;
+        String entryPath = entry.filePath.trim();
+        String entryCtx = entry.contextKey.trim();
+        synchronized (LOCK) {
+            JSONObject map = loadServerKeyBindingsObject(context);
+            java.util.Iterator<String> it = map.keys();
+            while (it.hasNext()) {
+                String serverKey = it.next();
+                String boundRef = map.optString(serverKey, "").trim();
+                if (boundRef.isEmpty()) continue;
+                if (vaultRef.equals(boundRef)
+                    || (!entryPath.isEmpty() && entryPath.equals(boundRef))
+                    || (!entryCtx.isEmpty() && entryCtx.equals(boundRef))) {
+                    out.add(serverKey);
+                }
+            }
+        }
+        return out;
+    }
+
+    @Nullable
+    public static SafeEntry findVaultKeyEntryByRef(@NonNull Context context, @Nullable String keyRef) {
+        if (!isVaultKeyRef(keyRef)) return null;
+        String entryId = keyRef.substring(VAULT_KEY_PREFIX.length()).trim();
+        if (entryId.isEmpty()) return null;
+        return findById(context, entryId);
+    }
+
+    @NonNull
+    public static String formatKeyDisplayLabel(@NonNull Context context, @Nullable String keyRef) {
+        if (keyRef == null || keyRef.trim().isEmpty()) {
+            return "Password auth";
+        }
+        String clean = keyRef.trim();
+        if (isVaultKeyRef(clean)) {
+            SafeEntry entry = findVaultKeyEntryByRef(context, clean);
+            return entry != null ? ("Vault: " + entry.name) : "Vault key (missing)";
+        }
+        String homePrefix = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
+        if (clean.startsWith(homePrefix)) {
+            return "~/" + clean.substring(homePrefix.length());
+        }
+        return clean;
+    }
+
+    @NonNull
+    private static JSONObject loadServerKeyBindingsObject(@NonNull Context context) {
+        String raw = StudioPrefsManager.getSharedPreferences(context)
+            .getString(PREF_SERVER_KEY_BINDINGS, "");
+        if (raw == null || raw.trim().isEmpty()) return new JSONObject();
+        try {
+            return new JSONObject(raw);
+        } catch (Throwable ignored) {
+            return new JSONObject();
         }
     }
 

@@ -34,6 +34,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -387,8 +388,13 @@ public final class RemoteServerManager {
         else if ("direct-ssh".equals(mode)) sb.append("Direct SSH");
         else if ("mux".equals(mode)) sb.append("Multiplexed");
         if (key != null && !key.isEmpty()) {
-            String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
-            String shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
+            String shortKey;
+            if (key.contains(".vault_srv_key_")) {
+                shortKey = "Vault key";
+            } else {
+                String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
+                shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
+            }
             if (sb.length() > 0) sb.append(" \u00b7 ");
             sb.append(shortKey);
         }
@@ -824,6 +830,9 @@ public final class RemoteServerManager {
     public static String normalizeKeyPath(@Nullable String path) {
         String p = stripQuotes(sanitizeFieldInput(path));
         if (p.isEmpty()) return "";
+        if (NativeSecretSafeStore.isVaultKeyRef(p)) {
+            return p;
+        }
         if (p.startsWith("-i ") || p.startsWith("-i=")) {
             p = stripQuotes(p.substring(3).trim());
         }
@@ -889,6 +898,7 @@ public final class RemoteServerManager {
     public synchronized Server saveServer(@NonNull Server server) {
         List<Server> servers = getServers();
         boolean replaced = false;
+        boolean keyChanged = false;
         Server saved = server;
         for (int i = 0; i < servers.size(); i++) {
             Server existing = servers.get(i);
@@ -896,24 +906,54 @@ public final class RemoteServerManager {
                 && existing.host.equalsIgnoreCase(server.host) && existing.port == server.port
                 && existing.user.equals(server.user))) {
                 Server merged = existing.id.equals(server.id) ? server : copyWithId(server, existing.id);
+                String oldKey = existing.keyPath == null ? "" : existing.keyPath;
+                String newKey = merged.keyPath == null ? "" : merged.keyPath;
+                keyChanged = !oldKey.equals(newKey);
                 servers.set(i, merged);
                 saved = merged;
                 replaced = true;
                 break;
             }
         }
-        if (!replaced) servers.add(server);
+        if (!replaced) {
+            if (saved.isSftp() && (saved.keyPath == null || saved.keyPath.isEmpty())) {
+                String serverKey = NativeSecretSafeStore.buildServerConnectionKey(saved.user, saved.host, saved.port);
+                String vaultBound = NativeSecretSafeStore.getServerKeyBinding(mContext, serverKey);
+                if (vaultBound != null && !vaultBound.isEmpty()) {
+                    saved.keyPath = vaultBound;
+                }
+            }
+            servers.add(saved);
+        }
         writeServers(servers);
+
+        // Keep Vault per-server key binding synchronized with this server's configured key.
+        // Editing a saved server to blank keyPath removes the binding; setting keyPath binds ONLY that key.
+        if (saved.isSftp()) {
+            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(saved.user, saved.host, saved.port);
+            NativeSecretSafeStore.saveServerKeyBinding(mContext, serverKey, saved.keyPath);
+            if (keyChanged) {
+                //noinspection ResultOfMethodCallIgnored
+                getRemoteMetaFile(saved).delete();
+            }
+        }
         return saved;
     }
 
     public synchronized void forgetServer(@NonNull String id) {
         List<Server> servers = getServers();
+        Server removed = null;
         for (int i = 0; i < servers.size(); i++) {
             if (servers.get(i).id.equals(id)) {
-                servers.remove(i);
+                removed = servers.remove(i);
                 break;
             }
+        }
+        if (removed != null && removed.isSftp()) {
+            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(removed.user, removed.host, removed.port);
+            NativeSecretSafeStore.removeServerKeyBinding(mContext, serverKey);
+            //noinspection ResultOfMethodCallIgnored
+            getRemoteMetaFile(removed).delete();
         }
         mPasswords.remove(id);
         writeServers(servers);
@@ -985,6 +1025,9 @@ public final class RemoteServerManager {
 
     public static boolean isValidKeyPath(@Nullable String path) {
         if (path == null || path.isEmpty()) return true;
+        if (NativeSecretSafeStore.isVaultKeyRef(path)) {
+            return path.matches("vault:[A-Za-z0-9_-]{4,80}");
+        }
         if (path.length() > 512 || path.startsWith("-")) return false;
         for (int i = 0; i < path.length(); i++) {
             char c = path.charAt(i);
@@ -1238,7 +1281,11 @@ public final class RemoteServerManager {
 
         File termuxSh = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "sh");
         String shExecutable = termuxSh.canExecute() ? termuxSh.getAbsolutePath() : "/system/bin/sh";
-        String[] args = buildScriptArgs(script, action, server);
+        String resolvedKeyArg = resolveExecutableKeyArg(activity, server);
+        if (resolvedKeyArg == null) {
+            return null;
+        }
+        String[] args = buildScriptArgs(script, action, server, resolvedKeyArg);
 
         if (password != null && !password.isEmpty()) {
             Map<String, String> env = new HashMap<>();
@@ -1341,14 +1388,69 @@ public final class RemoteServerManager {
         }
     }
 
+    /**
+     * Resolves the SSH key argument for {@code remote_connect.sh}:
+     * <ul>
+     *   <li>Returns {@code "-"} when no key is bound to this server (script uses password/interactive auth
+     *       with {@code IdentitiesOnly=yes PubkeyAuthentication=no}, never spraying other keys).</li>
+     *   <li>When {@code server.keyPath} is a Vault key reference ({@code vault:<entryId>}), materializes
+     *       that single key to a {@code 0600} ephemeral file in {@code $TMPDIR/.vault_srv_key_*} which
+     *       {@code remote_connect.sh} deletes immediately after establishing the connection or on exit.</li>
+     *   <li>Returns {@code null} (aborting launch with a Toast) if a bound Vault key no longer exists.</li>
+     * </ul>
+     */
+    @Nullable
+    private String resolveExecutableKeyArg(@NonNull TermuxActivity activity, @NonNull Server server) {
+        if (!server.isSftp()) return "-";
+        String keyRef = server.keyPath == null ? "" : server.keyPath.trim();
+        if (keyRef.isEmpty()) {
+            // Reuse a Vault per-server binding if one was recorded (e.g. via terminal monitor)
+            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
+            String bound = NativeSecretSafeStore.getServerKeyBinding(mContext, serverKey);
+            if (bound != null && !bound.trim().isEmpty()) {
+                keyRef = bound.trim();
+                server.keyPath = keyRef;
+                saveServer(server);
+            } else {
+                return "-";
+            }
+        }
+        if (!NativeSecretSafeStore.isVaultKeyRef(keyRef)) {
+            return keyRef;
+        }
+        NativeSecretSafeStore.SafeEntry entry = NativeSecretSafeStore.findVaultKeyEntryByRef(mContext, keyRef);
+        if (entry == null || entry.secretValue.trim().isEmpty()) {
+            Toast.makeText(activity,
+                "Bound Vault key was deleted. Edit this server to pick a key or clear it.",
+                Toast.LENGTH_LONG).show();
+            return null;
+        }
+        try {
+            File tmp = StudioBridgeSupport.tmpDir();
+            if (!tmp.isDirectory() && !tmp.mkdirs()) {
+                Toast.makeText(activity, "Failed to prepare temporary directory for Vault key", Toast.LENGTH_LONG).show();
+                return null;
+            }
+            File tmpKey = new File(tmp, ".vault_srv_key_" + server.id + "_" + System.currentTimeMillis());
+            String content = entry.secretValue.endsWith("\n") ? entry.secretValue : (entry.secretValue + "\n");
+            StudioBridgeSupport.writeFile(tmpKey, content.getBytes(StandardCharsets.UTF_8), 0600);
+            return tmpKey.getAbsolutePath();
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "Failed materializing bound Vault key", t);
+            Toast.makeText(activity, "Failed loading bound Vault key: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            return null;
+        }
+    }
+
     @NonNull
-    private static String[] buildScriptArgs(@NonNull File script, @NonNull String action, @NonNull Server s) {
+    private static String[] buildScriptArgs(@NonNull File script, @NonNull String action,
+                                            @NonNull Server s, @NonNull String resolvedKeyArg) {
         UiTarget ui = s.getUiTarget();
         boolean tunnel = s.isSftp() && ui != null && s.localPort > 0;
         boolean ftpUi = !s.isSftp() && ui != null;
 
         String userArg = (s.user == null || s.user.isEmpty()) ? "-" : s.user;
-        String keyArg = (s.keyPath == null || s.keyPath.isEmpty() || !s.isSftp()) ? "-" : s.keyPath;
+        String keyArg = (!s.isSftp() || resolvedKeyArg.isEmpty()) ? "-" : resolvedKeyArg;
         String lportArg = String.valueOf(tunnel ? s.localPort : 0);
         String uiHostArg = tunnel ? ui.host : "-";
         String uiPortArg = String.valueOf(tunnel ? ui.port : (ftpUi ? ui.port : 0));

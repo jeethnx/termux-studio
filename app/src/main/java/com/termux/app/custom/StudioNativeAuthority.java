@@ -567,24 +567,13 @@ public final class StudioNativeAuthority {
                 false
             ));
         }
-        items.add(new PrivilegeItem(
-            "DEVICE_ADMIN_AUTHORITY",
-            "Hardware & lock screen Device Admin authority",
-            () -> isDeviceAdminActive(activity),
-            new String[]{
-                "cmd appops set " + pkg + " ACCESS_RESTRICTED_SETTINGS allow",
-                "dpm set-active-admin " + pkg + "/com.termux.app.custom.StudioDeviceAdminReceiver"
-            },
-            true
-        ));
-
         return items;
     }
 
     /**
      * Scans for missing privileges, bullet-point lists ONLY the ones not yet granted, and checks
      * them off live with a checkmark (\u2713) as they are granted during Self-Elevation.
-     * Device Admin prompt ONLY triggers from Self-Elevate here.
+     * Device Admin is intentionally managed separately via {@link StudioAdminPrivilegeController}.
      */
     public static void showAuthorityDashboardDialog(@NonNull Activity activity) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -658,18 +647,10 @@ public final class StudioNativeAuthority {
                 listContainer.addView(allGood);
             }
 
-            // Dedicated Device Admin elevation button (disappears once Device Admin is active)
-            final Button adminBtn = createStyledButton(activity, "Self-Elevate to Admin", palette.primary, 0xFF121417, density);
-            LinearLayout.LayoutParams adminBtnLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, (int) (40 * density)
-            );
-            adminBtnLp.setMargins(0, (int) (12 * density), 0, 0);
-            root.addView(adminBtn, adminBtnLp);
-
             LinearLayout btnRow = new LinearLayout(activity);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
             btnRow.setGravity(Gravity.END);
-            btnRow.setPadding(0, (int) (10 * density), 0, 0);
+            btnRow.setPadding(0, (int) (14 * density), 0, 0);
 
             Button sysBtn = createStyledButton(activity, "App Info", 0xFF252A30, 0xFFECEFF1, density);
             Button elevateBtn = createStyledButton(activity, "Self-Elevate All", palette.primary, 0xFF121417, density);
@@ -697,8 +678,6 @@ public final class StudioNativeAuthority {
                         markRowCheckedOff(row, palette.primary);
                     }
                 }
-                boolean adminActive = isDeviceAdminActive(activity);
-                adminBtn.setVisibility(adminActive ? View.GONE : View.VISIBLE);
 
                 int remaining = allItems.size() - grantedCount;
                 String bridge = StudioSystemBridge.isShizukuAvailable() ? "Shizuku Active" : "ADB / Local Mode";
@@ -728,8 +707,6 @@ public final class StudioNativeAuthority {
             });
             dialog.show();
 
-            adminBtn.setOnClickListener(v -> requestOrToggleDeviceAdmin(activity));
-
             sysBtn.setOnClickListener(v -> {
                 try {
                     Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
@@ -745,12 +722,9 @@ public final class StudioNativeAuthority {
 
                 sExecutor.execute(() -> {
                     String pkg = activity.getPackageName();
-                    // Unlock restricted settings first so sideloaded Device Admin / AppOps succeed
                     executeElevationCommandsSync(activity, new String[]{
                         "cmd appops set " + pkg + " ACCESS_RESTRICTED_SETTINGS allow"
                     });
-
-                    boolean deviceAdminStillMissing = false;
 
                     // Elevate each missing privilege one-by-one and check it off live as it gets granted!
                     for (DashboardRow row : missingRows) {
@@ -760,31 +734,19 @@ public final class StudioNativeAuthority {
                         }
                         executeElevationCommandsSync(activity, row.item.elevationCmds);
                         try { Thread.sleep(120L); } catch (Throwable ignored) {}
-
-                        if (row.item.isDeviceAdmin && !row.item.checker.isGranted()) {
-                            deviceAdminStillMissing = true;
-                        }
                         activity.runOnUiThread(refreshUi);
                     }
 
-                    // Also ensure any remaining extra runtime/AppOps commands run
-                    executeElevationCommandsSync(activity, buildElevationCommands(pkg, true));
+                    // Ensure all non-admin runtime/AppOps permissions run cleanly
+                    executeElevationCommandsSync(activity, buildElevationCommands(pkg, false));
                     StudioPrefsManager.notifyConfigChanged();
-
-                    final boolean needDeviceAdminPrompt = deviceAdminStillMissing && !isDeviceAdminActive(activity);
 
                     activity.runOnUiThread(() -> {
                         if (activity.isFinishing() || activity.isDestroyed()) return;
                         elevateBtn.setEnabled(true);
                         elevateBtn.setAlpha(1.0f);
                         refreshUi.run();
-
-                        if (needDeviceAdminPrompt) {
-                            // Device Admin activation popup triggers ONLY from Self-Elevate inside Native Authority Dashboard
-                            requestOrToggleDeviceAdmin(activity);
-                        } else {
-                            Toast.makeText(activity, "Privilege elevation scan finished", Toast.LENGTH_SHORT).show();
-                        }
+                        Toast.makeText(activity, "Privilege elevation scan finished", Toast.LENGTH_SHORT).show();
                     });
                 });
             });

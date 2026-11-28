@@ -94,8 +94,17 @@ case "$UIHOST" in *[!A-Za-z0-9.:_-]*) UIHOST="127.0.0.1" ;; esac
 
 set_status "CONNECTING"
 
+cleanup_ephemeral_key() {
+  case "$EXPLICIT_KEY" in
+    */.vault_srv_key_*)
+      rm -f "$EXPLICIT_KEY" 2>/dev/null || true
+      ;;
+  esac
+}
+
 cleanup() {
   [ -n "$ASKPASS" ] && rm -f "$ASKPASS" 2>/dev/null
+  cleanup_ephemeral_key
   rm -f "$ERR_LOG" "$KEYS_FILE" 2>/dev/null
   if [ "$TRACK_PID" = "1" ]; then
     rm -f "$PID_FILE" 2>/dev/null
@@ -206,42 +215,18 @@ add_candidate_key() {
 
 EXPLICIT_KEY=$(resolve_key_path "$KEY")
 
+# Per-server strict key selection: ONLY use the single key explicitly bound to this server.
+# Never spray ~/.ssh/*, ssh-agent, or ~/.ssh/config default keys across unrelated servers.
 discover_keys() {
   : > "$KEYS_FILE"
 
-  # 1. Explicit key from the form (highest priority).
   if [ -n "$EXPLICIT_KEY" ]; then
-    if [ -f "$EXPLICIT_KEY" ]; then
+    if is_private_key_file "$EXPLICIT_KEY"; then
       add_candidate_key "$EXPLICIT_KEY"
     else
-      emit_log "MINOR" "$TAG" "SSH key not found: $EXPLICIT_KEY (trying other keys in ~/.ssh)"
+      fail_quiet "Bound SSH key not found or invalid: $EXPLICIT_KEY"
     fi
   fi
-
-  # 2. Previously saved working key for this server (if any).
-  if [ -f "$META_FILE" ]; then
-    _prev_key=$(sed -n 's/^KEY=//p' "$META_FILE" 2>/dev/null | head -n 1)
-    [ -n "$_prev_key" ] && add_candidate_key "$_prev_key"
-  fi
-
-  # 3. IdentityFile entries from ~/.ssh/config for this host/port (space-safe).
-  ssh -G -p "$PORT" "$SSH_TARGET" 2>/dev/null \
-    | awk '$1 == "identityfile" { sub(/^[^[:space:]]+[[:space:]]+/, ""); print }' \
-    | while IFS= read -r _cfg_key; do
-        _resolved=$(resolve_key_path "$_cfg_key")
-        add_candidate_key "$_resolved"
-      done
-
-  # 4. Standard OpenSSH key names in modern preference order.
-  for _std in id_ed25519 id_ed25519_sk id_ecdsa id_ecdsa_sk id_rsa id_dsa; do
-    add_candidate_key "$SSH_DIR/$_std"
-  done
-
-  # 5. Any other valid private key file in ~/.ssh/.
-  for _any in "$SSH_DIR"/*; do
-    [ -e "$_any" ] || continue
-    add_candidate_key "$_any"
-  done
 }
 
 resolve_prompt_label() {
@@ -454,6 +439,8 @@ try_ssh_mux() {
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
+  else
+    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
   if [ "$USE_LEGACY" = "1" ]; then
@@ -512,6 +499,8 @@ try_sftp_probe() {
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
+  else
+    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
   if [ "$USE_LEGACY" = "1" ]; then
@@ -684,6 +673,8 @@ run_direct_sftp() {
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
+  else
+    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
   if [ "$USE_LEGACY" = "1" ]; then
@@ -716,6 +707,8 @@ run_direct_ssh() {
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
+  else
+    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
   if [ "$USE_LEGACY" = "1" ]; then
@@ -763,36 +756,23 @@ establish_openssh() {
     _pass=$((_pass + 1))
     _adapt_retry=0
 
-    # --- Phase 1A: Fast non-interactive SSH agent (only if no explicit key and agent is active) ---
-    if [ -z "$EXPLICIT_KEY" ] && [ -n "$SSH_AUTH_SOCK" ]; then
-      if try_ssh_mux batch -; then
-        CONN_MODE="mux"
-        WINNING_KEY=""
-        return 0
-      fi
-      inspect_error
-      _ir=$?
-      [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-      if [ "$_ir" = "0" ]; then continue; fi
-    fi
-
-    # --- Phase 1B: Fast non-interactive key cascade via multiplexed SSH master ---
-    while IFS= read -r _cand; do
-      [ -n "$_cand" ] || continue
-      if try_ssh_mux batch "$_cand"; then
-        CONN_MODE="mux"
-        WINNING_KEY="$_cand"
-        return 0
-      fi
-      inspect_error
-      _ir=$?
-      [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-      if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
-    done < "$KEYS_FILE"
-    [ "$_adapt_retry" = "1" ] && continue
-
-    # --- Phase 1C: Direct SFTP subsystem probe (handles SFTP-only / no-mux servers!) ---
+    # --- Phase 1A: Fast non-interactive auth ONLY with this server's explicitly bound key ---
     if [ -s "$KEYS_FILE" ]; then
+      while IFS= read -r _cand; do
+        [ -n "$_cand" ] || continue
+        if try_ssh_mux batch "$_cand"; then
+          CONN_MODE="mux"
+          WINNING_KEY="$_cand"
+          return 0
+        fi
+        inspect_error
+        _ir=$?
+        [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+        if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
+      done < "$KEYS_FILE"
+      [ "$_adapt_retry" = "1" ] && continue
+
+      # --- Phase 1B: Direct SFTP subsystem probe ONLY with this server's bound key ---
       while IFS= read -r _cand; do
         [ -n "$_cand" ] || continue
         if try_sftp_probe batch "$_cand"; then
@@ -806,37 +786,32 @@ establish_openssh() {
         if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
       done < "$KEYS_FILE"
       [ "$_adapt_retry" = "1" ] && continue
-    else
-      if try_sftp_probe batch -; then
-        CONN_MODE="direct-sftp"
-        WINNING_KEY=""
-        return 0
-      fi
-      inspect_error
-      _ir=$?
-      [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-      if [ "$_ir" = "0" ]; then continue; fi
     fi
 
     # --- Phase 2: Password / key passphrase provided in the sheet (via fixed SSH_ASKPASS) ---
     if [ -n "$STUDIO_REMOTE_PASS" ]; then
-      _first_key=""
+      _bound_key=""
       if [ -n "$EXPLICIT_KEY" ] && [ -f "$EXPLICIT_KEY" ]; then
-        _first_key="$EXPLICIT_KEY"
-      elif [ -s "$KEYS_FILE" ]; then
-        _first_key=$(head -n 1 "$KEYS_FILE")
+        _bound_key="$EXPLICIT_KEY"
       fi
 
-      if [ -n "$_first_key" ]; then
-        if try_ssh_mux askpass "$_first_key"; then
+      if [ -n "$_bound_key" ]; then
+        if try_ssh_mux askpass "$_bound_key"; then
           CONN_MODE="mux"
-          WINNING_KEY="$_first_key"
+          WINNING_KEY="$_bound_key"
           return 0
         fi
         inspect_error
         _ir=$?
         [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
         if [ "$_ir" = "0" ]; then continue; fi
+
+        if try_sftp_probe askpass "$_bound_key"; then
+          CONN_MODE="direct-sftp"
+          WINNING_KEY="$_bound_key"
+          DIRECT_USE_ASKPASS=1
+          return 0
+        fi
       fi
 
       if try_ssh_mux askpass-pwonly -; then
@@ -849,12 +824,6 @@ establish_openssh() {
       [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
       if [ "$_ir" = "0" ]; then continue; fi
 
-      if [ -n "$_first_key" ] && try_sftp_probe askpass "$_first_key"; then
-        CONN_MODE="direct-sftp"
-        WINNING_KEY="$_first_key"
-        DIRECT_USE_ASKPASS=1
-        return 0
-      fi
       if try_sftp_probe askpass-pwonly -; then
         CONN_MODE="direct-sftp"
         WINNING_KEY=""
@@ -930,6 +899,7 @@ launch_openssh() {
   case "$CONN_MODE" in
     mux)
       clear_askpass
+      cleanup_ephemeral_key
       unset STUDIO_REMOTE_PASS
       if [ "$_prefer_files" = "1" ]; then
         run_custom_sftp -o "ControlPath=$CTL" -o ControlMaster=no -o "Port=$PORT" "$SFTP_TARGET"

@@ -71,6 +71,8 @@ public class NativeUpgradeController {
     private View mStatusIconsRow;
     private ImageView mIconWifi;
     private ImageView mIconAdb;
+    private ImageView mIconUsb;
+    private ImageView mIconNfc;
     private ImageView mIconShizuku;
     private ImageView mIconVpn;
     private ImageView mIconServer;
@@ -380,6 +382,8 @@ public class NativeUpgradeController {
         mStatusIconsRow = mWelcomeHud.findViewById(R.id.layout_status_icons);
         mIconWifi = mWelcomeHud.findViewById(R.id.iv_status_wifi);
         mIconAdb = mWelcomeHud.findViewById(R.id.iv_status_adb);
+        mIconUsb = mWelcomeHud.findViewById(R.id.iv_status_usb);
+        mIconNfc = mWelcomeHud.findViewById(R.id.iv_status_nfc);
         mIconShizuku = mWelcomeHud.findViewById(R.id.iv_status_shizuku);
         mIconVpn = mWelcomeHud.findViewById(R.id.iv_status_vpn);
         mIconServer = mWelcomeHud.findViewById(R.id.icon_status_server);
@@ -413,6 +417,12 @@ public class NativeUpgradeController {
                 refreshAdbStatusIcon();
                 return true;
             });
+        }
+        if (mIconUsb != null) {
+            mIconUsb.setOnClickListener(v -> onUsbIconClicked());
+        }
+        if (mIconNfc != null) {
+            mIconNfc.setOnClickListener(v -> onNfcIconClicked());
         }
         if (mIconShizuku != null) mIconShizuku.setOnClickListener(v -> onShizukuIconClicked());
         if (mIconVpn != null) {
@@ -995,6 +1005,12 @@ public class NativeUpgradeController {
             mAiPanelController.setMode(StudioAiPanelController.Mode.CLOSED);
         }
         refreshBlankAdminPill();
+        StudioUsbOtgBridge.CollectionSummary usbSummary = StudioUsbOtgBridge.getInstance(mActivity).getQuickSummary();
+        boolean usbActive = usbSummary.role != StudioUsbOtgBridge.ConnectionRole.IDLE_STANDALONE
+            || usbSummary.otgDeviceCount > 0 || usbSummary.activeSerialBridges > 0;
+        tintStatusIcon(mIconUsb, usbActive);
+        boolean nfcActive = StudioNfcHardwareEngine.getInstance(mActivity).isNfcEnabled();
+        tintStatusIcon(mIconNfc, nfcActive);
         updateRightEdgeGestureExclusion();
         refreshErrorLogIcon();
     }
@@ -1246,7 +1262,17 @@ public class NativeUpgradeController {
     }
 
     private void onAdbIconClicked() {
-        StudioUsbAdbDialog.show(mActivity);
+        StudioUsbAdbDialog.showAdb(mActivity);
+        refreshStatusIcons();
+    }
+
+    private void onUsbIconClicked() {
+        StudioUsbAdbDialog.showUsbOtg(mActivity);
+        refreshStatusIcons();
+    }
+
+    private void onNfcIconClicked() {
+        StudioHardwareSuiteDialog.show(mActivity);
         refreshStatusIcons();
     }
 

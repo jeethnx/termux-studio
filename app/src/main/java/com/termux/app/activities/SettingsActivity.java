@@ -481,19 +481,35 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }
 
-            Preference usbAdbBridgePref = findPreference("studio_usb_adb_bridge");
-            if (usbAdbBridgePref != null) {
+            Preference usbOtgPref = findPreference("studio_usb_otg_suite");
+            if (usbOtgPref != null) {
                 com.termux.app.custom.StudioUsbOtgBridge bridge =
                     com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
                 com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum = bridge.getQuickSummary();
                 com.termux.app.custom.StudioUsbOtgBridge.ConnectionRole role = bridge.detectConnectionRole();
-                usbAdbBridgePref.setSummary(role.badge + " · OTG: " + sum.otgDeviceCount
-                    + " · Serial: " + sum.activeSerialBridges
-                    + " · Wired ADB & SD/USB Formatter");
-                usbAdbBridgePref.setOnPreferenceClickListener(p -> {
+                usbOtgPref.setSummary(role.badge + " · OTG: " + sum.otgDeviceCount
+                    + " · Serial: " + sum.activeSerialBridges + " · SD/USB Formatter");
+                usbOtgPref.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
-                        com.termux.app.custom.StudioUsbAdbDialog.show(activity);
+                        com.termux.app.custom.StudioUsbAdbDialog.showUsbOtg(activity);
+                    }
+                    return true;
+                });
+            }
+
+            Preference wiredAdbPref = findPreference("studio_wired_adb_suite");
+            if (wiredAdbPref != null) {
+                com.termux.app.custom.StudioUsbOtgBridge bridge =
+                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context);
+                com.termux.app.custom.StudioUsbOtgBridge.ConnectionRole role = bridge.detectConnectionRole();
+                wiredAdbPref.setSummary(role.badge + " · "
+                    + (bridge.isAdbBinaryInstalled() ? "ADB Ready" : "Native USB Probe")
+                    + " · Wired Shell, Tunnels & Push/Pull");
+                wiredAdbPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing()) {
+                        com.termux.app.custom.StudioUsbAdbDialog.showAdb(activity);
                     }
                     return true;
                 });
@@ -503,7 +519,7 @@ public class SettingsActivity extends AppCompatActivity {
             if (nfcHwPref != null) {
                 com.termux.app.custom.StudioNfcHardwareEngine nfc =
                     com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
-                String nfcState = !nfc.hasNfcHardware() ? "NFC: Emulated/CLI Ready"
+                String nfcState = !nfc.hasNfcHardware() ? "NFC: Ready (CLI)"
                     : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
                 nfcHwPref.setSummary(nfcState + " · Tasks: " + nfc.listTaskRules().size()
                     + " · Torch, Sensors, Haptics & IR");

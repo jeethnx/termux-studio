@@ -196,18 +196,8 @@ public final class StudioAdminPrivilegeController {
         pLp.setMargins(0, dp(activity, 14), 0, dp(activity, 8));
         box.addView(primaryBtn, pLp);
 
-        // Secondary Pill Row (Authority Dashboard + Restricted Settings helper on Android 13+ when inactive)
-        LinearLayout secRow = new LinearLayout(activity);
-        secRow.setOrientation(LinearLayout.HORIZONTAL);
-        secRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        Button authSuiteBtn = createSecondaryPill(activity, "Authority Suite");
-        secRow.addView(authSuiteBtn, new LinearLayout.LayoutParams(0, dp(activity, 40), 1f));
-
         if (!active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            View gap = new View(activity);
-            secRow.addView(gap, new LinearLayout.LayoutParams(dp(activity, 8), 1));
-            Button appInfoBtn = createSecondaryPill(activity, "Allow Restricted");
+            Button appInfoBtn = createSecondaryPill(activity, "Allow Restricted Settings");
             appInfoBtn.setOnClickListener(v -> {
                 try {
                     Intent info = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -215,9 +205,10 @@ public final class StudioAdminPrivilegeController {
                     activity.startActivity(info);
                 } catch (Throwable ignored) {}
             });
-            secRow.addView(appInfoBtn, new LinearLayout.LayoutParams(0, dp(activity, 40), 1f));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 42));
+            box.addView(appInfoBtn, rLp);
         }
-        box.addView(secRow);
 
         MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(activity);
         b.setTitle("Admin Privileges")
@@ -239,11 +230,6 @@ public final class StudioAdminPrivilegeController {
             } else {
                 launchOneTapAdminGrant(activity, onStateChanged);
             }
-        });
-
-        authSuiteBtn.setOnClickListener(v -> {
-            dlg.dismiss();
-            StudioNativeAuthority.showAuthorityDashboardDialog(activity);
         });
     }
 

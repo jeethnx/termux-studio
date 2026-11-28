@@ -316,8 +316,13 @@ public final class RemoteServerSheet {
         LinearLayout card = card();
         card.addView(text(server.getDisplayName(), 16f, true, color(R.color.text_primary_charcoal)));
         StringBuilder info = new StringBuilder((server.isSftp() ? "SSH / SFTP" : "FTP") + " \u00b7 " + server.getEndpoint());
-        if (server.isSftp() && server.keyPath != null && !server.keyPath.isEmpty()) {
-            info.append(" \u00b7 ").append(server.keyPath);
+        if (server.isSftp()) {
+            String effectiveKey = server.keyPath;
+            if (effectiveKey == null || effectiveKey.isEmpty()) {
+                String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
+                effectiveKey = NativeSecretSafeStore.getServerKeyBinding(mActivity, serverKey);
+            }
+            info.append(" \u00b7 ").append(NativeSecretSafeStore.formatKeyDisplayLabel(mActivity, effectiveKey));
         }
         TextView details = text(info.toString(), 12f, false, color(R.color.text_secondary_charcoal));
         details.setPadding(0, dp(2), 0, 0);
@@ -374,7 +379,7 @@ public final class RemoteServerSheet {
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         mPasswordInput = input("Password or key passphrase (optional, memory only)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        mKeyInput = input("SSH key path (blank = auto-try ~/.ssh keys)",
+        mKeyInput = input("SSH key (optional \u00b7 saved per server, blank = password)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         mUiInput = input("Remote AI / Web Interface Port or URL (e.g. 8080, 11434, 7860, http://127.0.0.1:8080)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -429,17 +434,24 @@ public final class RemoteServerSheet {
     private void refreshKeyChips() {
         if (mKeyChipsRow == null || mKeyChipsSection == null) return;
         mKeyChipsRow.removeAllViews();
-        List<String> keys = RemoteServerManager.discoverLocalSshKeys();
-        if (keys.isEmpty()) {
-            mKeyChipsSection.setVisibility(View.GONE);
-            return;
-        }
+        List<NativeSecretSafeStore.SafeEntry> vaultKeys =
+            NativeSecretSafeStore.listByType(mActivity, NativeSecretSafeStore.EntryType.KEY);
+        List<String> localKeys = RemoteServerManager.discoverLocalSshKeys();
+
         String current = mKeyInput == null ? "" : mKeyInput.getText().toString().trim();
-        mKeyChipsRow.addView(chipButton("Auto (all keys)", current.isEmpty(), () -> {
+        mKeyChipsRow.addView(chipButton("No Key (Password)", current.isEmpty(), () -> {
             mKeyInput.setText("");
             refreshKeyChips();
         }));
-        for (String keyPath : keys) {
+        for (NativeSecretSafeStore.SafeEntry vk : vaultKeys) {
+            String ref = NativeSecretSafeStore.VAULT_KEY_PREFIX + vk.id;
+            boolean selected = ref.equals(current);
+            mKeyChipsRow.addView(chipButton("Vault: " + vk.name, selected, () -> {
+                mKeyInput.setText(ref);
+                refreshKeyChips();
+            }));
+        }
+        for (String keyPath : localKeys) {
             String shortName = keyPath.startsWith("~/.ssh/") ? keyPath.substring(7) : keyPath;
             boolean selected = keyPath.equals(current);
             mKeyChipsRow.addView(chipButton(shortName, selected, () -> {
@@ -572,15 +584,20 @@ public final class RemoteServerSheet {
             }
         };
 
-        boolean usesAutomatedKey = server.isSftp()
-            && (password == null || password.isEmpty())
-            && ((server.keyPath != null && !server.keyPath.isEmpty())
-                || NativeSecretSafeStore.hasAnySavedKeys(mActivity));
-        if (usesAutomatedKey && NativeSecretSafeStore.isAuthLockRequired(mActivity)) {
+        String effectiveKey = server.keyPath;
+        if ((effectiveKey == null || effectiveKey.isEmpty()) && server.isSftp()) {
+            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
+            effectiveKey = NativeSecretSafeStore.getServerKeyBinding(mActivity, serverKey);
+        }
+        boolean usesBoundKey = server.isSftp()
+            && effectiveKey != null && !effectiveKey.isEmpty();
+        if (usesBoundKey && NativeSecretSafeStore.isAuthLockRequired(mActivity)) {
             NativeSecretSafeDialog.authenticateForSafe(
                 mActivity,
-                "Unlock SSH Key Authentication",
-                "Authenticate with Biometrics or Safe PIN to use keys for " + server.getDisplayName(),
+                "Unlock Bound SSH Key",
+                "Authenticate with Biometrics or Vault PIN to use "
+                    + NativeSecretSafeStore.formatKeyDisplayLabel(mActivity, effectiveKey)
+                    + " for " + server.getDisplayName(),
                 execute,
                 null
             );
