@@ -137,6 +137,10 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.saf_bridge, new File(binDir, ".saf-bridge.bash"));
             writePortableFromRaw(context, R.raw.studio_vault_cli, new File(binDir, "studio-vault-cli"));
             writePortableFromRaw(context, R.raw.studio_renew, new File(binDir, "renew"));
+            writePortableFromRaw(context, R.raw.bytemixer, new File(binDir, "bytemixer"));
+            writePortableFromRaw(context, R.raw.bytemixer, new File(binDir, "byte-mixer"));
+            writePortableFromRaw(context, R.raw.usb_bridge, new File(binDir, "usb-bridge"));
+            writePortableFromRaw(context, R.raw.adb_bridge, new File(binDir, "adb-bridge"));
             writePortableFromRaw(context, R.raw.studio_vault_flag, new File(binDir, ".studio_vault_flag.sh"));
             writeExec(new File(binDir, "termux-api"), buildPortableTermuxApiEntrypoint());
             writeExec(new File(binDir, "rish"), buildPortableRishEntrypoint());

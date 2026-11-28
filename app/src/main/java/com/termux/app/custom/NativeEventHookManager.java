@@ -72,7 +72,9 @@ public final class NativeEventHookManager {
         public void onReceive(Context context, Intent intent) {
             if (intent == null || intent.getAction() == null) return;
             switch (intent.getAction()) {
-                case UsbManager.ACTION_USB_DEVICE_ATTACHED: {
+                case UsbManager.ACTION_USB_DEVICE_ATTACHED:
+                case UsbManager.ACTION_USB_DEVICE_DETACHED: {
+                    boolean attached = UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction());
                     Map<String, String> env = new HashMap<>();
                     UsbDevice device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                     if (device != null) {
@@ -80,7 +82,7 @@ public final class NativeEventHookManager {
                         env.put("HOOK_USB_VENDOR_ID", String.valueOf(device.getVendorId()));
                         env.put("HOOK_USB_PRODUCT_ID", String.valueOf(device.getProductId()));
                     }
-                    runHook(HOOK_USB, "attached", env);
+                    runHook(HOOK_USB, attached ? "attached" : "detached", env);
                     break;
                 }
                 case Intent.ACTION_POWER_CONNECTED:
@@ -120,6 +122,7 @@ public final class NativeEventHookManager {
         try {
             IntentFilter filter = new IntentFilter();
             filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+            filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
             filter.addAction(Intent.ACTION_POWER_CONNECTED);
             filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
             ContextCompat.registerReceiver(mContext, mReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);

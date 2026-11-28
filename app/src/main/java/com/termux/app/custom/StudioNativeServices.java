@@ -152,6 +152,10 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.hint, new File(bin, "hint"));
             installWrapper(context, R.raw.studio_vault_cli, new File(bin, "studio-vault-cli"));
             installWrapper(context, R.raw.studio_renew, new File(bin, "renew"));
+            installWrapper(context, R.raw.bytemixer, new File(bin, "bytemixer"));
+            installWrapper(context, R.raw.bytemixer, new File(bin, "byte-mixer"));
+            installWrapper(context, R.raw.usb_bridge, new File(bin, "usb-bridge"));
+            installWrapper(context, R.raw.adb_bridge, new File(bin, "adb-bridge"));
 
             // Install Vault -v flag profile.d shell hook
             File profileD = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/profile.d");

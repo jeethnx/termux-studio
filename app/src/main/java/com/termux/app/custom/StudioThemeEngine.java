@@ -70,7 +70,13 @@ public final class StudioThemeEngine {
     @NonNull
     public static Palette getActivePalette(@NonNull Context context) {
         String name = StudioPrefsManager.getAccentPalette(context);
-        switch (name) {
+        return getPaletteById(name);
+    }
+
+    @NonNull
+    public static Palette getPaletteById(@Nullable String name) {
+        if (name == null) return TEAL;
+        switch (name.toLowerCase(java.util.Locale.ROOT)) {
             case PALETTE_BURNT_RED:
                 return BURNT_RED;
             case PALETTE_ROYAL_BLUE:
@@ -82,10 +88,34 @@ public final class StudioThemeEngine {
             case PALETTE_SAGE_GREEN:
                 return SAGE_GREEN;
             case PALETTE_LAVENDER:
+            case "lilac_lavender":
                 return LAVENDER;
             case PALETTE_TEAL:
             default:
                 return TEAL;
+        }
+    }
+
+    @NonNull
+    public static String getPaletteDisplayName(@Nullable String name) {
+        if (name == null) return "Turtle Shell";
+        switch (name.toLowerCase(java.util.Locale.ROOT)) {
+            case PALETTE_BURNT_RED:
+                return "Burnt Red";
+            case PALETTE_ROYAL_BLUE:
+                return "Royal Blue";
+            case PALETTE_MUSTARD_YELLOW:
+                return "Mustard Yellow";
+            case PALETTE_DUSTY_PINK:
+                return "Dusty Pink";
+            case PALETTE_SAGE_GREEN:
+                return "Sage Green";
+            case PALETTE_LAVENDER:
+            case "lilac_lavender":
+                return "Lilac Lavender";
+            case PALETTE_TEAL:
+            default:
+                return "Turtle Shell";
         }
     }
 

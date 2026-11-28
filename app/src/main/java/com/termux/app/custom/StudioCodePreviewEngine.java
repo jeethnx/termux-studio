@@ -1,5 +1,6 @@
 package com.termux.app.custom;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -29,6 +30,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -39,18 +41,15 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Native toggleable Multi-Format Render Engine (HTML, SVG, Markdown, JSON, XML, PDF, PNG, JPEG, GIF, WebP, BMP).
+ * <b>Byte Mixer</b> — Universal Interactive Canvas, All-File / All-Media &amp; Sandboxed GUI/UI Engine.
  *
- * <p>Works natively across ALL environments (Termux, Debian, Ubuntu, Alpine, SSH) by intercepting
- * PTY output at {@link TerminalSession.OutputInterceptor}. Strictly triggers only when the user is
- * actually opening/outputting renderable content, and prompts with a clean choice dialog:
- * <b>Open in Terminal</b> (dumps output directly to terminal as usual) or <b>Open in Engine</b>
- * (loads the scrollable multi-format viewer and drops back to {@code ~ $} once closed).</p>
+ * <p>Works natively across ALL environments (Termux, Debian, Ubuntu, Alpine, SSH) both via automatic
+ * PTY stream/open interception AND via the on-demand {@code bytemixer} / {@code byte-mixer} CLI.</p>
  */
 public final class StudioCodePreviewEngine {
 
     private static final int MAX_TEXT_CAPTURE_BYTES = 512 * 1024;
-    private static final int MAX_BINARY_CAPTURE_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_BINARY_CAPTURE_BYTES = 8 * 1024 * 1024;
     private static final long STREAM_SETTLE_MS = 420L;
     private static final long MAX_HOLD_TIMEOUT_MS = 6500L;
     private static final long ENTER_WINDOW_MS = 8000L;
@@ -62,25 +61,26 @@ public final class StudioCodePreviewEngine {
     private static final Pattern ANSI_STRIP = Pattern.compile(
         "\\x1B\\[[0-9;?]*[ -/]*[@-~]|\\x1B\\][^\\x07\\x1B]*(?:\\x07|\\x1B\\\\)|\\x1B[@-Z\\\\-_]");
 
-    /** Commands that manage/inspect files rather than opening content — NEVER trigger render prompt! */
+    /** Commands that manage/inspect files rather than opening content — NEVER trigger Byte Mixer prompt! */
     private static final Set<String> NON_OPEN_COMMANDS = new HashSet<>(Arrays.asList(
         "ls", "ll", "la", "dir", "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown",
         "ln", "stat", "file", "wc", "du", "df", "free", "ps", "top", "htop", "kill", "pwd", "cd",
         "find", "locate", "which", "whereis", "type", "grep", "egrep", "fgrep", "rg", "git",
         "tar", "zip", "unzip", "gzip", "gunzip", "xz", "7z", "scp", "rsync", "ssh", "ping",
         "ip", "ss", "netstat", "md5sum", "sha256sum", "sha1sum", "cksum", "pkg", "apt", "apk",
-        "pip", "npm", "npx", "cargo", "make", "cmake", "env", "export", "alias", "history", "man"
+        "pip", "npm", "npx", "cargo", "make", "cmake", "env", "export", "alias", "history", "man",
+        "bytemixer", "byte-mixer", "usb-bridge", "adb-bridge", "renew"
     ));
 
     /** Commands explicitly intended to open/view/dump a file. */
     private static final Set<String> FILE_OPEN_COMMANDS = new HashSet<>(Arrays.asList(
         "cat", "bat", "head", "tail", "less", "more", "open", "xdg-open", "termux-open",
-        "view", "preview", "display"
+        "view", "preview", "display", "play", "ffplay", "mpv"
     ));
 
-    /** Explicit file-viewer verbs where the target file itself should trigger the prompt even without stdout bytes. */
+    /** Explicit file-viewer verbs where the target file itself should trigger Byte Mixer even without stdout bytes. */
     private static final Set<String> EXPLICIT_VIEW_VERBS = new HashSet<>(Arrays.asList(
-        "open", "xdg-open", "termux-open", "view", "preview", "display"
+        "open", "xdg-open", "termux-open", "view", "preview", "display", "play"
     ));
 
     private static final class SessionCapture {
@@ -110,6 +110,90 @@ public final class StudioCodePreviewEngine {
 
     public StudioCodePreviewEngine(@NonNull TermuxActivity activity) {
         mActivity = activity;
+    }
+
+    /**
+     * Direct launcher used by {@code bytemixer [file | --canvas]} CLI and internal UI actions.
+     * Opens any file type, media type, code GUI, or an interactive blank Canvas immediately!
+     */
+    @NonNull
+    public static String openDirectFromBridge(@Nullable Activity fgActivity,
+                                              @Nullable String rawArg,
+                                              @Nullable String cwd) {
+        if (fgActivity == null || fgActivity.isFinishing() || fgActivity.isDestroyed()) {
+            return "ERR Byte Mixer requires Termux Studio in foreground";
+        }
+        String arg = rawArg == null ? "" : rawArg.trim();
+        final StudioCodePreviewDialog.CodeType type;
+        final File targetFile;
+        final String displayTitle;
+        final String textPayload;
+
+        if (arg.isEmpty() || "--canvas".equalsIgnoreCase(arg) || "canvas".equalsIgnoreCase(arg)) {
+            type = StudioCodePreviewDialog.CodeType.CANVAS;
+            targetFile = null;
+            displayTitle = "Byte Mixer Canvas";
+            textPayload = "";
+        } else {
+            File f = resolveDirectFile(arg, cwd);
+            if (f == null || !f.isFile()) {
+                return "ERR File not found: " + arg;
+            }
+            targetFile = f;
+            displayTitle = f.getName();
+            type = detectFileType(f);
+            textPayload = null;
+        }
+
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (fgActivity.isFinishing() || fgActivity.isDestroyed()) return;
+            StudioCodePreviewDialog dialog = new StudioCodePreviewDialog(
+                fgActivity, type, textPayload, null, targetFile, displayTitle);
+            dialog.preRenderAndShow(null, null);
+        });
+        return "OK Opened " + displayTitle + " in Byte Mixer (" + type.label + ")";
+    }
+
+    @Nullable
+    private static File resolveDirectFile(@NonNull String rawArg, @Nullable String cwd) {
+        String p = rawArg.replace("\"", "").replace("'", "").trim();
+        if (p.startsWith("~/")) {
+            p = TermuxConstants.TERMUX_HOME_DIR_PATH + p.substring(1);
+        }
+        File f = p.startsWith("/") ? new File(p)
+            : new File((cwd != null && !cwd.isEmpty()) ? cwd : TermuxConstants.TERMUX_HOME_DIR_PATH, p);
+        if (f.isFile()) return f;
+
+        // Also check installed PRoot distro rootfs directories if launched from inside Debian/Ubuntu/Alpine
+        for (String distro : StudioPrefsManager.SUPPORTED_DISTROS) {
+            File rootfs = StudioEnvironmentBridge.findDistroRootfs(distro);
+            if (rootfs != null) {
+                File cand = p.startsWith("/") ? new File(rootfs, p.substring(1)) : new File(rootfs, "root/" + p);
+                if (cand.isFile()) return cand;
+            }
+        }
+        return null;
+    }
+
+    @NonNull
+    public static StudioCodePreviewDialog.CodeType detectFileType(@NonNull File file) {
+        byte[] head = new byte[64];
+        int read = 0;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            read = fis.read(head);
+        } catch (Throwable ignored) {}
+
+        if (read >= 4) {
+            StudioCodePreviewDialog.CodeType magic = detectBinaryMagic(head, 0, read);
+            if (magic != null) return magic;
+        }
+        StudioCodePreviewDialog.CodeType byExt = detectByExtension(file.getName());
+        if (byExt != null) return byExt;
+
+        if (read > 0 && looksLikeBinaryStream(head, 0, read)) {
+            return StudioCodePreviewDialog.CodeType.BINARY;
+        }
+        return StudioCodePreviewDialog.CodeType.CODE;
     }
 
     public void onSessionInput(@NonNull TerminalSession session, @NonNull byte[] data, int offset, int count) {
@@ -150,6 +234,9 @@ public final class StudioCodePreviewEngine {
             File target = resolveOpenedLocalFile(clean, StudioSystemInventory.resolveSessionCwd(session), activeDistro);
             if (target != null && target.isFile()) {
                 StudioCodePreviewDialog.CodeType extType = detectByExtension(target.getName());
+                if (extType == null && isExplicitViewVerb(clean)) {
+                    extType = detectFileType(target);
+                }
                 if (extType != null) {
                     cap.resolvedTargetFile = target;
                     cap.targetFileType = extType;
@@ -170,7 +257,7 @@ public final class StudioCodePreviewEngine {
 
     /**
      * Main-thread interceptor invoked from {@link TerminalSession}.
-     * Returns {@code true} if the bytes were consumed/held by the render engine.
+     * Returns {@code true} if the bytes were consumed/held by Byte Mixer.
      */
     public boolean onSessionOutput(@NonNull TerminalSession session, @NonNull byte[] data, int length) {
         if (mDestroyed || length <= 0) return false;
@@ -215,9 +302,9 @@ public final class StudioCodePreviewEngine {
         // Only inspect when a command is executing AND it isn't a non-opening utility (ls/rm/git/etc.)
         boolean eligible = !cap.commandDisallowed && (
             cap.inCommand
-            || cap.holdingForRender
-            || cap.bufferingPotentialCode
-            || (System.currentTimeMillis() - cap.lastEnterMs <= ENTER_WINDOW_MS)
+                || cap.holdingForRender
+                || cap.bufferingPotentialCode
+                || (System.currentTimeMillis() - cap.lastEnterMs <= ENTER_WINDOW_MS)
         );
         if (!eligible) {
             if (payloadStart > 0) {
@@ -238,7 +325,17 @@ public final class StudioCodePreviewEngine {
         // Initial inspection
         if (!cap.holdingForRender && !cap.bufferingPotentialCode) {
             if (codeLen == 0) {
-                if (oscDStart >= 0) cap.inCommand = false;
+                if (oscDStart >= 0) {
+                    if (cap.resolvedTargetFile != null && cap.resolvedTargetFile.isFile()
+                        && cap.targetFileType != null && isExplicitViewVerb(cap.lastEnteredCommand)) {
+                        startHold(session, cap, cap.targetFileType);
+                        cap.deferredPromptBytes.write(data, oscDStart, length - oscDStart);
+                        cap.inCommand = false;
+                        promptUserTerminalOrEngine(session, cap);
+                        return true;
+                    }
+                    cap.inCommand = false;
+                }
                 if (payloadStart > 0) {
                     session.injectOutputBytes(data, payloadStart, length - payloadStart);
                     return true;
@@ -246,7 +343,7 @@ public final class StudioCodePreviewEngine {
                 return false;
             }
 
-            // 1. Check BINARY magic headers first (PNG, JPEG, GIF, WebP, BMP, PDF) on raw bytes!
+            // 1. Check BINARY magic headers first (Images, PDF, Audio, Video, Archives, SQLite) on raw bytes!
             StudioCodePreviewDialog.CodeType binaryType = detectBinaryMagic(data, payloadStart, codeLen);
             if (binaryType == null && cap.resolvedTargetFile != null && cap.targetFileType != null
                 && cap.targetFileType.isBinary && hasNonWhitespaceBytes(data, payloadStart, codeLen)
@@ -267,9 +364,15 @@ public final class StudioCodePreviewEngine {
                 return true;
             }
 
-            // 2. Check text/code streaming start (HTML, SVG, XML)
+            // 2. Check text/code streaming start (HTML, SVG, XML) or explicit file target (CSV, JS/UI, CSS, Code)
             String probe = stripAnsi(new String(data, payloadStart, Math.min(codeLen, 2048), StandardCharsets.UTF_8));
             StudioCodePreviewDialog.CodeType instantType = detectStreamingStart(probe);
+            if (instantType == null && cap.resolvedTargetFile != null && cap.targetFileType != null
+                && !cap.targetFileType.isBinary
+                && !looksLikeShellErrorOutput(data, payloadStart, codeLen)
+                && hasNonWhitespaceBytes(data, payloadStart, codeLen)) {
+                instantType = cap.targetFileType;
+            }
             if (instantType != null) {
                 startHold(session, cap, instantType);
                 writeCapped(cap.rawBuffer, data, payloadStart, codeLen, MAX_TEXT_CAPTURE_BYTES);
@@ -285,7 +388,7 @@ public final class StudioCodePreviewEngine {
                 return true;
             }
 
-            // 3. Single-chunk complete command output (JSON, Markdown, XML, or explicit open/view on a supported file)
+            // 3. Single-chunk complete command output (JSON, Markdown, XML, CSV, or explicit open/view)
             if (oscDStart >= 0) {
                 StudioCodePreviewDialog.CodeType completeType = detectCompleteDocument(probe);
                 if (completeType != null) {
@@ -449,7 +552,7 @@ public final class StudioCodePreviewEngine {
 
     /**
      * Prompts the user with a sleek, minimalist choice dialog:
-     * <b>Open in Terminal</b> vs <b>Open in Engine</b> (plus a 1-tap <b>Turn Off Engine</b> option).
+     * <b>Open in Terminal</b> vs <b>Open in Byte Mixer</b> (plus a 1-tap <b>Turn off Byte Mixer</b> option).
      */
     private void promptUserTerminalOrEngine(@NonNull TerminalSession session, @NonNull SessionCapture cap) {
         cancelTimers(cap);
@@ -510,7 +613,7 @@ public final class StudioCodePreviewEngine {
         topRow.addView(badge);
 
         TextView titleTv = new TextView(mActivity);
-        titleTv.setText("Open in Render Engine?");
+        titleTv.setText("Open in Byte Mixer?");
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         titleTv.setTextColor(0xFFE6EDF3);
@@ -522,14 +625,14 @@ public final class StudioCodePreviewEngine {
         topRow.addView(titleTv, tLp);
         card.addView(topRow);
 
-        // Subtitle with filename/size + binary hint
+        // Subtitle with filename/size + Canvas/Sandbox hint
         long byteSize = matchedFile != null ? matchedFile.length() : capturedBytes.length;
         String sourceDesc = matchedFile != null
             ? (matchedFile.getName() + " · " + StudioCodePreviewDialog.formatBytes(byteSize))
             : (finalType.label + " output · " + StudioCodePreviewDialog.formatBytes(byteSize));
         String detail = finalType.isBinary
-            ? (sourceDesc + "\nRender cleanly instead of dumping raw binary bytes into the terminal.")
-            : (sourceDesc + "\nRender in scrollable viewer or dump directly into the terminal.");
+            ? (sourceDesc + "\nRender media/canvas & inspect hex in Byte Mixer instead of dumping raw bytes.")
+            : (sourceDesc + "\nOpen in Byte Mixer (Canvas / Sandboxed UI / Raw Code) or dump into Terminal.");
 
         TextView subTv = new TextView(mActivity);
         subTv.setText(detail);
@@ -542,7 +645,7 @@ public final class StudioCodePreviewEngine {
         subLp.bottomMargin = dp(16);
         card.addView(subTv, subLp);
 
-        // Action row: [Open in Terminal] [Open in Engine]
+        // Action row: [Open in Terminal] [Open in Byte Mixer]
         LinearLayout btnRow = new LinearLayout(mActivity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setGravity(Gravity.END);
@@ -558,7 +661,7 @@ public final class StudioCodePreviewEngine {
         });
         btnRow.addView(btnTerminal);
 
-        TextView btnEngine = makeChoicePill("Open in Engine", 0xFF0E1114, accent, 0);
+        TextView btnEngine = makeChoicePill("Open in Byte Mixer", 0xFF0E1114, accent, 0);
         btnEngine.setTypeface(Typeface.DEFAULT_BOLD);
         btnEngine.setMaxLines(1);
         LinearLayout.LayoutParams engLp = new LinearLayout.LayoutParams(
@@ -573,9 +676,9 @@ public final class StudioCodePreviewEngine {
         btnRow.addView(btnEngine);
         card.addView(btnRow);
 
-        // Subtle footer link to disable the toggleable engine if it ever feels intrusive
+        // Subtle footer link to disable the toggleable Byte Mixer prompt if desired
         TextView disableLink = new TextView(mActivity);
-        disableLink.setText("Turn off Native Render Engine");
+        disableLink.setText("Turn off Byte Mixer");
         disableLink.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         disableLink.setTextColor(0xFF7D8590);
         disableLink.setGravity(Gravity.CENTER);
@@ -585,7 +688,7 @@ public final class StudioCodePreviewEngine {
             StudioPrefsManager.getSharedPreferences(mActivity).edit()
                 .putBoolean(StudioPrefsManager.KEY_STUDIO_CODE_PREVIEW_ENGINE, false)
                 .apply();
-            Toast.makeText(mActivity, "Native Render Engine turned off (re-enable in Settings)", Toast.LENGTH_SHORT).show();
+            Toast.makeText(mActivity, "Byte Mixer auto-prompt turned off (re-enable in Settings or use 'bytemixer')", Toast.LENGTH_SHORT).show();
             choiceDialog.dismiss();
             releaseToTerminal(session, cap);
         });
@@ -596,7 +699,6 @@ public final class StudioCodePreviewEngine {
         choiceDialog.setOnDismissListener(d -> {
             cap.activeChoiceDialog = null;
             if (!decided[0]) {
-                // Back/outside tap defaults safely to dumping to terminal so prompt never hangs
                 releaseToTerminal(session, cap);
             }
         });
@@ -607,7 +709,7 @@ public final class StudioCodePreviewEngine {
             if (w != null) {
                 w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
                 WindowManager.LayoutParams lp = w.getAttributes();
-                lp.width = Math.min(dp(360), mActivity.getResources().getDisplayMetrics().widthPixels - dp(32));
+                lp.width = Math.min(dp(370), mActivity.getResources().getDisplayMetrics().widthPixels - dp(32));
                 lp.dimAmount = 0.65f;
                 w.setAttributes(lp);
                 w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -650,11 +752,13 @@ public final class StudioCodePreviewEngine {
             long sz = matchedFile != null ? matchedFile.length() : binaryPayload.length;
             receiptDetail = StudioCodePreviewDialog.formatBytes(sz);
         } else {
-            String rawCaptured = new String(capturedBytes, StandardCharsets.UTF_8);
-            String cleanCode = extractCleanDocument(finalType, stripAnsi(rawCaptured));
+            String rawCaptured = capturedBytes.length > 0
+                ? new String(capturedBytes, StandardCharsets.UTF_8) : "";
+            String cleanCode = rawCaptured.isEmpty() ? null : extractCleanDocument(finalType, stripAnsi(rawCaptured));
             viewer = new StudioCodePreviewDialog(mActivity, finalType, cleanCode,
                 null, matchedFile, matchedFile != null ? matchedFile.getName() : null);
-            receiptDetail = countLines(cleanCode) + " lines";
+            receiptDetail = cleanCode != null ? (countLines(cleanCode) + " lines")
+                : (matchedFile != null ? StudioCodePreviewDialog.formatBytes(matchedFile.length()) : "ready");
         }
         cap.activeViewerDialog = viewer;
 
@@ -667,8 +771,8 @@ public final class StudioCodePreviewEngine {
                 cap.activeViewerDialog = null;
                 StudioLoadingOverlay.hideGlobal(mActivity, StudioLoadingOverlay.REASON_CODE_PREVIEW);
 
-                String summary = "\r\n\033[2m[Render Engine · " + finalType.label
-                    + " · " + receiptDetail + " rendered]\033[0m\r\n";
+                String summary = "\r\n\033[2m[Byte Mixer · " + finalType.label
+                    + " · " + receiptDetail + " mixed]\033[0m\r\n";
                 byte[] summaryBytes = summary.getBytes(StandardCharsets.UTF_8);
                 session.injectOutputBytes(summaryBytes, 0, summaryBytes.length);
 
@@ -698,9 +802,9 @@ public final class StudioCodePreviewEngine {
     private TextView makeChoicePill(@NonNull String label, int textColor, int bgColor, int strokeColor) {
         TextView tv = new TextView(mActivity);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setTextColor(textColor);
-        tv.setPadding(dp(14), dp(9), dp(14), dp(9));
+        tv.setPadding(dp(13), dp(9), dp(13), dp(9));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(99));
@@ -751,14 +855,13 @@ public final class StudioCodePreviewEngine {
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* Binary Magic Header, File Extension & Code Detection Heuristics (Unit-Testable)              */
+    /* Universal Binary Magic Header, File Extension & Code Heuristics (Unit-Testable)              */
     /* -------------------------------------------------------------------------------------------- */
 
-    /** Detects PNG, JPEG, GIF, WebP, BMP, and PDF directly from leading raw (or PTY ONLCR) output bytes. */
+    /** Detects Images, PDF, Audio, Video, Archives, and SQLite directly from leading raw/PTY bytes. */
     @Nullable
     public static StudioCodePreviewDialog.CodeType detectBinaryMagic(@NonNull byte[] data, int offset, int length) {
         if (length < 4) return null;
-        // Skip up to 4 leading CR/LF bytes (PTY echo of Enter before command stdout)
         int start = offset;
         int end = offset + length;
         int skipped = 0;
@@ -774,14 +877,14 @@ public final class StudioCodePreviewEngine {
         int b2 = data[start + 2] & 0xFF;
         int b3 = data[start + 3] & 0xFF;
 
-        // PNG: 89 50 4E 47 0D 0A 1A 0A (raw) OR 89 50 4E 47 0D 0D 0A (PTY ONLCR-translated)
+        // PNG: 89 50 4E 47 0D 0A 1A 0A (raw) OR 89 50 4E 47 0D 0D 0A (PTY ONLCR)
         if (rem >= 7 && b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
             && (data[start + 4] & 0xFF) == 0x0D
             && ((data[start + 5] & 0xFF) == 0x0A
                 || ((data[start + 5] & 0xFF) == 0x0D && (data[start + 6] & 0xFF) == 0x0A))) {
             return StudioCodePreviewDialog.CodeType.PNG;
         }
-        // JPEG: FF D8 FF (E0/E1/DB/EE/FE...)
+        // JPEG: FF D8 FF
         if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) {
             return StudioCodePreviewDialog.CodeType.JPEG;
         }
@@ -794,17 +897,76 @@ public final class StudioCodePreviewEngine {
         if (rem >= 5 && b0 == '%' && b1 == 'P' && b2 == 'D' && b3 == 'F' && data[start + 4] == '-') {
             return StudioCodePreviewDialog.CodeType.PDF;
         }
-        // WebP: RIFF....WEBP
-        if (rem >= 12 && b0 == 'R' && b1 == 'I' && b2 == 'F' && b3 == 'F'
-            && data[start + 8] == 'W' && data[start + 9] == 'E'
-            && data[start + 10] == 'B' && data[start + 11] == 'P') {
-            return StudioCodePreviewDialog.CodeType.WEBP;
+        // RIFF container: WEBP, WAV, AVI
+        if (rem >= 12 && b0 == 'R' && b1 == 'I' && b2 == 'F' && b3 == 'F') {
+            if (data[start + 8] == 'W' && data[start + 9] == 'E'
+                && data[start + 10] == 'B' && data[start + 11] == 'P') {
+                return StudioCodePreviewDialog.CodeType.WEBP;
+            }
+            if (data[start + 8] == 'W' && data[start + 9] == 'A'
+                && data[start + 10] == 'V' && data[start + 11] == 'E') {
+                return StudioCodePreviewDialog.CodeType.WAV;
+            }
+            if (data[start + 8] == 'A' && data[start + 9] == 'V'
+                && data[start + 10] == 'I' && data[start + 11] == ' ') {
+                return StudioCodePreviewDialog.CodeType.MKV;
+            }
         }
-        // BMP: BM + plausible header (>= 54 bytes & reserved fields 0)
+        // BMP: BM + plausible header
         if (rem >= 54 && b0 == 'B' && b1 == 'M'
             && data[start + 6] == 0 && data[start + 7] == 0
             && data[start + 8] == 0 && data[start + 9] == 0) {
             return StudioCodePreviewDialog.CodeType.BMP;
+        }
+        // ICO: 00 00 01 00
+        if (rem >= 6 && b0 == 0x00 && b1 == 0x00 && b2 == 0x01 && b3 == 0x00 && (data[start + 4] & 0xFF) > 0) {
+            return StudioCodePreviewDialog.CodeType.ICO;
+        }
+        // MP3: ID3 tag or MPEG sync frame FF FB / FF F3 / FF F2
+        if ((b0 == 'I' && b1 == 'D' && b2 == '3')
+            || (b0 == 0xFF && (b1 == 0xFB || b1 == 0xF3 || b1 == 0xF2))) {
+            return StudioCodePreviewDialog.CodeType.MP3;
+        }
+        // OGG / OPUS: OggS
+        if (b0 == 'O' && b1 == 'g' && b2 == 'g' && b3 == 'S') {
+            return StudioCodePreviewDialog.CodeType.OGG;
+        }
+        // FLAC: fLaC
+        if (b0 == 'f' && b1 == 'L' && b2 == 'a' && b3 == 'C') {
+            return StudioCodePreviewDialog.CodeType.FLAC;
+        }
+        // ISO BMFF (ftyp at offset 4): MP4, M4A, MOV, HEIC, AVIF, 3GP
+        if (rem >= 12 && data[start + 4] == 'f' && data[start + 5] == 't'
+            && data[start + 6] == 'y' && data[start + 7] == 'p') {
+            String brand = new String(data, start + 8, 4, StandardCharsets.US_ASCII).toLowerCase(Locale.ROOT);
+            if (brand.startsWith("heic") || brand.startsWith("heix") || brand.startsWith("mif1")
+                || brand.startsWith("avif")) {
+                return StudioCodePreviewDialog.CodeType.HEIF;
+            }
+            if (brand.startsWith("m4a")) {
+                return StudioCodePreviewDialog.CodeType.M4A;
+            }
+            return StudioCodePreviewDialog.CodeType.MP4;
+        }
+        // Matroska / WebM EBML: 1A 45 DF A3
+        if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) {
+            String probe = new String(data, start, Math.min(rem, 64), StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+            return probe.contains("webm")
+                ? StudioCodePreviewDialog.CodeType.WEBM
+                : StudioCodePreviewDialog.CodeType.MKV;
+        }
+        // SQLite 3: "SQLite format 3\0"
+        if (rem >= 16 && b0 == 'S' && b1 == 'Q' && b2 == 'L' && b3 == 'i'
+            && data[start + 4] == 't' && data[start + 5] == 'e') {
+            return StudioCodePreviewDialog.CodeType.SQLITE;
+        }
+        // ZIP / JAR / APK: PK\x03\x04
+        if (b0 == 'P' && b1 == 'K' && b2 == 0x03 && b3 == 0x04) {
+            return StudioCodePreviewDialog.CodeType.ARCHIVE;
+        }
+        // GZIP: 1F 8B 08
+        if (b0 == 0x1F && b1 == 0x8B && b2 == 0x08) {
+            return StudioCodePreviewDialog.CodeType.ARCHIVE;
         }
         return null;
     }
@@ -828,7 +990,7 @@ public final class StudioCodePreviewEngine {
         ByteArrayOutputStream out = new ByteArrayOutputStream(ptyBytes.length);
         for (int i = start; i < ptyBytes.length; i++) {
             if (ptyBytes[i] == 0x0D && i + 1 < ptyBytes.length && ptyBytes[i + 1] == 0x0A) {
-                continue; // drop ONLCR-inserted CR before LF
+                continue;
             }
             out.write(ptyBytes[i]);
         }
@@ -839,17 +1001,49 @@ public final class StudioCodePreviewEngine {
     public static StudioCodePreviewDialog.CodeType detectByExtension(@Nullable String fileName) {
         if (fileName == null) return null;
         String lower = fileName.toLowerCase(Locale.ROOT);
+        // Images
         if (lower.endsWith(".png")) return StudioCodePreviewDialog.CodeType.PNG;
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return StudioCodePreviewDialog.CodeType.JPEG;
         if (lower.endsWith(".gif")) return StudioCodePreviewDialog.CodeType.GIF;
         if (lower.endsWith(".webp")) return StudioCodePreviewDialog.CodeType.WEBP;
         if (lower.endsWith(".bmp")) return StudioCodePreviewDialog.CodeType.BMP;
+        if (lower.endsWith(".ico")) return StudioCodePreviewDialog.CodeType.ICO;
+        if (lower.endsWith(".heic") || lower.endsWith(".heif") || lower.endsWith(".avif")
+            || lower.endsWith(".tif") || lower.endsWith(".tiff")) return StudioCodePreviewDialog.CodeType.HEIF;
+        // Audio
+        if (lower.endsWith(".mp3")) return StudioCodePreviewDialog.CodeType.MP3;
+        if (lower.endsWith(".wav")) return StudioCodePreviewDialog.CodeType.WAV;
+        if (lower.endsWith(".ogg") || lower.endsWith(".opus")) return StudioCodePreviewDialog.CodeType.OGG;
+        if (lower.endsWith(".flac")) return StudioCodePreviewDialog.CodeType.FLAC;
+        if (lower.endsWith(".m4a") || lower.endsWith(".aac")) return StudioCodePreviewDialog.CodeType.M4A;
+        // Video
+        if (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".3gp")) return StudioCodePreviewDialog.CodeType.MP4;
+        if (lower.endsWith(".webm")) return StudioCodePreviewDialog.CodeType.WEBM;
+        if (lower.endsWith(".mkv") || lower.endsWith(".avi")) return StudioCodePreviewDialog.CodeType.MKV;
+        // Documents, Data, Archives, SQLite
         if (lower.endsWith(".pdf")) return StudioCodePreviewDialog.CodeType.PDF;
+        if (lower.endsWith(".sqlite") || lower.endsWith(".sqlite3") || lower.endsWith(".db")) return StudioCodePreviewDialog.CodeType.SQLITE;
+        if (lower.endsWith(".zip") || lower.endsWith(".jar") || lower.endsWith(".apk")
+            || lower.endsWith(".tar") || lower.endsWith(".gz") || lower.endsWith(".tgz")) return StudioCodePreviewDialog.CodeType.ARCHIVE;
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return StudioCodePreviewDialog.CodeType.HTML;
         if (lower.endsWith(".svg")) return StudioCodePreviewDialog.CodeType.SVG;
+        if (lower.endsWith(".css") || lower.endsWith(".scss")) return StudioCodePreviewDialog.CodeType.CSS;
+        if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")
+            || lower.endsWith(".jsx") || lower.endsWith(".ts") || lower.endsWith(".tsx")) {
+            return StudioCodePreviewDialog.CodeType.JAVASCRIPT;
+        }
         if (lower.endsWith(".md") || lower.endsWith(".markdown")) return StudioCodePreviewDialog.CodeType.MARKDOWN;
         if (lower.endsWith(".json")) return StudioCodePreviewDialog.CodeType.JSON;
-        if (lower.endsWith(".xml")) return StudioCodePreviewDialog.CodeType.XML;
+        if (lower.endsWith(".csv") || lower.endsWith(".tsv")) return StudioCodePreviewDialog.CodeType.CSV;
+        if (lower.endsWith(".xml") || lower.endsWith(".plist")) return StudioCodePreviewDialog.CodeType.XML;
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".toml")
+            || lower.endsWith(".ini")) return StudioCodePreviewDialog.CodeType.YAML;
+        if (lower.endsWith(".py")) return StudioCodePreviewDialog.CodeType.PYTHON;
+        if (lower.endsWith(".sh") || lower.endsWith(".bash") || lower.endsWith(".zsh")) return StudioCodePreviewDialog.CodeType.SHELL;
+        if (lower.endsWith(".java") || lower.endsWith(".kt") || lower.endsWith(".kts")) return StudioCodePreviewDialog.CodeType.JAVA_KT;
+        if (lower.endsWith(".c") || lower.endsWith(".cpp") || lower.endsWith(".cc")
+            || lower.endsWith(".h") || lower.endsWith(".hpp") || lower.endsWith(".rs")
+            || lower.endsWith(".go")) return StudioCodePreviewDialog.CodeType.C_CPP;
         return null;
     }
 
@@ -874,7 +1068,7 @@ public final class StudioCodePreviewEngine {
         return EXPLICIT_VIEW_VERBS.contains(head);
     }
 
-    /** Returns true when raw PTY output contains non-printable control/binary bytes typical of an image/PDF dump. */
+    /** Returns true when raw PTY output contains non-printable control/binary bytes typical of a media/PDF dump. */
     static boolean looksLikeBinaryStream(@NonNull byte[] data, int offset, int length) {
         int end = Math.min(data.length, offset + Math.min(length, 512));
         int nonText = 0;
@@ -912,7 +1106,6 @@ public final class StudioCodePreviewEngine {
 
     @Nullable
     static File resolveOpenedLocalFile(@NonNull String cmdLine, @NonNull String cwd, @Nullable String activeDistro) {
-        // Never intercept piped or redirected commands (e.g. `cat img.png | wc -c` or `cat a.png > b.png`)
         if (cmdLine.contains("|") || cmdLine.contains(">")) return null;
         String[] parts = cmdLine.trim().split("\\s+");
         if (parts.length < 2) return null;
@@ -925,9 +1118,7 @@ public final class StudioCodePreviewEngine {
 
         File rootfs = null;
         if (activeDistro != null && !activeDistro.isEmpty() && !"native".equalsIgnoreCase(activeDistro)) {
-            File candidateRootfs = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
-                + "/var/lib/proot-distro/installed-rootfs/" + activeDistro.toLowerCase(Locale.ROOT));
-            if (candidateRootfs.isDirectory()) rootfs = candidateRootfs;
+            rootfs = StudioEnvironmentBridge.findDistroRootfs(activeDistro.toLowerCase(Locale.ROOT));
         }
 
         for (int i = idx + 1; i < parts.length; i++) {
@@ -974,9 +1165,10 @@ public final class StudioCodePreviewEngine {
         }
         if ((lower.startsWith("<div") || lower.startsWith("<section") || lower.startsWith("<main")
             || lower.startsWith("<header") || lower.startsWith("<article") || lower.startsWith("<table")
-            || lower.startsWith("<style")) && (lower.contains("</div") || lower.contains("</section")
-            || lower.contains("</table") || lower.contains("</style") || lower.contains("<h1")
-            || lower.contains("<p>"))) {
+            || lower.startsWith("<canvas") || lower.startsWith("<style"))
+            && (lower.contains("</div") || lower.contains("</section") || lower.contains("</canvas")
+                || lower.contains("</table") || lower.contains("</style") || lower.contains("<h1")
+                || lower.contains("<p>"))) {
             return StudioCodePreviewDialog.CodeType.HTML;
         }
         return null;
@@ -1025,7 +1217,7 @@ public final class StudioCodePreviewEngine {
         if ((trimmed.startsWith("# ") || trimmed.startsWith("## "))
             && countLines(trimmed) >= 3
             && (trimmed.contains("\n## ") || trimmed.contains("\n- ") || trimmed.contains("\n* ")
-                || trimmed.contains("```") || trimmed.contains("**"))) {
+                || trimmed.contains("```") || trimmed.contains("**") || trimmed.contains("\n|"))) {
             return StudioCodePreviewDialog.CodeType.MARKDOWN;
         }
 

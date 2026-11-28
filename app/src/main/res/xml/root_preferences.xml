@@ -214,9 +214,9 @@
 
         <SwitchPreferenceCompat
             app:key="studio_code_preview_engine"
-            app:title="Native Render Engine"
-            app:summary="Prompts to open HTML, SVG, PDF, PNG, JPEG, GIF, Markdown &amp; JSON in the Render Engine or directly in Terminal"
-            app:defaultValue="false"
+            app:title="Byte Mixer"
+            app:summary="Interactive Canvas, universal file &amp; media viewer, and sandboxed GUI/UI code environment alongside Raw Code"
+            app:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <Preference
@@ -320,6 +320,13 @@
             app:key="studio_grant_all_permissions"
             app:title="Quickstart Permissions"
             app:summary="Guides runtime permissions, storage, overlays &amp; battery"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_usb_adb_bridge"
+            app:title="USB Port, OTG &amp; ADB Bridge"
+            app:summary="Native USB OTG host manager, USB-Serial TCP bridge, raw endpoint transfers &amp; full ADB functions"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

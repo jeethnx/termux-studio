@@ -59,7 +59,7 @@ public final class StudioPrefsManager {
     }
 
     public static boolean isCodePreviewEngineEnabled(@NonNull Context context) {
-        return safeGetBoolean(getSharedPreferences(context), KEY_STUDIO_CODE_PREVIEW_ENGINE, false);
+        return safeGetBoolean(getSharedPreferences(context), KEY_STUDIO_CODE_PREVIEW_ENGINE, true);
     }
 
     public static final String FONT_ROUNDED = "rounded";

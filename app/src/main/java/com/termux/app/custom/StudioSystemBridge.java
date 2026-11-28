@@ -57,6 +57,14 @@ public final class StudioSystemBridge {
     public static boolean putSetting(@NonNull Context context, @NonNull String table, @NonNull String key, @Nullable String value) {
         try {
             table = table.trim().toLowerCase(java.util.Locale.ROOT);
+            if (("global".equals(table) || "secure".equals(table)) && !hasSecureSettingsPrivilege(context)) {
+                Logger.logDebug(LOG_TAG, "Skipping " + table + "/" + key + " write (WRITE_SECURE_SETTINGS not granted)");
+                return false;
+            }
+            if ("system".equals(table) && !hasSystemSettingsPrivilege(context)) {
+                Logger.logDebug(LOG_TAG, "Skipping system/" + key + " write (WRITE_SETTINGS not granted)");
+                return false;
+            }
             switch (table) {
                 case "global":
                     return Settings.Global.putString(context.getContentResolver(), key, value);
@@ -68,8 +76,11 @@ public final class StudioSystemBridge {
                     Logger.logWarn(LOG_TAG, "Unknown settings table: " + table);
                     return false;
             }
+        } catch (SecurityException se) {
+            Logger.logDebug(LOG_TAG, "Permission denied writing " + table + "/" + key + ": " + se.getMessage());
+            return false;
         } catch (Throwable t) {
-            Logger.logStackTraceWithMessage(LOG_TAG, "Failed to write setting " + table + "/" + key + "=" + value, t);
+            Logger.logWarn(LOG_TAG, "Failed to write setting " + table + "/" + key + "=" + value + ": " + t.getMessage());
             return false;
         }
     }

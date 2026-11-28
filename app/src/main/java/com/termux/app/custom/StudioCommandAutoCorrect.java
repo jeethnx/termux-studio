@@ -218,7 +218,7 @@ public final class StudioCommandAutoCorrect {
             + "}\n\n"
             + "command_not_found_handle() {\n"
             + "    local typed=\"$1\"\n"
-            + "    if [ -f \"$_studio_ac_flag\" ] && [ -n \"$typed\" ] && [[ \"$typed\" != */* ]]; then\n"
+            + "    if [[ $- == *i* ]] && [ -f \"$_studio_ac_flag\" ] && [ -n \"$typed\" ] && [[ \"$typed\" != */* ]]; then\n"
             + "        if [ \"$typed\" = \"cd..\" ]; then\n"
             + "            printf '\\033[90m[auto-correct]\\033[0m cd.. \\xe2\\x86\\x92 cd ..\\n' >&2\n"
             + "            cd .. || return 1\n"

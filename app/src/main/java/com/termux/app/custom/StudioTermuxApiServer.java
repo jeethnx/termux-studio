@@ -34,7 +34,6 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.usb.UsbDevice;
-import android.hardware.usb.UsbManager;
 import android.location.Location;
 import android.location.LocationManager;
 import android.media.AudioAttributes;
@@ -1598,13 +1597,36 @@ public final class StudioTermuxApiServer {
     }
 
     private ApiResponse handleUsb(@NonNull ApiRequest req) throws Exception {
-        UsbManager um = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
-        if (um == null) return ApiResponse.err("UsbManager unavailable");
-        JSONArray arr = new JSONArray();
-        for (UsbDevice dev : um.getDeviceList().values()) {
-            arr.put(dev.getDeviceName());
+        StudioUsbOtgBridge bridge = StudioUsbOtgBridge.getInstance(mContext);
+        String devQuery = req.getString("device", "");
+        boolean requestPerm = req.getBool("request", false) || "permission".equalsIgnoreCase(req.action);
+        boolean verbose = req.getBool("verbose", false);
+        boolean showStatus = "status".equalsIgnoreCase(req.action);
+        for (String a : req.positional) {
+            if ("-r".equals(a)) requestPerm = true;
+            else if ("-v".equals(a) || "--verbose".equals(a)) verbose = true;
+            else if ("--status".equals(a) || "status".equals(a)) showStatus = true;
+            else if ("-l".equals(a) || "--list".equals(a)) { /* default list */ }
+            else if (!a.startsWith("-") && devQuery.isEmpty() && !"Usb".equals(a)) devQuery = a;
         }
-        return ApiResponse.okJson(arr);
+        if (showStatus) {
+            return ApiResponse.okJson(bridge.getPortStatusJson());
+        }
+        if ("open".equalsIgnoreCase(req.action)) {
+            StudioUsbOtgBridge.CommandResult dump = bridge.dumpRawDescriptors(devQuery.isEmpty() ? "first" : devQuery);
+            return dump.ok ? ApiResponse.ok(dump.output + "\n") : ApiResponse.err(dump.output);
+        }
+        if (requestPerm) {
+            UsbDevice dev = bridge.findDevice(devQuery.isEmpty() ? "first" : devQuery);
+            if (dev == null) return ApiResponse.err("No USB OTG device found");
+            boolean ok = bridge.requestPermissionBlocking(dev, 45);
+            if ("permission".equalsIgnoreCase(req.action)) {
+                return ApiResponse.ok(ok ? "yes\n" : "no\n");
+            }
+            return ok ? ApiResponse.ok("Permission granted for " + dev.getDeviceName() + "\n")
+                : ApiResponse.err("Permission denied for " + dev.getDeviceName());
+        }
+        return ApiResponse.okJson(bridge.listDevicesJson(verbose));
     }
 
     private ApiResponse handleFingerprint() throws Exception {

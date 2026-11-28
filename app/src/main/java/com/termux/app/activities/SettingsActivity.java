@@ -468,6 +468,22 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }
 
+            Preference usbAdbBridgePref = findPreference("studio_usb_adb_bridge");
+            if (usbAdbBridgePref != null) {
+                com.termux.app.custom.StudioUsbOtgBridge.CollectionSummary sum =
+                    com.termux.app.custom.StudioUsbOtgBridge.getInstance(context).getQuickSummary();
+                usbAdbBridgePref.setSummary("OTG devices: " + sum.otgDeviceCount
+                    + " · Serial bridges: " + sum.activeSerialBridges
+                    + " · Tap to open USB OTG & ADB Control Center");
+                usbAdbBridgePref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing()) {
+                        com.termux.app.custom.StudioUsbAdbDialog.show(activity);
+                    }
+                    return true;
+                });
+            }
+
             Preference wirelessAdbPref = findPreference("studio_wireless_adb_pair");
             if (wirelessAdbPref != null) {
                 updateWirelessAdbSummary(wirelessAdbPref, context);

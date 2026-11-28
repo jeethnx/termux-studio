@@ -75,7 +75,6 @@ public class NativeUpgradeController {
     private ImageView mIconVpn;
     private ImageView mIconServer;
     private ImageView mIconDistroUser;
-    private ImageView mIconVault;
     private View mErrorLogContainer;
     private ImageView mIconErrorLog;
     private View mIconErrorLogDot;
@@ -97,6 +96,7 @@ public class NativeUpgradeController {
     private FloatingServerPill mServerPill;
     private final RemoteServerManager.Listener mServerListener = this::onConnectedServersChanged;
     private final StudioErrorLogManager.Listener mErrorLogListener = this::refreshErrorLogIcon;
+    private final StudioUsbOtgBridge.StateListener mUsbBridgeListener = () -> mMainHandler.post(this::refreshStatusIcons);
     private TextView mTvTerminalFact;
 
     // Cached preference state
@@ -184,6 +184,7 @@ public class NativeUpgradeController {
         registerNetworkCallbacks();
         registerAdbSettingsObserver();
         registerShizukuListeners();
+        StudioUsbOtgBridge.getInstance(mActivity).addListener(mUsbBridgeListener);
 
         // The terminal colors were already loaded by TermuxTerminalSessionActivityClient.onCreate()
         // using the current preference value, so just record it.
@@ -241,6 +242,7 @@ public class NativeUpgradeController {
         RemoteServerManager.getInstance(mActivity).removeListener(mServerListener);
         StudioErrorLogManager.getInstance(mActivity).stopWatching();
         StudioErrorLogManager.getInstance(mActivity).removeListener(mErrorLogListener);
+        StudioUsbOtgBridge.getInstance(mActivity).removeListener(mUsbBridgeListener);
         NativeSecretSafeMonitor.getInstance().detach(mActivity);
         if (mErrorLogPanel != null) mErrorLogPanel.detach();
         if (mLoadingOverlay != null) mLoadingOverlay.destroy();
@@ -362,7 +364,6 @@ public class NativeUpgradeController {
         mIconVpn = mWelcomeHud.findViewById(R.id.iv_status_vpn);
         mIconServer = mWelcomeHud.findViewById(R.id.icon_status_server);
         mIconDistroUser = mWelcomeHud.findViewById(R.id.icon_welcome_distro_user);
-        mIconVault = mWelcomeHud.findViewById(R.id.icon_status_vault);
         mErrorLogContainer = mWelcomeHud.findViewById(R.id.icon_status_error_log_container);
         mIconErrorLog = mWelcomeHud.findViewById(R.id.icon_status_error_log);
         mIconErrorLogDot = mWelcomeHud.findViewById(R.id.icon_status_error_log_dot);
@@ -412,9 +413,6 @@ public class NativeUpgradeController {
                 NativeX11Launcher.launchXfceDesktop(mActivity);
                 return true;
             });
-        }
-        if (mIconVault != null) {
-            mIconVault.setOnClickListener(v -> StudioVaultActivity.launch(mActivity));
         }
         View aiTapTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
         if (aiTapTarget != null) {
@@ -941,11 +939,6 @@ public class NativeUpgradeController {
             : StudioPrefsManager.getSharedPreferences(mActivity).getString("active_distro_name", null);
         boolean distroActive = isSupportedDistroId(activeDistro);
         tintStatusIcon(mIconDistroUser, distroActive);
-        if (mIconVault != null) {
-            boolean vaultLocked = NativeSecretSafeStore.isAuthLockRequired(mActivity)
-                || NativeSecretSafeStore.isPanicSelfDestructArmed(mActivity);
-            tintStatusIcon(mIconVault, vaultLocked);
-        }
         boolean aiActivated = StudioAiConfig.isAiUiAvailable(mActivity);
         View aiVisTarget = mAiIconContainer != null ? mAiIconContainer : mIconAi;
         if (aiVisTarget != null) {
@@ -1019,13 +1012,14 @@ public class NativeUpgradeController {
                 isWired = true;
             }
         } catch (Throwable ignored) {}
+        boolean hasOtg = StudioUsbOtgBridge.getInstance(mActivity).hasActiveOtgOrBridgeActivity();
         int whiteColor = android.graphics.Color.parseColor("#FFFFFF");
         int inactiveColor = android.graphics.Color.parseColor("#888888");
-        if (isWired && isWirelessConnected) {
+        if ((isWired || hasOtg) && isWirelessConnected) {
             mIconAdb.setImageResource(R.drawable.ic_status_adb);
             androidx.core.widget.ImageViewCompat.setImageTintList(mIconAdb, android.content.res.ColorStateList.valueOf(whiteColor));
             mIconAdb.setAlpha(1.0f);
-        } else if (isWired) {
+        } else if (isWired || hasOtg) {
             mIconAdb.setImageResource(R.drawable.ic_adb_usb);
             androidx.core.widget.ImageViewCompat.setImageTintList(mIconAdb, android.content.res.ColorStateList.valueOf(whiteColor));
             mIconAdb.setAlpha(1.0f);
@@ -1201,7 +1195,7 @@ public class NativeUpgradeController {
     }
 
     private void onAdbIconClicked() {
-        WirelessAdbEngine.toggleFromHud(mActivity);
+        StudioUsbAdbDialog.show(mActivity);
         refreshStatusIcons();
     }
 

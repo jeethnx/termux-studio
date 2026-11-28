@@ -239,6 +239,7 @@ final class TermuxInstaller {
                     com.termux.app.custom.StudioBootstrapProvisioner.setupBashBashrc();
                     com.termux.app.custom.StudioCommandAutoCorrect.syncToPrefix(activity);
                     com.termux.app.custom.StudioSuiteProvisioner.ensureAllScriptsAndHooks(activity);
+                    com.termux.app.custom.StudioNativeServices.ensureStarted(activity);
                     com.termux.app.custom.StudioBootstrapProvisioner.ensureProvisionedAsync(activity);
 
                     activity.runOnUiThread(whenDone);

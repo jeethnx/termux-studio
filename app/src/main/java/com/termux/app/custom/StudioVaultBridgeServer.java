@@ -130,13 +130,42 @@ public final class StudioVaultBridgeServer {
                     StudioBridgeSupport.writeLine(out, "OK");
                     break;
 
-                case "RENEW":
+                case "RENEW": {
                     String target = parts.length >= 2 ? StudioBridgeSupport.decodeBase64(parts[1]) : "";
                     Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
                     StudioRenewProtocol.Result res = StudioRenewProtocol.execute(mContext, fg, target);
                     String encodedMsg = Base64.encodeToString(res.message.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                     StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encodedMsg);
                     break;
+                }
+
+                case "BYTEMIXER": {
+                    String arg = parts.length >= 2 ? StudioBridgeSupport.decodeBase64(parts[1]) : "";
+                    String cwd = parts.length >= 3 ? StudioBridgeSupport.decodeBase64(parts[2]) : "";
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    String resp = StudioCodePreviewEngine.openDirectFromBridge(fg, arg, cwd);
+                    boolean ok = resp.startsWith("OK ");
+                    String msg = resp.length() > 3 ? resp.substring(ok ? 3 : 4) : resp;
+                    String encoded = Base64.encodeToString(msg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
+                case "USB_BRIDGE":
+                case "ADB_BRIDGE": {
+                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
+                    for (int i = 1; i < parts.length; i++) {
+                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
+                    }
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    StudioUsbOtgBridge bridge = StudioUsbOtgBridge.getInstance(mContext);
+                    StudioUsbOtgBridge.CommandResult res = "USB_BRIDGE".equals(cmd)
+                        ? bridge.handleUsbBridgeCli(cliArgs, fg)
+                        : bridge.handleAdbBridgeCli(cliArgs, fg);
+                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
 
                 default:
                     StudioBridgeSupport.writeLine(out, "ERR unknown command");
