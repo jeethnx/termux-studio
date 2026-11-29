@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/studio_nfc_hce_service_desc"
+    android:requireDeviceUnlock="false">
+
+    <!-- NFC Forum Type 4 Tag (NDEF) + Termux Studio Custom APDU Mimicry AIDs -->
+    <aid-group
+        android:category="other"
+        android:description="@string/studio_nfc_hce_aid_group_desc">
+        <!-- Standard NFC Forum Type 4 Tag NDEF Application AID (readable by Android/iOS/PN532) -->
+        <aid-filter android:name="D2760000850101" />
+        <!-- Termux Studio Custom Protocol AID ("TERMUX" = 54 45 52 4D 55 58) -->
+        <aid-filter android:name="F05445524D5558" />
+        <!-- Custom Developer / Signal Mimicry Test AIDs -->
+        <aid-filter android:name="F222222222" />
+        <aid-filter android:name="A0000002471001" />
+    </aid-group>
+</host-apdu-service>

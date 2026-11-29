@@ -77,12 +77,26 @@ public final class StudioLlamaBackend {
 
     private static volatile StudioLlamaBackend sInstance;
     private final ExecutorService mExecutor = Executors.newCachedThreadPool();
-    private final Handler mMain = new Handler(Looper.getMainLooper());
+    @Nullable private final Handler mMain = initMainHandlerSafe();
+
+    @Nullable
+    private static Handler initMainHandlerSafe() {
+        try {
+            Looper looper = Looper.getMainLooper();
+            return looper != null ? new Handler(looper) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
     private final AtomicBoolean mInstalling = new AtomicBoolean(false);
     private final AtomicBoolean mDownloading = new AtomicBoolean(false);
     private volatile @Nullable Process mLlamaProcess;
     private volatile @Nullable String mLoadedModelPath;
     private volatile @Nullable HttpURLConnection mActiveChatConn;
+    private volatile @Nullable Thread mActiveChatThread;
+    private final java.util.concurrent.atomic.AtomicLong mActiveRequestSeq = new java.util.concurrent.atomic.AtomicLong(0L);
+    private volatile long mCancelledUpToSeq = 0L;
+    private final AtomicBoolean mChatInFlight = new AtomicBoolean(false);
 
     private StudioLlamaBackend() {}
 
@@ -182,14 +196,35 @@ public final class StudioLlamaBackend {
         });
     }
 
+    /** Immediately interrupts any active streaming chat request (or local model boot wait). */
     public void cancelActiveRequest() {
+        mCancelledUpToSeq = mActiveRequestSeq.get();
+        mChatInFlight.set(false);
         HttpURLConnection conn = mActiveChatConn;
         mActiveChatConn = null;
+        Thread t = mActiveChatThread;
+        mActiveChatThread = null;
+        if (t != null) {
+            try { t.interrupt(); } catch (Throwable ignored) {}
+        }
         if (conn != null) {
             mExecutor.execute(() -> {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
             });
         }
+    }
+
+    public boolean isChatRequestInFlight() {
+        return mChatInFlight.get();
+    }
+
+    public boolean isRequestCancelled(long requestSeq) {
+        return requestSeq <= mCancelledUpToSeq;
+    }
+
+    /** Allocates a fresh request sequence ID (package-visible for unit testing cancellation). */
+    long allocateRequestSeq() {
+        return mActiveRequestSeq.incrementAndGet();
     }
 
     /** Copies any user-picked SAF `.gguf` document into `~/models/` (validating GGUF magic bytes) and marks it active. */
@@ -655,22 +690,32 @@ public final class StudioLlamaBackend {
                                   @NonNull String userPrompt,
                                   @Nullable String extraSystemContext,
                                   @NonNull StreamCallback cb) {
+        final long reqSeq = allocateRequestSeq();
+        mChatInFlight.set(true);
         mExecutor.execute(() -> {
-            String backend = StudioAiConfig.getBackendMode(context);
-            if (StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(backend)) {
-                ensureLocalServerAndStream(context, history, userPrompt, extraSystemContext, cb);
-            } else {
-                streamOpenAiCompatible(
-                    context,
-                    StudioAiConfig.getCloudBaseUrl(context),
-                    StudioAiConfig.getCloudModel(context),
-                    StudioAiConfig.getCloudApiKey(context),
-                    false,
-                    history,
-                    userPrompt,
-                    extraSystemContext,
-                    cb
-                );
+            mActiveChatThread = Thread.currentThread();
+            try {
+                if (isRequestCancelled(reqSeq)) return;
+                String backend = StudioAiConfig.getBackendMode(context);
+                if (StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(backend)) {
+                    ensureLocalServerAndStream(context, reqSeq, history, userPrompt, extraSystemContext, cb);
+                } else {
+                    streamOpenAiCompatible(
+                        context,
+                        reqSeq,
+                        StudioAiConfig.getCloudBaseUrl(context),
+                        StudioAiConfig.getCloudModel(context),
+                        StudioAiConfig.getCloudApiKey(context),
+                        false,
+                        history,
+                        userPrompt,
+                        extraSystemContext,
+                        cb
+                    );
+                }
+            } finally {
+                if (mActiveChatThread == Thread.currentThread()) mActiveChatThread = null;
+                if (mActiveRequestSeq.get() == reqSeq) mChatInFlight.set(false);
             }
         });
     }
@@ -774,12 +819,14 @@ public final class StudioLlamaBackend {
     }
 
     private void ensureLocalServerAndStream(@NonNull Context context,
+                                            long reqSeq,
                                             @NonNull List<ChatMessage> history,
                                             @NonNull String userPrompt,
                                             @Nullable String extraSystemContext,
                                             @NonNull StreamCallback cb) {
+        if (isRequestCancelled(reqSeq)) return;
         if (!StudioAiConfig.isLlamaBinaryInstalled()) {
-            mMain.post(() -> cb.onError("LLama engine is not installed yet. Tap 'Config' → 'Engine' → 'Install LLama', or switch to Cloud."));
+            mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("LLama engine is not installed yet. Tap 'Config' → 'Engine' → 'Install LLama', or switch to Cloud."); });
             return;
         }
         String modelPath = StudioAiConfig.getActiveGgufPath(context);
@@ -790,12 +837,13 @@ public final class StudioLlamaBackend {
                 StudioAiConfig.setActiveGgufPath(context, modelPath);
             } else {
                 StudioAiConfig.setActiveGgufPath(context, "");
-                mMain.post(() -> cb.onError("No GGUF model loaded yet. Tap 'Config' → 'Models' to download or import any .gguf file."));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("No GGUF model loaded yet. Tap 'Config' → 'Models' to download or import any .gguf file."); });
                 return;
             }
         }
 
         syncRunningServerIfNeeded(context);
+        if (isRequestCancelled(reqSeq)) return;
         if (!isLocalServerHealthy() || !modelPath.equals(mLoadedModelPath)) {
             final Object latch = new Object();
             final boolean[] startedOk = {false};
@@ -814,14 +862,17 @@ public final class StudioLlamaBackend {
             synchronized (latch) {
                 try { latch.wait(95_000L); } catch (InterruptedException ignored) {}
             }
+            if (isRequestCancelled(reqSeq)) return;
             if (!startedOk[0]) {
-                mMain.post(() -> cb.onError(startErr[0]));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(startErr[0]); });
                 return;
             }
         }
 
+        if (isRequestCancelled(reqSeq)) return;
         streamOpenAiCompatible(
             context,
+            reqSeq,
             StudioAiConfig.LLAMA_LOCAL_BASE_URL + "/v1",
             new File(modelPath).getName(),
             "",
@@ -834,6 +885,7 @@ public final class StudioLlamaBackend {
     }
 
     private void streamOpenAiCompatible(@NonNull Context context,
+                                        long reqSeq,
                                         @NonNull String baseUrl,
                                         @NonNull String model,
                                         @NonNull String apiKey,
@@ -844,9 +896,10 @@ public final class StudioLlamaBackend {
                                         @NonNull StreamCallback cb) {
         HttpURLConnection conn = null;
         try {
+            if (isRequestCancelled(reqSeq)) return;
             String endpoint = baseUrl.endsWith("/") ? baseUrl + "chat/completions" : baseUrl + "/chat/completions";
             if (!isLocal && apiKey.isEmpty()) {
-                mMain.post(() -> cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' to enter your API key."));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' to enter your API key."); });
                 return;
             }
 
@@ -861,7 +914,7 @@ public final class StudioLlamaBackend {
             sys.put("role", "system");
             String sysPrompt = StudioAiConfig.getEffectiveSystemPrompt(context);
             if (extraSystemContext != null && !extraSystemContext.trim().isEmpty()) {
-                sysPrompt = sysPrompt + "\n\nLive terminal context:\n" + extraSystemContext.trim();
+                sysPrompt = sysPrompt + "\n\nLive terminal & environment state:\n" + extraSystemContext.trim();
             }
             sys.put("content", sysPrompt);
             msgs.put(sys);
@@ -880,6 +933,7 @@ public final class StudioLlamaBackend {
             msgs.put(u);
             body.put("messages", msgs);
 
+            if (isRequestCancelled(reqSeq)) return;
             conn = isLocal
                 ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
                 : openConnectionRespectingProxy(context, endpoint, 15_000, 90_000);
@@ -900,11 +954,13 @@ public final class StudioLlamaBackend {
                 os.flush();
             }
 
+            if (isRequestCancelled(reqSeq)) return;
             int code = conn.getResponseCode();
+            if (isRequestCancelled(reqSeq)) return;
             if (code < 200 || code >= 300) {
                 String errBody = readStreamAll(conn.getErrorStream());
                 String msg = "AI backend HTTP " + code + (errBody.isEmpty() ? "" : ": " + trimEllipsis(errBody, 180));
-                mMain.post(() -> cb.onError(msg));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(msg); });
                 return;
             }
 
@@ -912,6 +968,7 @@ public final class StudioLlamaBackend {
             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {
+                    if (isRequestCancelled(reqSeq)) return;
                     String trimmed = line.trim();
                     if (trimmed.isEmpty()) continue;
                     if (trimmed.startsWith("data:")) {
@@ -936,7 +993,9 @@ public final class StudioLlamaBackend {
                                         full.append(piece);
                                         final String d = piece;
                                         final String snap = full.toString();
-                                        mMain.post(() -> cb.onToken(d, snap));
+                                        mMain.post(() -> {
+                                            if (!isRequestCancelled(reqSeq)) cb.onToken(d, snap);
+                                        });
                                     }
                                 }
                             }
@@ -953,7 +1012,9 @@ public final class StudioLlamaBackend {
                                     if (!content.isEmpty()) {
                                         full.append(content);
                                         final String snap = full.toString();
-                                        mMain.post(() -> cb.onToken(content, snap));
+                                        mMain.post(() -> {
+                                            if (!isRequestCancelled(reqSeq)) cb.onToken(content, snap);
+                                        });
                                     }
                                 }
                             }
@@ -962,14 +1023,17 @@ public final class StudioLlamaBackend {
                 }
             }
 
+            if (isRequestCancelled(reqSeq)) return;
             final String result = full.toString().trim();
             if (result.isEmpty()) {
-                mMain.post(() -> cb.onError("AI returned an empty response."));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI returned an empty response."); });
             } else {
-                mMain.post(() -> cb.onComplete(result));
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onComplete(result); });
             }
         } catch (Throwable t) {
-            mMain.post(() -> cb.onError("AI request failed: " + t.getMessage()));
+            if (!isRequestCancelled(reqSeq)) {
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI request failed: " + t.getMessage()); });
+            }
         } finally {
             if (mActiveChatConn == conn) mActiveChatConn = null;
             if (conn != null) conn.disconnect();

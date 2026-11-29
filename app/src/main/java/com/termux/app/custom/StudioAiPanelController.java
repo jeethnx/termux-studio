@@ -95,6 +95,8 @@ public final class StudioAiPanelController {
     private boolean mSidebarTransparent = true; // Restores original transparent AI sidebar look by default
     private boolean mFullViewTransparent = false; // Solidified by default in Full-View
     private boolean mRequestInFlight = false;
+    private long mActiveChatTurnId = 0L;
+    private @Nullable StudioLlamaBackend.ChatMessage mActiveAssistantMsg = null;
     private @Nullable String mLastHudResponse = null;
 
     // Interactive drawer-style drag/animation state for side-by-side / full-screen AI panel
@@ -155,6 +157,8 @@ public final class StudioAiPanelController {
     private ScrollView mHudOutputScroll;
     private TextView mHudOutputText;
     private TextView mHudRunBtn;
+    private TextView mHudStopBtn;
+    private TextView mHudLoadingStopBtn;
 
     // Optional callback to notify HUD icon tint refresh
     @Nullable private Runnable mOnStateChanged;
@@ -871,7 +875,13 @@ public final class StudioAiPanelController {
         mChatSendBtn.setTextSize(12.5f);
         mChatSendBtn.setTypeface(Typeface.DEFAULT_BOLD);
         mChatSendBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        mChatSendBtn.setOnClickListener(v -> submitPromptFromChat());
+        mChatSendBtn.setOnClickListener(v -> {
+            if (mRequestInFlight) {
+                interruptActiveRequest();
+            } else {
+                submitPromptFromChat();
+            }
+        });
         LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sendLp.leftMargin = dp(6);
@@ -879,6 +889,7 @@ public final class StudioAiPanelController {
 
         mChatPanelRoot.addView(inputRow);
         renderChatHistory();
+        updateSendStopButtonUi();
     }
 
     /* ------------------------------------------------------------------------------------ */
@@ -970,6 +981,16 @@ public final class StudioAiPanelController {
             mHudLoadingDots[i] = dot;
             mHudLoadingRow.addView(dot);
         }
+        mHudLoadingStopBtn = makeTextChip("Stop", v -> interruptActiveRequest());
+        mHudLoadingStopBtn.setTextColor(0xFFFFFFFF);
+        GradientDrawable stopChipBg = new GradientDrawable();
+        stopChipBg.setColor(0xFFDC3545);
+        stopChipBg.setCornerRadius(dp(12));
+        mHudLoadingStopBtn.setBackground(stopChipBg);
+        LinearLayout.LayoutParams lStopLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lStopLp.leftMargin = dp(14);
+        mHudLoadingRow.addView(mHudLoadingStopBtn, lStopLp);
         hudBody.addView(mHudLoadingRow);
 
         // Stage 3: Transparent output box that grows dynamically with the AI output size
@@ -993,7 +1014,17 @@ public final class StudioAiPanelController {
         hudActions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         hudActions.setPadding(0, dp(8), 0, 0);
 
+        mHudStopBtn = makeTextChip("Stop", v -> interruptActiveRequest());
+        mHudStopBtn.setTextColor(0xFFFFFFFF);
+        GradientDrawable hudStopBg = new GradientDrawable();
+        hudStopBg.setColor(0xFFDC3545);
+        hudStopBg.setCornerRadius(dp(12));
+        mHudStopBtn.setBackground(hudStopBg);
+        mHudStopBtn.setVisibility(View.GONE);
+        hudActions.addView(mHudStopBtn);
+
         hudActions.addView(makeTextChip("Ask", v -> {
+            if (mRequestInFlight) interruptActiveRequest();
             mHudStage = HudStage.INPUT;
             updateHudStageViews();
             mHudInput.setText("");
@@ -1159,6 +1190,67 @@ public final class StudioAiPanelController {
         return false;
     }
 
+    /** Immediately interrupts an in-flight AI response in Sidebar, Full-View, or Transparent HUD. */
+    public void interruptActiveRequest() {
+        if (!mRequestInFlight) return;
+        mActiveChatTurnId++;
+        mRequestInFlight = false;
+        StudioLlamaBackend.getInstance().cancelActiveRequest();
+        stopHudLoadingAnimation();
+
+        StudioLlamaBackend.ChatMessage activeMsg = mActiveAssistantMsg;
+        mActiveAssistantMsg = null;
+        if (activeMsg != null) {
+            String cur = activeMsg.content != null ? activeMsg.content.trim() : "";
+            if (cur.isEmpty() || "Loading…".equals(cur)) {
+                activeMsg.content = "[Stopped by user]";
+            } else if (!cur.endsWith("[Stopped]")) {
+                activeMsg.content = cur + "\n\n[Stopped]";
+            }
+            mLastHudResponse = activeMsg.content;
+        }
+
+        if (mMode == Mode.HUD) {
+            mHudStage = HudStage.OUTPUT;
+            updateHudStageViews();
+            if (mHudOutputText != null && mLastHudResponse != null) {
+                mHudOutputText.setText(mLastHudResponse);
+            }
+            if (mHudRunBtn != null && mLastHudResponse != null) {
+                mHudRunBtn.setVisibility(
+                    StudioLlamaBackend.extractFirstShellCommand(mLastHudResponse) != null ? View.VISIBLE : View.GONE);
+            }
+            clampHudOutputMaxHeight();
+        }
+        updateSendStopButtonUi();
+        renderChatHistory();
+        scrollChatToBottom();
+        Toast.makeText(mActivity, "AI response stopped", Toast.LENGTH_SHORT).show();
+    }
+
+    private void updateSendStopButtonUi() {
+        StudioThemeEngine.Palette palette = StudioThemeEngine.getActivePalette(mActivity);
+        if (mChatSendBtn != null) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            if (mRequestInFlight) {
+                mChatSendBtn.setText("Stop");
+                mChatSendBtn.setContentDescription("Stop AI response");
+                mChatSendBtn.setTextColor(0xFFFFFFFF);
+                bg.setColor(0xFFDC3545);
+            } else {
+                mChatSendBtn.setText("Send");
+                mChatSendBtn.setContentDescription("Send message");
+                mChatSendBtn.setTextColor(palette.onContainer);
+                bg.setColor(palette.primary);
+            }
+            mChatSendBtn.setBackground(bg);
+        }
+        if (mHudStopBtn != null) {
+            mHudStopBtn.setVisibility(mRequestInFlight ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private void submitPromptFromChat() {
         if (mRequestInFlight || mChatInput == null) return;
         String prompt = mChatInput.getText() != null ? mChatInput.getText().toString().trim() : "";
@@ -1168,18 +1260,22 @@ public final class StudioAiPanelController {
         if (handleVaultWakeWordIfMatched(prompt, false)) return;
 
         mRequestInFlight = true;
+        final long turnId = ++mActiveChatTurnId;
         List<StudioLlamaBackend.ChatMessage> priorHistory = new ArrayList<>(mHistory);
         mHistory.add(new StudioLlamaBackend.ChatMessage("user", prompt));
         StudioLlamaBackend.ChatMessage assistantMsg = new StudioLlamaBackend.ChatMessage("assistant", "Loading…");
+        mActiveAssistantMsg = assistantMsg;
         mHistory.add(assistantMsg);
+        updateSendStopButtonUi();
         renderChatHistory();
         scrollChatToBottom();
 
-        String liveCtx = (mContextProvider != null && StudioAiConfig.isAiCopilotEnabled(mActivity))
+        String liveCtx = (mContextProvider != null && StudioAiConfig.isAiFeaturesEnabled(mActivity))
             ? mContextProvider.getLiveTerminalContext() : null;
         StudioLlamaBackend.getInstance().sendChatStreaming(mActivity, priorHistory, prompt, liveCtx, new StudioLlamaBackend.StreamCallback() {
             @Override
             public void onToken(@NonNull String delta, @NonNull String fullSoFar) {
+                if (turnId != mActiveChatTurnId) return;
                 assistantMsg.content = fullSoFar;
                 updateLastAssistantBubble(fullSoFar);
                 scrollChatToBottom();
@@ -1187,16 +1283,22 @@ public final class StudioAiPanelController {
 
             @Override
             public void onComplete(@NonNull String fullResponse) {
+                if (turnId != mActiveChatTurnId) return;
                 mRequestInFlight = false;
+                mActiveAssistantMsg = null;
                 assistantMsg.content = fullResponse;
+                updateSendStopButtonUi();
                 renderChatHistory();
                 scrollChatToBottom();
             }
 
             @Override
             public void onError(@NonNull String errorMessage) {
+                if (turnId != mActiveChatTurnId) return;
                 mRequestInFlight = false;
+                mActiveAssistantMsg = null;
                 assistantMsg.content = errorMessage;
+                updateSendStopButtonUi();
                 renderChatHistory();
                 scrollChatToBottom();
             }
@@ -1326,6 +1428,7 @@ public final class StudioAiPanelController {
         hideKeyboard();
         if (handleVaultWakeWordIfMatched(prompt, true)) return;
         mRequestInFlight = true;
+        final long turnId = ++mActiveChatTurnId;
         mLastHudResponse = null;
         mHudStage = HudStage.LOADING;
         updateHudStageViews();
@@ -1333,13 +1436,16 @@ public final class StudioAiPanelController {
         List<StudioLlamaBackend.ChatMessage> priorHistory = new ArrayList<>(mHistory);
         mHistory.add(new StudioLlamaBackend.ChatMessage("user", prompt));
         StudioLlamaBackend.ChatMessage assistantMsg = new StudioLlamaBackend.ChatMessage("assistant", "");
+        mActiveAssistantMsg = assistantMsg;
         mHistory.add(assistantMsg);
+        updateSendStopButtonUi();
 
-        String liveCtx = (mContextProvider != null && StudioAiConfig.isAiCopilotEnabled(mActivity))
+        String liveCtx = (mContextProvider != null && StudioAiConfig.isAiFeaturesEnabled(mActivity))
             ? mContextProvider.getLiveTerminalContext() : null;
         StudioLlamaBackend.getInstance().sendChatStreaming(mActivity, priorHistory, prompt, liveCtx, new StudioLlamaBackend.StreamCallback() {
             @Override
             public void onToken(@NonNull String delta, @NonNull String fullSoFar) {
+                if (turnId != mActiveChatTurnId) return;
                 assistantMsg.content = fullSoFar;
                 mLastHudResponse = fullSoFar;
                 if (mHudStage != HudStage.OUTPUT) {
@@ -1352,10 +1458,13 @@ public final class StudioAiPanelController {
 
             @Override
             public void onComplete(@NonNull String fullResponse) {
+                if (turnId != mActiveChatTurnId) return;
                 mRequestInFlight = false;
+                mActiveAssistantMsg = null;
                 assistantMsg.content = fullResponse;
                 mLastHudResponse = fullResponse;
                 mHudStage = HudStage.OUTPUT;
+                updateSendStopButtonUi();
                 updateHudStageViews();
                 if (mHudOutputText != null) mHudOutputText.setText(fullResponse);
                 if (mHudRunBtn != null) {
@@ -1368,10 +1477,13 @@ public final class StudioAiPanelController {
 
             @Override
             public void onError(@NonNull String errorMessage) {
+                if (turnId != mActiveChatTurnId) return;
                 mRequestInFlight = false;
+                mActiveAssistantMsg = null;
                 assistantMsg.content = errorMessage;
                 mLastHudResponse = errorMessage;
                 mHudStage = HudStage.OUTPUT;
+                updateSendStopButtonUi();
                 updateHudStageViews();
                 if (mHudOutputText != null) mHudOutputText.setText(errorMessage);
                 if (mHudRunBtn != null) mHudRunBtn.setVisibility(View.GONE);
@@ -1512,13 +1624,7 @@ public final class StudioAiPanelController {
         }
 
         if (mChatTitleTv != null) mChatTitleTv.setTextColor(palette.primary);
-        if (mChatSendBtn != null) {
-            mChatSendBtn.setTextColor(palette.onContainer);
-            GradientDrawable sendBg = new GradientDrawable();
-            sendBg.setColor(palette.primary);
-            sendBg.setCornerRadius(dp(12));
-            mChatSendBtn.setBackground(sendBg);
-        }
+        updateSendStopButtonUi();
         if (mChatInput != null) {
             GradientDrawable inBg = new GradientDrawable();
             inBg.setColor(0xAA1D232A);
@@ -1537,7 +1643,9 @@ public final class StudioAiPanelController {
         if (mHudLoadingRow != null) {
             for (int i = 0; i < mHudLoadingRow.getChildCount(); i++) {
                 View child = mHudLoadingRow.getChildAt(i);
-                if (child instanceof TextView) ((TextView) child).setTextColor(palette.primary);
+                if (child instanceof TextView && "hud_loading_accent".equals(child.getTag())) {
+                    ((TextView) child).setTextColor(palette.primary);
+                }
             }
         }
 

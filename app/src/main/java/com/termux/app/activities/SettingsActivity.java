@@ -546,7 +546,7 @@ public class SettingsActivity extends AppCompatActivity {
                 nfcHwPref.setOnPreferenceClickListener(p -> {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
-                        com.termux.app.custom.StudioHardwareSuiteDialog.show(activity);
+                        com.termux.app.custom.StudioNfcActivity.launch(activity);
                     }
                     return true;
                 });
@@ -935,10 +935,13 @@ public class SettingsActivity extends AppCompatActivity {
         private void updateNfcSummary(@NonNull Preference pref, @NonNull Context context) {
             com.termux.app.custom.StudioNfcHardwareEngine nfc =
                 com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
-            String nfcState = !nfc.hasNfcHardware() ? "NFC: Not Available"
+            String nfcState = !nfc.hasNfcHardware() ? "NFC: Loopback"
                 : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
-            pref.setSummary(nfcState + " · Direct Tag Read, Write, Clone & Raw RF · Tasks: "
-                + nfc.listTaskRules().size());
+            String hceState = nfc.isHceEnabled()
+                ? ("HCE Emulator ON (" + nfc.getHceMode().toUpperCase(java.util.Locale.ROOT) + ")")
+                : "HCE Paused";
+            pref.setSummary(nfcState + " · " + hceState + " · APDU Rules: " + nfc.listHceRules().size()
+                + " · Tasks: " + nfc.listTaskRules().size());
         }
 
         private void updateWirelessAdbSummary(@NonNull Preference pref, @NonNull Context context) {

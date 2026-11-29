@@ -326,6 +326,97 @@ public final class RemoteServerManager {
         return false;
     }
 
+    /**
+     * Resolves the active remote {@link Server} attached to {@code session}, whether launched
+     * via the Remote Server GUI (managed session) or started manually via CLI {@code ssh}/{@code sftp}
+     * inside that terminal session.
+     */
+    @Nullable
+    public Server getServerForSession(@Nullable TerminalSession session) {
+        if (session == null) return null;
+        // 1. Direct managed session match
+        for (Map.Entry<String, TerminalSession> entry : mActiveSessions.entrySet()) {
+            TerminalSession s = entry.getValue();
+            if (s == session || (s != null && s.mHandle != null && s.mHandle.equals(session.mHandle))) {
+                Server srv = findServerById(entry.getKey());
+                if (srv != null) return srv;
+            }
+        }
+        // 2. Descendant CLI ssh/sftp process match under this TerminalSession's shell PID
+        int sessionPid = session.getPid();
+        if (sessionPid > 0 && !mExternalSshPids.isEmpty()) {
+            for (Map.Entry<String, Set<Integer>> entry : mExternalSshPids.entrySet()) {
+                Set<Integer> pids = entry.getValue();
+                if (pids == null || pids.isEmpty()) continue;
+                for (Integer sshPid : pids) {
+                    if (sshPid != null && isDescendantPid(sshPid, sessionPid)) {
+                        Server srv = findServerById(entry.getKey());
+                        if (srv != null) return srv;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    public Server findServerById(@Nullable String serverId) {
+        if (serverId == null || serverId.isEmpty()) return null;
+        for (Server s : mConnected) {
+            if (serverId.equals(s.id)) return s;
+        }
+        for (Server s : getServers()) {
+            if (serverId.equals(s.id)) return s;
+        }
+        return null;
+    }
+
+    /** Returns a concise one-line brief of currently connected remote servers for AI context. */
+    @NonNull
+    public String getConnectedServersBrief() {
+        List<Server> list = getConnected();
+        if (list.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            Server s = list.get(i);
+            if (i > 0) sb.append(", ");
+            sb.append(s.getDisplayName()).append(" (").append(s.getEndpoint()).append(')');
+        }
+        return sb.toString();
+    }
+
+    private static boolean isDescendantPid(int childPid, int ancestorPid) {
+        int cur = childPid;
+        for (int depth = 0; depth < 8 && cur > 1; depth++) {
+            if (cur == ancestorPid) return true;
+            int ppid = readParentPid(cur);
+            if (ppid <= 1 || ppid == cur) return false;
+            cur = ppid;
+        }
+        return false;
+    }
+
+    private static int readParentPid(int pid) {
+        try {
+            File stat = new File("/proc/" + pid + "/stat");
+            if (!stat.isFile()) return -1;
+            byte[] buf = new byte[512];
+            int n;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(stat)) {
+                n = fis.read(buf);
+            }
+            if (n <= 0) return -1;
+            String s = new String(buf, 0, n, StandardCharsets.UTF_8);
+            int closeParen = s.lastIndexOf(')');
+            if (closeParen < 0 || closeParen + 2 >= s.length()) return -1;
+            String[] fields = s.substring(closeParen + 2).trim().split("\\s+");
+            // fields[0] = state, fields[1] = ppid
+            return fields.length >= 2 ? Integer.parseInt(fields[1]) : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     private void pollOnce() {
         try {
             // Prune dead sessions from memory so finished TerminalSession objects can be GC'd.
@@ -592,7 +683,7 @@ public final class RemoteServerManager {
     }
 
     @NonNull
-    private static File getControlSocket(@NonNull Server server) {
+    public static File getControlSocket(@NonNull Server server) {
         return new File(getStateDir(), "c_" + server.id);
     }
 

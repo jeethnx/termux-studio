@@ -157,6 +157,7 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.usb_bridge, new File(bin, "usb-bridge"));
             installWrapper(context, R.raw.adb_bridge, new File(bin, "adb-bridge"));
             installWrapper(context, R.raw.nfc_bridge, new File(bin, "nfc-bridge"));
+            installWrapper(context, R.raw.nfc_bridge, new File(bin, "studio-nfc"));
             installWrapper(context, R.raw.hw_bridge, new File(bin, "hw-bridge"));
 
             // Install Vault -v flag profile.d shell hook

@@ -527,4 +527,199 @@ public class StudioByteMixerAndUsbTest {
         assertFalse(RemoteServerManager.isValidExtraOptions("-o ProxyCommand=$(whoami)"));
         assertFalse(RemoteServerManager.isValidExtraOptions("-4 | cat /etc/passwd"));
     }
+
+    @Test
+    public void remoteSshPromptExtractionAndAutocorrectWorksAcrossAllEnvironments() {
+        // 1. Standard remote SSH prompts (Ubuntu, RHEL root, virtualenv, generic $)
+        String p1 = "ubuntu@prod-01:~/api$ gti status";
+        assertEquals("gti status", StudioAiCopilotEngine.extractFallbackPromptInput(p1, p1.length()));
+        assertEquals("ubuntu@prod-01", StudioAiCopilotEngine.detectRemotePromptHint(p1));
+
+        String p2 = "[root@db-node /etc]# systemctl res";
+        assertEquals("systemctl res", StudioAiCopilotEngine.extractFallbackPromptInput(p2, p2.length()));
+        assertEquals("root@db-node", StudioAiCopilotEngine.detectRemotePromptHint(p2));
+
+        String p3 = "(venv) dev@ml-box:~/train$ ";
+        assertEquals("", StudioAiCopilotEngine.extractFallbackPromptInput(p3, p3.length()));
+
+        // Password / passphrase prompts must NEVER trigger autocomplete/autocorrect
+        String pwd = "ubuntu@prod-01's password: ";
+        assertNull(StudioAiCopilotEngine.extractFallbackPromptInput(pwd, pwd.length()));
+        // Cursor in middle of existing text (non-empty text after cursor) must not trigger
+        assertNull(StudioAiCopilotEngine.extractFallbackPromptInput("ubuntu@prod:~$ git status", 18));
+
+        // 2. Remote SSH autocorrect + remote package-manager install commands
+        StudioSystemInventory.Snapshot remoteUbuntu = StudioSystemInventory.createTestSnapshot(
+            "ssh:prod-01",
+            new java.util.HashSet<>(java.util.Arrays.asList("git", "docker", "systemctl", "sudo", "apt", "python3")),
+            java.util.Collections.emptySet(),
+            true,
+            "ubuntu@prod-01:22",
+            "apt",
+            "Ubuntu 24.04 LTS"
+        );
+        assertEquals("apt", remoteUbuntu.getPackageManager());
+        assertEquals("sudo apt install -y nmap", remoteUbuntu.buildInstallCommand("nmap"));
+
+        StudioAiCopilotEngine.Suggestion typoFix = StudioAiCopilotEngine.computeLiveSuggestion(
+            "gti status", remoteUbuntu, java.util.Collections.emptyList(),
+            java.util.Collections.emptyMap(), java.util.Collections.emptyList());
+        assertNotNull(typoFix);
+        assertTrue(typoFix.isAutocorrect);
+        assertEquals("git status", typoFix.command);
+
+        StudioAiCopilotEngine.Suggestion subComplete = StudioAiCopilotEngine.computeLiveSuggestion(
+            "systemctl res", remoteUbuntu, java.util.Collections.emptyList(),
+            java.util.Collections.emptyMap(), java.util.Collections.emptyList());
+        assertNotNull(subComplete);
+        assertEquals("systemctl restart", subComplete.command);
+
+        // Remote Alpine SSH server (root@alpine -> no sudo prefix, uses apk add)
+        StudioSystemInventory.Snapshot remoteAlpine = StudioSystemInventory.createTestSnapshot(
+            "ssh:alpine-edge",
+            new java.util.HashSet<>(java.util.Arrays.asList("apk", "ash", "ls")),
+            java.util.Collections.emptySet(),
+            true,
+            "root@10.0.0.8:22",
+            "apk",
+            "Alpine Linux 3.20"
+        );
+        assertEquals("apk add git", remoteAlpine.buildInstallCommand("git"));
+        assertEquals("dnf", StudioSystemInventory.inferPackageManagerFromHint("Fedora Linux 41 (Server)"));
+        assertEquals("pacman", StudioSystemInventory.inferPackageManagerFromHint("Arch Linux x86_64"));
+    }
+
+    @Test
+    public void aiLlamaRequestCancellationMarksSequenceCancelled() {
+        StudioLlamaBackend backend = StudioLlamaBackend.getInstance();
+        long seq1 = backend.allocateRequestSeq();
+        assertFalse(backend.isRequestCancelled(seq1));
+        backend.cancelActiveRequest();
+        assertTrue(backend.isRequestCancelled(seq1));
+        assertFalse(backend.isChatRequestInFlight());
+
+        // Subsequent new request must NOT be cancelled
+        long seq2 = backend.allocateRequestSeq();
+        assertFalse(backend.isRequestCancelled(seq2));
+        assertTrue(backend.isRequestCancelled(seq1));
+    }
+
+    @Test
+    public void nfcHceType4NdefFullReadAndUpdateCycle() {
+        StudioNfcHardwareEngine.HceSessionState state = new StudioNfcHardwareEngine.HceSessionState();
+        byte[] initialNdef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Hello HCE!");
+        byte[] defResp = new byte[]{0x6A, (byte) 0x82};
+
+        // 1. SELECT Type-4 NDEF Application AID D2760000850101
+        StudioNfcHardwareEngine.HceProcessOutcome selAid = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00A4040007D276000085010100"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals("9000", StudioNfcHardwareEngine.compactHex(selAid.response, 32));
+        assertTrue(state.ndefAppSelected);
+
+        // 2. SELECT CC File (E103) and READ BINARY (15 bytes)
+        StudioNfcHardwareEngine.HceProcessOutcome selCc = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00A4000C02E103"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals("9000", StudioNfcHardwareEngine.compactHex(selCc.response, 32));
+
+        StudioNfcHardwareEngine.HceProcessOutcome readCc = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00B000000F"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals(17, readCc.response.length); // 15 CC bytes + 90 00
+        assertEquals(0x00, readCc.response[14] & 0xFF); // writable flag = 0x00
+        assertEquals((byte) 0x90, readCc.response[15]);
+
+        // 3. SELECT NDEF File (E104) and READ BINARY -> verifies 2-byte NLEN + exact NDEF payload
+        StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00A4000C02E104"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+
+        StudioNfcHardwareEngine.HceProcessOutcome readNdef = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00B0000040"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        int reportedLen = ((readNdef.response[0] & 0xFF) << 8) | (readNdef.response[1] & 0xFF);
+        assertEquals(initialNdef.length, reportedLen);
+        // Verify exact NFC Forum Well-Known Text record header (D1 01 <len> 54 02 'e' 'n' ...)
+        assertEquals((byte) 0xD1, readNdef.response[2]);
+        assertEquals((byte) 0x54, readNdef.response[5]); // 'T'
+        assertEquals(0x02, readNdef.response[6] & 0xFF); // langLen = 2 ("en")
+        byte[] textPayload = java.util.Arrays.copyOfRange(readNdef.response, 6, 2 + reportedLen);
+        assertEquals("Hello HCE!", StudioNfcHardwareEngine.decodeWellKnownTextPayload(textPayload));
+
+        // 4. UPDATE BINARY when writable=false MUST fail with 6985
+        StudioNfcHardwareEngine.HceProcessOutcome rejected = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00D60000020000"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, false,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals("6985", StudioNfcHardwareEngine.compactHex(rejected.response, 16));
+
+        // 5. UPDATE BINARY full NFC Forum write sequence when writable=true commits new NDEF bytes!
+        byte[] newNdef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Updated via RF");
+        // Step A: NLEN = 00 00
+        StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00D60000020000"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        // Step B: write payload @ offset 2
+        byte[] writePayloadApdu = new byte[5 + newNdef.length];
+        writePayloadApdu[0] = 0x00; writePayloadApdu[1] = (byte) 0xD6;
+        writePayloadApdu[2] = 0x00; writePayloadApdu[3] = 0x02;
+        writePayloadApdu[4] = (byte) newNdef.length;
+        System.arraycopy(newNdef, 0, writePayloadApdu, 5, newNdef.length);
+        StudioNfcHardwareEngine.HceProcessOutcome mid = StudioNfcHardwareEngine.processHceApduCore(
+            writePayloadApdu, state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals("9000", StudioNfcHardwareEngine.compactHex(mid.response, 16));
+        assertNull(mid.updatedNdefPayload);
+        // Step C: commit final NLEN @ offset 0
+        byte[] commitApdu = new byte[]{0x00, (byte) 0xD6, 0x00, 0x00, 0x02,
+            (byte) ((newNdef.length >> 8) & 0xFF), (byte) (newNdef.length & 0xFF)};
+        StudioNfcHardwareEngine.HceProcessOutcome committed = StudioNfcHardwareEngine.processHceApduCore(
+            commitApdu, state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            initialNdef, java.util.Collections.emptyList(), defResp);
+        assertEquals("9000", StudioNfcHardwareEngine.compactHex(committed.response, 16));
+        assertNotNull(committed.updatedNdefPayload);
+        assertArrayEquals(newNdef, committed.updatedNdefPayload);
+    }
+
+    @Test
+    public void nfcHceCustomApduSignalMimicryRulesAndStudioAid() {
+        StudioNfcHardwareEngine.HceSessionState state = new StudioNfcHardwareEngine.HceSessionState();
+        byte[] ndef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Test");
+        byte[] defResp = new byte[]{0x6A, (byte) 0x82};
+
+        // Built-in Studio Custom AID handshake replies "TERMUX" + 90 00
+        StudioNfcHardwareEngine.HceProcessOutcome studioSel = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("00A4040007F05445524D5558"),
+            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
+            ndef, java.util.Collections.emptyList(), defResp);
+        assertEquals("5445524D55589000", StudioNfcHardwareEngine.compactHex(studioSel.response, 32));
+
+        // Custom rules: exact > longest prefix > wildcard '*'
+        java.util.List<StudioNfcHardwareEngine.HceRule> rules = java.util.Arrays.asList(
+            new StudioNfcHardwareEngine.HceRule("r1", "Wildcard", "*", "BEEF9000"),
+            new StudioNfcHardwareEngine.HceRule("r2", "Prefix", "80CA", "CAFE9000"),
+            new StudioNfcHardwareEngine.HceRule("r3", "Exact", "80CA000100", "112233449000")
+        );
+        StudioNfcHardwareEngine.HceProcessOutcome exact = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("80CA000100"),
+            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
+        assertEquals("112233449000", StudioNfcHardwareEngine.compactHex(exact.response, 32));
+
+        StudioNfcHardwareEngine.HceProcessOutcome prefix = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("80CA9999"),
+            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
+        assertEquals("CAFE9000", StudioNfcHardwareEngine.compactHex(prefix.response, 32));
+
+        StudioNfcHardwareEngine.HceProcessOutcome wild = StudioNfcHardwareEngine.processHceApduCore(
+            StudioUsbOtgBridge.parseHexBytes("FF0102"),
+            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
+        assertEquals("BEEF9000", StudioNfcHardwareEngine.compactHex(wild.response, 32));
+    }
 }

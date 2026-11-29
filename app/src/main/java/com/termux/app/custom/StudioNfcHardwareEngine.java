@@ -1,6 +1,7 @@
 package com.termux.app.custom;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -18,6 +19,7 @@ import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
+import android.nfc.cardemulation.CardEmulation;
 import android.nfc.tech.IsoDep;
 import android.nfc.tech.MifareUltralight;
 import android.nfc.tech.Ndef;
@@ -80,6 +82,106 @@ public final class StudioNfcHardwareEngine {
     private static final String PREFS_NAME = "termux_studio_nfc_hw_prefs";
     private static final String KEY_UID_TASKS_JSON = "nfc_uid_tasks_v1";
     private static final String KEY_ALLOW_TAG_EMBEDDED_TASKS = "nfc_allow_embedded_tasks";
+
+    // Built-in HCE Emulator constants & preferences
+    public static final String HCE_MODE_HYBRID = "hybrid";
+    public static final String HCE_MODE_NDEF = "ndef";
+    public static final String HCE_MODE_APDU = "apdu";
+    public static final String HCE_AID_TYPE4_NDEF = "D2760000850101";
+    public static final String HCE_AID_STUDIO_CUSTOM = "F05445524D5558";
+    public static final List<String> HCE_REGISTERED_AIDS = Collections.unmodifiableList(Arrays.asList(
+        HCE_AID_TYPE4_NDEF, HCE_AID_STUDIO_CUSTOM, "F222222222", "A0000002471001"
+    ));
+
+    private static final String KEY_HCE_ENABLED = "hce_enabled_v1";
+    private static final String KEY_HCE_MODE = "hce_mode_v1";
+    private static final String KEY_HCE_WRITABLE = "hce_writable_v1";
+    private static final String KEY_HCE_NDEF_B64 = "hce_ndef_b64_v1";
+    private static final String KEY_HCE_NDEF_SUMMARY = "hce_ndef_summary_v1";
+    private static final String KEY_HCE_RULES_JSON = "hce_rules_json_v1";
+    private static final String KEY_HCE_DEFAULT_RESP = "hce_default_resp_v1";
+    private static final int MAX_HCE_TRAFFIC_LOG = 80;
+    private static final int MAX_HCE_NDEF_BYTES = 8192;
+
+    /** Programmable APDU signal mimicry rule for the built-in HCE emulator. */
+    public static final class HceRule {
+        @NonNull public final String id;
+        @NonNull public final String label;
+        @NonNull public final String matchHex; // uppercase hex prefix or "*" wildcard
+        @NonNull public final String responseHex;
+
+        public HceRule(@NonNull String id, @NonNull String label,
+                       @NonNull String matchHex, @NonNull String responseHex) {
+            this.id = id;
+            this.label = label;
+            this.matchHex = normalizeCompactHex(matchHex);
+            this.responseHex = normalizeCompactHex(responseHex);
+        }
+
+        @NonNull
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                o.put("label", label);
+                o.put("match_hex", matchHex);
+                o.put("response_hex", responseHex);
+            } catch (Throwable ignored) {}
+            return o;
+        }
+
+        @Nullable
+        public static HceRule fromJson(@Nullable JSONObject o) {
+            if (o == null) return null;
+            String m = o.optString("match_hex", "");
+            String r = o.optString("response_hex", "");
+            if (m.isEmpty() || r.isEmpty()) return null;
+            String id = o.optString("id", java.util.UUID.randomUUID().toString().substring(0, 8));
+            String lbl = o.optString("label", m);
+            return new HceRule(id, lbl, m, r);
+        }
+    }
+
+    /** Single RX/TX APDU frame recorded by the live HCE emulator. */
+    public static final class HceTrafficEntry {
+        public final long timestampMs;
+        @NonNull public final String rxHex;
+        @NonNull public final String txHex;
+        @NonNull public final String note;
+
+        public HceTrafficEntry(long timestampMs, @NonNull String rxHex,
+                               @NonNull String txHex, @NonNull String note) {
+            this.timestampMs = timestampMs;
+            this.rxHex = rxHex;
+            this.txHex = txHex;
+            this.note = note;
+        }
+
+        @NonNull
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("timestamp_ms", timestampMs);
+                o.put("rx_hex", rxHex);
+                o.put("tx_hex", txHex);
+                o.put("note", note);
+            } catch (Throwable ignored) {}
+            return o;
+        }
+    }
+
+    /** Per-field ISO 7816-4 session state maintained while an external reader talks to HCE. */
+    public static final class HceSessionState {
+        public boolean ndefAppSelected = false;
+        public int selectedFileId = 0; // 0xE103 (CC) or 0xE104 (NDEF)
+        @Nullable public byte[] writeStagingBuffer = null;
+
+        public void reset() {
+            ndefAppSelected = false;
+            selectedFileId = 0;
+            writeStagingBuffer = null;
+        }
+    }
 
     private static final String[] URI_PREFIX_MAP = new String[]{
         "", "http://www.", "https://www.", "http://", "https://", "tel:", "mailto:",
@@ -189,6 +291,11 @@ public final class StudioNfcHardwareEngine {
     private static final String KEY_TAG_HISTORY_JSON = "nfc_tag_history_v1";
     public static final String MIME_WIFI_WSC = "application/vnd.wfa.wsc";
     public static final String MIME_VCARD = "text/vcard";
+
+    // Built-in HCE Emulator runtime state
+    private final java.util.ArrayDeque<HceTrafficEntry> mHceTrafficLog = new java.util.ArrayDeque<>(MAX_HCE_TRAFFIC_LOG);
+    private final HceSessionState mLocalTestState = new HceSessionState();
+    private volatile long mHceExchangeCount = 0L;
 
     // Torch state
     @Nullable private volatile String mTorchCameraId;
@@ -1754,7 +1861,629 @@ public final class StudioNfcHardwareEngine {
     }
 
     /* -------------------------------------------------------------------------------------------- */
-    /* CLI Bridge Dispatchers (`nfc-bridge` & `hw-bridge`)                                          */
+    /* Built-In NFC HCE Emulator Engine (ISO 7816-4 Type 4 NDEF + Custom APDU Signal Mimicry)       */
+    /* -------------------------------------------------------------------------------------------- */
+
+    public boolean hasHceHardware() {
+        return mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION);
+    }
+
+    public boolean isHceEnabled() {
+        return mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HCE_ENABLED, true);
+    }
+
+    public void setHceEnabled(boolean enabled) {
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_HCE_ENABLED, enabled).apply();
+        notifyListeners(enabled ? "HCE Emulator ACTIVE" : "HCE Emulator PAUSED");
+    }
+
+    public boolean isHceWritable() {
+        return mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HCE_WRITABLE, true);
+    }
+
+    public void setHceWritable(boolean writable) {
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_HCE_WRITABLE, writable).apply();
+        notifyListeners(writable ? "HCE Emulator set to Read/Write" : "HCE Emulator locked Read-Only");
+    }
+
+    @NonNull
+    public String getHceMode() {
+        String m = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HCE_MODE, HCE_MODE_HYBRID);
+        if (HCE_MODE_NDEF.equals(m) || HCE_MODE_APDU.equals(m)) return m;
+        return HCE_MODE_HYBRID;
+    }
+
+    public void setHceMode(@NonNull String mode) {
+        String norm = mode.trim().toLowerCase(Locale.ROOT);
+        if ("type4".equals(norm) || "type4_ndef".equals(norm)) norm = HCE_MODE_NDEF;
+        else if ("custom".equals(norm) || "custom_apdu".equals(norm)) norm = HCE_MODE_APDU;
+        else if (!HCE_MODE_NDEF.equals(norm) && !HCE_MODE_APDU.equals(norm)) norm = HCE_MODE_HYBRID;
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_HCE_MODE, norm).apply();
+        notifyListeners("HCE mode set to " + norm.toUpperCase(Locale.ROOT));
+    }
+
+    @NonNull
+    public String getHceDefaultResponseHex() {
+        String h = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HCE_DEFAULT_RESP, "6A82");
+        String norm = normalizeCompactHex(h != null ? h : "6A82");
+        return norm.length() >= 4 ? norm : "6A82";
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setHceDefaultResponseHex(@NonNull String hex) {
+        String norm = normalizeCompactHex(hex);
+        if (norm.length() < 4 || (norm.length() % 2) != 0) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Provide valid even-length hex bytes (e.g. 9000 or 6A82)");
+        }
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_HCE_DEFAULT_RESP, norm).apply();
+        notifyListeners("Updated default HCE response -> " + norm);
+        return new StudioUsbOtgBridge.CommandResult(true, 0, "Default HCE APDU response set to " + norm);
+    }
+
+    @NonNull
+    public byte[] getEmulatedNdefBytes() {
+        String b64 = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HCE_NDEF_B64, "");
+        if (b64 != null && !b64.isEmpty()) {
+            try {
+                byte[] decoded = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+                if (decoded != null && decoded.length > 0) return decoded;
+            } catch (Throwable ignored) {}
+        }
+        // Default ready-to-scan Type 4 NDEF message
+        return buildDefaultNdefTextBytes("Termux Studio NFC Emulator");
+    }
+
+    @NonNull
+    public String getEmulatedNdefSummary() {
+        String s = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HCE_NDEF_SUMMARY, "");
+        return (s == null || s.isEmpty()) ? "Text: Termux Studio NFC Emulator" : s;
+    }
+
+    private void saveEmulatedNdefBytes(@NonNull byte[] ndefBytes, @NonNull String summary) {
+        if (ndefBytes.length > MAX_HCE_NDEF_BYTES) {
+            ndefBytes = Arrays.copyOf(ndefBytes, MAX_HCE_NDEF_BYTES);
+        }
+        String b64 = android.util.Base64.encodeToString(ndefBytes, android.util.Base64.NO_WRAP);
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_HCE_NDEF_B64, b64)
+            .putString(KEY_HCE_NDEF_SUMMARY, summary)
+            .putBoolean(KEY_HCE_ENABLED, true)
+            .apply();
+        mLocalTestState.reset();
+        notifyListeners("Loaded into HCE Emulator: " + summary + " (" + ndefBytes.length + " B)");
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedText(@NonNull String text) {
+        if (text.isEmpty()) return new StudioUsbOtgBridge.CommandResult(false, 1, "Text cannot be empty");
+        byte[] bytes = buildDefaultNdefTextBytes(text);
+        saveEmulatedNdefBytes(bytes, "Text: " + text);
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with NDEF Text (" + bytes.length + " B): " + text);
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedUri(@NonNull String uri) {
+        if (uri.trim().isEmpty()) return new StudioUsbOtgBridge.CommandResult(false, 1, "URI cannot be empty");
+        NdefMessage msg = new NdefMessage(new NdefRecord[]{NdefRecord.createUri(uri.trim())});
+        byte[] bytes = msg.toByteArray();
+        saveEmulatedNdefBytes(bytes, "URI: " + uri.trim());
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with NDEF URI (" + bytes.length + " B): " + uri.trim());
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedWifi(@NonNull String ssid, @NonNull String pass, boolean openNet) {
+        if (ssid.trim().isEmpty()) return new StudioUsbOtgBridge.CommandResult(false, 1, "Wi-Fi SSID cannot be empty");
+        byte[] payload = buildWifiWscPayload(ssid.trim(), pass, openNet);
+        NdefMessage msg = new NdefMessage(new NdefRecord[]{NdefRecord.createMime(MIME_WIFI_WSC, payload)});
+        byte[] bytes = msg.toByteArray();
+        saveEmulatedNdefBytes(bytes, "Wi-Fi: " + ssid.trim());
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with Wi-Fi config (" + bytes.length + " B): " + ssid.trim());
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedVcard(@NonNull String name, @NonNull String phone, @NonNull String email) {
+        if (name.trim().isEmpty()) return new StudioUsbOtgBridge.CommandResult(false, 1, "Name cannot be empty");
+        String vcard = buildVcardPayload(name.trim(), phone.trim(), email.trim());
+        NdefMessage msg = new NdefMessage(new NdefRecord[]{
+            NdefRecord.createMime(MIME_VCARD, vcard.getBytes(StandardCharsets.UTF_8))
+        });
+        byte[] bytes = msg.toByteArray();
+        saveEmulatedNdefBytes(bytes, "vCard: " + name.trim());
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with vCard (" + bytes.length + " B): " + name.trim());
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedMime(@NonNull String mimeType, @NonNull String data) {
+        if (mimeType.trim().isEmpty()) return new StudioUsbOtgBridge.CommandResult(false, 1, "MIME type required");
+        NdefMessage msg = new NdefMessage(new NdefRecord[]{
+            NdefRecord.createMime(mimeType.trim(), data.getBytes(StandardCharsets.UTF_8))
+        });
+        byte[] bytes = msg.toByteArray();
+        saveEmulatedNdefBytes(bytes, "MIME (" + mimeType.trim() + "): " + data);
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with MIME record (" + bytes.length + " B)");
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult setEmulatedRawHex(@NonNull String hex) {
+        byte[] raw = StudioUsbOtgBridge.parseHexBytes(hex);
+        if (raw.length == 0) return new StudioUsbOtgBridge.CommandResult(false, 1, "Provide valid hex bytes");
+        saveEmulatedNdefBytes(raw, "Raw Hex (" + raw.length + " B): " + compactHex(raw, 20));
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "HCE Emulator armed with raw payload (" + raw.length + " B)");
+    }
+
+    /** Loads the last scanned physical tag's NDEF payload straight into the built-in HCE emulator! */
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult mimicLastScannedTag() {
+        NdefMessage last = mLastNdefMessage;
+        if (last != null) {
+            byte[] raw = last.toByteArray();
+            String uid = mLastTagJson != null ? mLastTagJson.optString("uid", "") : "";
+            String prim = mLastTagJson != null ? mLastTagJson.optString("primary_text", "") : "";
+            String label = "Mimicked Tag " + (uid.isEmpty() ? "" : (uid + " · "))
+                + (prim.isEmpty() ? (raw.length + " B NDEF") : prim);
+            saveEmulatedNdefBytes(raw, label);
+            return new StudioUsbOtgBridge.CommandResult(true, 0,
+                "HCE Emulator now mimicking scanned tag (" + raw.length + " B): " + label);
+        }
+        JSONObject j = mLastTagJson;
+        if (j != null) {
+            String prim = j.optString("primary_text", "");
+            String uid = j.optString("uid", "");
+            if (!prim.isEmpty()) {
+                return setEmulatedText(prim);
+            }
+            if (!uid.isEmpty()) {
+                // Create a custom APDU rule + NDEF text reflecting the scanned tag UID
+                addHceRule("FFCA000000", uid.replace(":", "") + "9000", "Mimic UID " + uid);
+                return setEmulatedText("UID:" + uid);
+            }
+        }
+        return new StudioUsbOtgBridge.CommandResult(false, 1,
+            "No physical NFC tag scanned yet. Switch to Scan tab and tap a tag first.");
+    }
+
+    @NonNull
+    public List<HceRule> listHceRules() {
+        List<HceRule> out = new ArrayList<>();
+        try {
+            String raw = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_HCE_RULES_JSON, "[]");
+            JSONArray arr = new JSONArray(raw != null ? raw : "[]");
+            for (int i = 0; i < arr.length(); i++) {
+                HceRule r = HceRule.fromJson(arr.optJSONObject(i));
+                if (r != null) out.add(r);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private void saveHceRules(@NonNull List<HceRule> rules) {
+        JSONArray arr = new JSONArray();
+        for (HceRule r : rules) arr.put(r.toJson());
+        mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_HCE_RULES_JSON, arr.toString()).apply();
+    }
+
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult addHceRule(@NonNull String matchHex,
+                                                       @NonNull String responseHex,
+                                                       @Nullable String label) {
+        String normMatch = normalizeCompactHex(matchHex);
+        String normResp = normalizeCompactHex(responseHex);
+        if (!"*".equals(normMatch) && (normMatch.length() < 2 || (normMatch.length() % 2) != 0)) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Match must be valid even-length hex or '*'");
+        }
+        if (normResp.length() < 4 || (normResp.length() % 2) != 0) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Response must be valid even-length hex ending in SW (e.g. ...9000)");
+        }
+        List<HceRule> rules = listHceRules();
+        // Replace existing rule with same matchHex
+        List<HceRule> updated = new ArrayList<>();
+        for (HceRule r : rules) {
+            if (!r.matchHex.equalsIgnoreCase(normMatch)) updated.add(r);
+        }
+        String lbl = (label != null && !label.trim().isEmpty()) ? label.trim() : ("Match " + normMatch);
+        HceRule added = new HceRule(java.util.UUID.randomUUID().toString().substring(0, 8), lbl, normMatch, normResp);
+        updated.add(added);
+        saveHceRules(updated);
+        notifyListeners("Added HCE APDU rule: " + normMatch + " -> " + normResp);
+        return new StudioUsbOtgBridge.CommandResult(true, 0,
+            "Added APDU rule [" + added.id + "] " + normMatch + " -> " + normResp);
+    }
+
+    public boolean removeHceRule(@NonNull String idOrMatchHex) {
+        String q = idOrMatchHex.trim();
+        String qHex = normalizeCompactHex(q);
+        List<HceRule> rules = listHceRules();
+        List<HceRule> kept = new ArrayList<>();
+        boolean removed = false;
+        for (HceRule r : rules) {
+            if (r.id.equalsIgnoreCase(q) || r.matchHex.equalsIgnoreCase(qHex)) {
+                removed = true;
+            } else {
+                kept.add(r);
+            }
+        }
+        if (removed) {
+            saveHceRules(kept);
+            notifyListeners("Removed HCE APDU rule");
+        }
+        return removed;
+    }
+
+    public void clearHceRules() {
+        saveHceRules(Collections.emptyList());
+        notifyListeners("Cleared all HCE APDU rules");
+    }
+
+    public void recordHceDeactivation(@NonNull String reason) {
+        appendHceTraffic("--", "--", "Deactivated: " + reason);
+        notifyListeners("HCE " + reason);
+    }
+
+    private void appendHceTraffic(@NonNull String rxHex, @NonNull String txHex, @NonNull String note) {
+        synchronized (mHceTrafficLog) {
+            if (mHceTrafficLog.size() >= MAX_HCE_TRAFFIC_LOG) {
+                mHceTrafficLog.removeFirst();
+            }
+            mHceTrafficLog.addLast(new HceTrafficEntry(System.currentTimeMillis(), rxHex, txHex, note));
+        }
+    }
+
+    @NonNull
+    public List<HceTrafficEntry> getHceTrafficLog() {
+        synchronized (mHceTrafficLog) {
+            return new ArrayList<>(mHceTrafficLog);
+        }
+    }
+
+    public void clearHceTrafficLog() {
+        synchronized (mHceTrafficLog) {
+            mHceTrafficLog.clear();
+        }
+        notifyListeners("Cleared HCE APDU traffic log");
+    }
+
+    /** Registers or clears StudioNfcHceService as preferred foreground HCE service while Activity is open. */
+    public void setHcePreferredService(@NonNull Activity activity, boolean preferred) {
+        try {
+            NfcAdapter adapter = NfcAdapter.getDefaultAdapter(activity);
+            if (adapter == null) return;
+            CardEmulation ce = CardEmulation.getInstance(adapter);
+            if (ce == null) return;
+            if (preferred) {
+                ce.setPreferredService(activity, new ComponentName(activity, StudioNfcHceService.class));
+            } else {
+                ce.unsetPreferredService(activity);
+            }
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "setHcePreferredService error: " + t.getMessage());
+        }
+    }
+
+    /** Processes an incoming APDU from an external NFC reader (or local loopback test). */
+    @NonNull
+    public byte[] processHceApdu(@Nullable byte[] commandApdu, @NonNull HceSessionState state) {
+        if (commandApdu == null || commandApdu.length == 0) {
+            return new byte[]{0x6F, 0x00};
+        }
+        String rxHex = compactHex(commandApdu, 256);
+        if (!isHceEnabled()) {
+            byte[] pausedSw = new byte[]{0x69, (byte) 0x85};
+            appendHceTraffic(rxHex, "6985", "Emulator PAUSED");
+            notifyListeners("HCE RX ignored (paused)");
+            return pausedSw;
+        }
+
+        mHceExchangeCount++;
+        String mode = getHceMode();
+        boolean writable = isHceWritable();
+        byte[] currentNdef = getEmulatedNdefBytes();
+        List<HceRule> rules = listHceRules();
+        byte[] defaultResp = StudioUsbOtgBridge.parseHexBytes(getHceDefaultResponseHex());
+        if (defaultResp.length < 2) defaultResp = new byte[]{0x6A, (byte) 0x82};
+
+        HceProcessOutcome outcome = processHceApduCore(
+            commandApdu, state, mode, writable, currentNdef, rules, defaultResp);
+
+        if (outcome.updatedNdefPayload != null) {
+            String summary = describeRawNdefPayload(outcome.updatedNdefPayload);
+            saveEmulatedNdefBytes(outcome.updatedNdefPayload, "External Write · " + summary);
+        }
+
+        String txHex = compactHex(outcome.response, 256);
+        appendHceTraffic(rxHex, txHex, outcome.note);
+        notifyListeners("HCE APDU: " + outcome.note);
+        return outcome.response;
+    }
+
+    /** Runs a local loopback APDU against the live HCE emulator engine (great for CLI/UI testing). */
+    @NonNull
+    public StudioUsbOtgBridge.CommandResult testLocalHceApdu(@NonNull String hexApdu) {
+        byte[] cmd = StudioUsbOtgBridge.parseHexBytes(hexApdu);
+        if (cmd.length == 0) {
+            return new StudioUsbOtgBridge.CommandResult(false, 1, "Invalid hex APDU bytes");
+        }
+        byte[] resp = processHceApdu(cmd, mLocalTestState);
+        String msg = "RX <- " + compactHex(cmd, 256) + "\nTX -> " + compactHex(resp, 256)
+            + " (" + formatBytesWithAscii(resp) + ")";
+        return new StudioUsbOtgBridge.CommandResult(true, 0, msg);
+    }
+
+    public static final class HceProcessOutcome {
+        @NonNull public final byte[] response;
+        @NonNull public final String note;
+        @Nullable public final byte[] updatedNdefPayload;
+
+        public HceProcessOutcome(@NonNull byte[] response, @NonNull String note,
+                                 @Nullable byte[] updatedNdefPayload) {
+            this.response = response;
+            this.note = note;
+            this.updatedNdefPayload = updatedNdefPayload;
+        }
+    }
+
+    /**
+     * Pure, unit-testable ISO 7816-4 Type 4 NDEF Tag &amp; Custom APDU Mimicry state machine.
+     */
+    @NonNull
+    public static HceProcessOutcome processHceApduCore(@NonNull byte[] apdu,
+                                                       @NonNull HceSessionState state,
+                                                       @NonNull String mode,
+                                                       boolean writable,
+                                                       @NonNull byte[] ndefMessageBytes,
+                                                       @NonNull List<HceRule> rules,
+                                                       @NonNull byte[] defaultResp) {
+        final byte[] SW_OK = new byte[]{(byte) 0x90, 0x00};
+        final byte[] SW_NOT_FOUND = new byte[]{0x6A, (byte) 0x82};
+        final byte[] SW_CONDITIONS_NOT_SATISFIED = new byte[]{0x69, (byte) 0x85};
+        final byte[] SW_WRONG_P1P2 = new byte[]{0x6A, (byte) 0x86};
+
+        String rxHex = compactHex(apdu, 512);
+
+        // 1. Check Custom APDU Signal Mimicry rules first (in Hybrid or Custom APDU mode)
+        if (!HCE_MODE_NDEF.equals(mode) && !rules.isEmpty()) {
+            HceRule best = null;
+            int bestScore = -1;
+            for (HceRule r : rules) {
+                if ("*".equals(r.matchHex)) {
+                    if (bestScore < 0) { best = r; bestScore = 0; }
+                } else if (rxHex.equalsIgnoreCase(r.matchHex)) {
+                    best = r;
+                    bestScore = Integer.MAX_VALUE;
+                    break;
+                } else if (rxHex.startsWith(r.matchHex) && r.matchHex.length() > bestScore) {
+                    best = r;
+                    bestScore = r.matchHex.length();
+                }
+            }
+            if (best != null) {
+                byte[] custom = StudioUsbOtgBridge.parseHexBytes(best.responseHex);
+                if (custom.length >= 2) {
+                    return new HceProcessOutcome(custom, "Rule: " + best.label, null);
+                }
+            }
+        }
+
+        // 2. Built-in Studio Custom AID handshake (00 A4 04 00 07 F0 54 45 52 4D 55 58)
+        if (!HCE_MODE_NDEF.equals(mode) && rxHex.startsWith("00A4040007" + HCE_AID_STUDIO_CUSTOM)) {
+            state.ndefAppSelected = false;
+            state.selectedFileId = 0;
+            // Reply ASCII "TERMUX" + 90 00
+            byte[] reply = new byte[]{0x54, 0x45, 0x52, 0x4D, 0x55, 0x58, (byte) 0x90, 0x00};
+            return new HceProcessOutcome(reply, "SELECT Studio Custom AID", null);
+        }
+
+        // 3. Standard NFC Forum Type 4 Tag ISO 7816-4 NDEF Emulation
+        if (!HCE_MODE_APDU.equals(mode) && apdu.length >= 4 && apdu[0] == 0x00) {
+            int ins = apdu[1] & 0xFF;
+            int p1 = apdu[2] & 0xFF;
+            int p2 = apdu[3] & 0xFF;
+
+            // SELECT (0xA4)
+            if (ins == 0xA4) {
+                // SELECT NDEF Application AID D2760000850101
+                if (p1 == 0x04 && p2 == 0x00 && rxHex.startsWith("00A4040007" + HCE_AID_TYPE4_NDEF)) {
+                    state.ndefAppSelected = true;
+                    state.selectedFileId = 0;
+                    return new HceProcessOutcome(SW_OK, "SELECT Type-4 NDEF App", null);
+                }
+                // SELECT FILE by ID (P1=00, P2=0C, Lc=02, FileID)
+                if (p1 == 0x00 && (p2 == 0x0C || p2 == 0x00) && apdu.length >= 7 && (apdu[4] & 0xFF) == 2) {
+                    int fileId = ((apdu[5] & 0xFF) << 8) | (apdu[6] & 0xFF);
+                    if (fileId == 0xE103) {
+                        state.ndefAppSelected = true;
+                        state.selectedFileId = 0xE103;
+                        return new HceProcessOutcome(SW_OK, "SELECT CC File (E103)", null);
+                    }
+                    if (fileId == 0xE104) {
+                        state.ndefAppSelected = true;
+                        state.selectedFileId = 0xE104;
+                        return new HceProcessOutcome(SW_OK, "SELECT NDEF File (E104)", null);
+                    }
+                    return new HceProcessOutcome(SW_NOT_FOUND, "SELECT Unknown File " + Integer.toHexString(fileId), null);
+                }
+            }
+
+            // READ BINARY (0xB0)
+            if (ins == 0xB0 && state.selectedFileId != 0) {
+                int offset = (p1 << 8) | p2;
+                int le = (apdu.length >= 5) ? (apdu[4] & 0xFF) : 0;
+                if (le == 0) le = 256;
+
+                byte[] fileBytes;
+                String fileLabel;
+                if (state.selectedFileId == 0xE103) {
+                    // 15-byte NFC Forum Type 4 v2.0 Capability Container
+                    byte writeAccess = writable ? (byte) 0x00 : (byte) 0xFF;
+                    fileBytes = new byte[]{
+                        0x00, 0x0F,             // CCLEN = 15 bytes
+                        0x20,                   // Mapping Version 2.0
+                        0x00, (byte) 0xFF,      // MLe max R-APDU data size = 255
+                        0x00, (byte) 0xFF,      // MLc max C-APDU data size = 255
+                        0x04, 0x06,             // NDEF File Control TLV (T=04, L=06)
+                        (byte) 0xE1, 0x04,      // File ID = E104
+                        0x20, 0x00,             // Max NDEF file size = 8192 bytes (0x2000)
+                        0x00,                   // Read access: granted without security
+                        writeAccess             // Write access: 00 = writable, FF = read-only
+                    };
+                    fileLabel = "READ CC (E103)";
+                } else if (state.selectedFileId == 0xE104) {
+                    // 2-byte big-endian NLEN + NDEF message bytes
+                    int nlen = Math.min(ndefMessageBytes.length, MAX_HCE_NDEF_BYTES - 2);
+                    fileBytes = new byte[2 + nlen];
+                    fileBytes[0] = (byte) ((nlen >> 8) & 0xFF);
+                    fileBytes[1] = (byte) (nlen & 0xFF);
+                    System.arraycopy(ndefMessageBytes, 0, fileBytes, 2, nlen);
+                    fileLabel = "READ NDEF (E104)";
+                } else {
+                    return new HceProcessOutcome(SW_NOT_FOUND, "READ no file", null);
+                }
+
+                if (offset > fileBytes.length) {
+                    return new HceProcessOutcome(SW_WRONG_P1P2, fileLabel + " bad offset " + offset, null);
+                }
+                int count = Math.min(le, fileBytes.length - offset);
+                byte[] resp = new byte[count + 2];
+                if (count > 0) System.arraycopy(fileBytes, offset, resp, 0, count);
+                resp[count] = (byte) 0x90;
+                resp[count + 1] = 0x00;
+                return new HceProcessOutcome(resp, fileLabel + " @" + offset + " (" + count + " B)", null);
+            }
+
+            // UPDATE BINARY (0xD6) -> lets external NFC writers write directly into our emulated NDEF tag!
+            if (ins == 0xD6 && state.selectedFileId == 0xE104) {
+                if (!writable) {
+                    return new HceProcessOutcome(SW_CONDITIONS_NOT_SATISFIED, "UPDATE rejected (Read-Only)", null);
+                }
+                if (apdu.length < 5) return new HceProcessOutcome(SW_WRONG_P1P2, "UPDATE malformed", null);
+                int offset = (p1 << 8) | p2;
+                int lc = apdu[4] & 0xFF;
+                if (apdu.length < 5 + lc || offset + lc > MAX_HCE_NDEF_BYTES) {
+                    return new HceProcessOutcome(SW_WRONG_P1P2, "UPDATE length out of bounds", null);
+                }
+                if (state.writeStagingBuffer == null) {
+                    state.writeStagingBuffer = new byte[MAX_HCE_NDEF_BYTES];
+                    int curLen = Math.min(ndefMessageBytes.length, MAX_HCE_NDEF_BYTES - 2);
+                    state.writeStagingBuffer[0] = (byte) ((curLen >> 8) & 0xFF);
+                    state.writeStagingBuffer[1] = (byte) (curLen & 0xFF);
+                    System.arraycopy(ndefMessageBytes, 0, state.writeStagingBuffer, 2, curLen);
+                }
+                System.arraycopy(apdu, 5, state.writeStagingBuffer, offset, lc);
+                // Per NFC Forum Type 4 write protocol, writer sets NLEN=0, writes payload @offset>=2, then writes final NLEN @offset=0
+                byte[] committed = null;
+                if (offset == 0 && lc >= 2) {
+                    int newLen = ((state.writeStagingBuffer[0] & 0xFF) << 8) | (state.writeStagingBuffer[1] & 0xFF);
+                    if (newLen > 0 && newLen <= MAX_HCE_NDEF_BYTES - 2) {
+                        committed = Arrays.copyOfRange(state.writeStagingBuffer, 2, 2 + newLen);
+                    }
+                }
+                return new HceProcessOutcome(SW_OK,
+                    committed != null ? ("UPDATE NDEF committed (" + committed.length + " B)")
+                        : ("UPDATE NDEF @" + offset + " (" + lc + " B)"),
+                    committed);
+            }
+        }
+
+        return new HceProcessOutcome(defaultResp, "Default fallback", null);
+    }
+
+    @NonNull
+    public JSONObject getHceStatusJson() {
+        JSONObject o = new JSONObject();
+        try {
+            byte[] ndef = getEmulatedNdefBytes();
+            o.put("hce_supported", hasHceHardware());
+            o.put("nfc_enabled", isNfcEnabled());
+            o.put("enabled", isHceEnabled());
+            o.put("mode", getHceMode());
+            o.put("writable", isHceWritable());
+            o.put("payload_summary", getEmulatedNdefSummary());
+            o.put("payload_bytes", ndef.length);
+            o.put("payload_hex", compactHex(ndef, 64));
+            o.put("default_response_hex", getHceDefaultResponseHex());
+            o.put("exchange_count", mHceExchangeCount);
+            JSONArray aids = new JSONArray();
+            for (String a : HCE_REGISTERED_AIDS) aids.put(a);
+            o.put("aids", aids);
+            JSONArray rules = new JSONArray();
+            for (HceRule r : listHceRules()) rules.put(r.toJson());
+            o.put("rules", rules);
+        } catch (Throwable ignored) {}
+        return o;
+    }
+
+    @NonNull
+    public static byte[] buildDefaultNdefTextBytes(@NonNull String text) {
+        byte[] payload = buildWellKnownTextPayload("en", text);
+        // Manually encode single short/normal NDEF Text record so it works identically in JVM unit tests & Android
+        boolean shortRec = payload.length < 256;
+        int headerFlags = 0xD1 | (shortRec ? 0x10 : 0x00); // MB=1, ME=1, CF=0, SR=shortRec, IL=0, TNF=1 (Well-Known)
+        byte[] out = new byte[(shortRec ? 4 : 7) + payload.length];
+        int p = 0;
+        out[p++] = (byte) headerFlags;
+        out[p++] = 0x01; // TYPE_LENGTH = 1 ('T')
+        if (shortRec) {
+            out[p++] = (byte) payload.length;
+        } else {
+            out[p++] = (byte) ((payload.length >> 24) & 0xFF);
+            out[p++] = (byte) ((payload.length >> 16) & 0xFF);
+            out[p++] = (byte) ((payload.length >> 8) & 0xFF);
+            out[p++] = (byte) (payload.length & 0xFF);
+        }
+        out[p++] = 0x54; // 'T'
+        System.arraycopy(payload, 0, out, p, payload.length);
+        return out;
+    }
+
+    @NonNull
+    private static String describeRawNdefPayload(@NonNull byte[] raw) {
+        try {
+            NdefMessage msg = new NdefMessage(raw);
+            JSONObject decoded = decodeNdefMessageToJson(msg);
+            String prim = decoded.optString("primary_text", "");
+            if (!prim.isEmpty()) return prim;
+        } catch (Throwable ignored) {}
+        return raw.length + " B raw";
+    }
+
+    @NonNull
+    public static String normalizeCompactHex(@NonNull String raw) {
+        String t = raw.trim();
+        if ("*".equals(t)) return "*";
+        return t.replaceAll("[^0-9A-Fa-f]", "").toUpperCase(Locale.ROOT);
+    }
+
+    @NonNull
+    public static String compactHex(@Nullable byte[] data, int maxBytes) {
+        if (data == null || data.length == 0) return "";
+        int len = Math.min(data.length, maxBytes);
+        StringBuilder sb = new StringBuilder(len * 2);
+        for (int i = 0; i < len; i++) {
+            sb.append(String.format(Locale.US, "%02X", data[i] & 0xFF));
+        }
+        if (data.length > maxBytes) sb.append("…");
+        return sb.toString();
+    }
+
+    /* -------------------------------------------------------------------------------------------- */
+    /* CLI Bridge Dispatchers (`nfc-bridge` / `studio-nfc` & `hw-bridge`)                           */
     /* -------------------------------------------------------------------------------------------- */
 
     @NonNull
@@ -1766,12 +2495,17 @@ public final class StudioNfcHardwareEngine {
                     JSONObject o = new JSONObject()
                         .put("nfc_supported", hasNfcHardware())
                         .put("nfc_enabled", isNfcEnabled())
+                        .put("hce_supported", hasHceHardware())
                         .put("reader_mode_active", mReaderModeActive)
                         .put("pending_action", mPendingAction != null ? mPendingAction.description : "")
                         .put("task_rules", listTaskRules().size())
+                        .put("hce_emulator", getHceStatusJson())
                         .put("last_tag", mLastTagJson != null ? mLastTagJson : JSONObject.NULL);
                     return new StudioUsbOtgBridge.CommandResult(true, 0, o.toString(2));
                 }
+                case "emu":
+                case "hce":
+                    return handleHceEmulatorCli(args.size() > 1 ? args.subList(1, args.size()) : Collections.emptyList());
                 case "read":
                 case "last": {
                     if (mLastTagJson != null) {
@@ -1792,7 +2526,7 @@ public final class StudioNfcHardwareEngine {
                         return new StudioUsbOtgBridge.CommandResult(true, 0, mLastTagJson.toString(2));
                     }
                     return new StudioUsbOtgBridge.CommandResult(false, 1,
-                        "No NFC tag scanned yet. Hold an NFC tag to the device back while Termux Studio is visible.");
+                        "No NFC tag scanned yet. Open 'nfc-bridge ui' -> Scan tab and hold an NFC tag to the device back.");
                 }
                 case "write-text": {
                     if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge write-text <text>");
@@ -1811,6 +2545,10 @@ public final class StudioNfcHardwareEngine {
                     if (args.size() < 3) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge write-task <label> <command>");
                     return queueOrExecuteTaskTagWrite(args.get(1), joinFrom(args, 2));
                 }
+                case "dump":
+                    return queueOrExecuteDumpMemoryPages();
+                case "clone":
+                    return queueOrExecuteCloneLastTag();
                 case "erase":
                 case "format":
                     return queueOrExecuteEraseTag();
@@ -1844,16 +2582,127 @@ public final class StudioNfcHardwareEngine {
                     clearPendingAction();
                     return new StudioUsbOtgBridge.CommandResult(true, 0, "Cleared pending NFC tag operation");
                 case "ui":
-                    if (fgActivity == null || fgActivity.isFinishing()) {
-                        return new StudioUsbOtgBridge.CommandResult(false, 1, "Foreground Termux Studio window required");
-                    }
-                    fgActivity.runOnUiThread(() -> StudioHardwareSuiteDialog.show(fgActivity));
-                    return new StudioUsbOtgBridge.CommandResult(true, 0, "Opened NFC & Hardware Suite");
+                case "open": {
+                    Context launchCtx = (fgActivity != null && !fgActivity.isFinishing()) ? fgActivity : mContext;
+                    mMainHandler.post(() -> StudioNfcActivity.launch(launchCtx));
+                    return new StudioUsbOtgBridge.CommandResult(true, 0, "Opened full-page NFC & HCE Emulator Suite");
+                }
                 default:
-                    return new StudioUsbOtgBridge.CommandResult(false, 1, "Unknown nfc-bridge subcommand '" + sub + "'");
+                    return new StudioUsbOtgBridge.CommandResult(false, 1,
+                        "Unknown nfc-bridge subcommand '" + sub + "'. Run 'nfc-bridge --help'.");
             }
         } catch (Throwable t) {
             return new StudioUsbOtgBridge.CommandResult(false, 1, "nfc-bridge error: " + t.getMessage());
+        }
+    }
+
+    @NonNull
+    private StudioUsbOtgBridge.CommandResult handleHceEmulatorCli(@NonNull List<String> args) throws Exception {
+        String sub = args.isEmpty() ? "status" : args.get(0).toLowerCase(Locale.ROOT);
+        switch (sub) {
+            case "status":
+                return new StudioUsbOtgBridge.CommandResult(true, 0, getHceStatusJson().toString(2));
+            case "start":
+            case "on":
+            case "enable":
+                setHceEnabled(true);
+                return new StudioUsbOtgBridge.CommandResult(true, 0,
+                    "Built-in NFC HCE Emulator ENABLED (" + getHceMode().toUpperCase(Locale.ROOT)
+                        + " · " + getEmulatedNdefSummary() + ")");
+            case "stop":
+            case "off":
+            case "disable":
+            case "pause":
+                setHceEnabled(false);
+                return new StudioUsbOtgBridge.CommandResult(true, 0, "Built-in NFC HCE Emulator PAUSED");
+            case "mode": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu mode <hybrid|ndef|apdu>");
+                setHceMode(args.get(1));
+                return new StudioUsbOtgBridge.CommandResult(true, 0, "HCE Emulator mode set to: " + getHceMode());
+            }
+            case "writable": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu writable <on|off>");
+                boolean w = "on".equalsIgnoreCase(args.get(1)) || "true".equalsIgnoreCase(args.get(1)) || "1".equals(args.get(1));
+                setHceWritable(w);
+                return new StudioUsbOtgBridge.CommandResult(true, 0, "HCE Emulator external write: " + (w ? "ENABLED" : "READ-ONLY"));
+            }
+            case "write-text": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-text <text...>");
+                return setEmulatedText(joinFrom(args, 1));
+            }
+            case "write-uri": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-uri <url>");
+                return setEmulatedUri(args.get(1));
+            }
+            case "write-wifi": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-wifi <ssid> [password]");
+                String ssid = args.get(1);
+                String pass = args.size() >= 3 ? joinFrom(args, 2) : "";
+                return setEmulatedWifi(ssid, pass, pass.isEmpty());
+            }
+            case "write-vcard": {
+                if (args.size() < 3) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-vcard <name> <phone> [email]");
+                return setEmulatedVcard(args.get(1), args.get(2), args.size() >= 4 ? args.get(3) : "");
+            }
+            case "write-mime": {
+                if (args.size() < 3) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-mime <mime> <data...>");
+                return setEmulatedMime(args.get(1), joinFrom(args, 2));
+            }
+            case "write-raw": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu write-raw <hexBytes>");
+                return setEmulatedRawHex(joinFrom(args, 1));
+            }
+            case "mimic-last":
+            case "mimic":
+                return mimicLastScannedTag();
+            case "default":
+            case "default-resp": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu default <respHex>");
+                return setHceDefaultResponseHex(args.get(1));
+            }
+            case "test":
+            case "apdu": {
+                if (args.size() < 2) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu test <apduHex>");
+                return testLocalHceApdu(joinFrom(args, 1));
+            }
+            case "log": {
+                JSONArray arr = new JSONArray();
+                for (HceTrafficEntry e : getHceTrafficLog()) arr.put(e.toJson());
+                return new StudioUsbOtgBridge.CommandResult(true, 0, arr.toString(2));
+            }
+            case "clear-log":
+                clearHceTrafficLog();
+                return new StudioUsbOtgBridge.CommandResult(true, 0, "Cleared HCE APDU traffic log");
+            case "rule":
+            case "rules": {
+                String rSub = args.size() >= 2 ? args.get(1).toLowerCase(Locale.ROOT) : "list";
+                if ("list".equals(rSub)) {
+                    JSONArray arr = new JSONArray();
+                    for (HceRule r : listHceRules()) arr.put(r.toJson());
+                    return new StudioUsbOtgBridge.CommandResult(true, 0, arr.toString(2));
+                }
+                if ("add".equals(rSub)) {
+                    if (args.size() < 4) {
+                        return new StudioUsbOtgBridge.CommandResult(false, 1,
+                            "Usage: nfc-bridge emu rule add <matchHex|*> <responseHex> [label]");
+                    }
+                    String lbl = args.size() >= 5 ? joinFrom(args, 4) : null;
+                    return addHceRule(args.get(2), args.get(3), lbl);
+                }
+                if ("rm".equals(rSub) || "remove".equals(rSub) || "del".equals(rSub)) {
+                    if (args.size() < 3) return new StudioUsbOtgBridge.CommandResult(false, 1, "Usage: nfc-bridge emu rule rm <idOrMatchHex>");
+                    boolean ok = removeHceRule(args.get(2));
+                    return new StudioUsbOtgBridge.CommandResult(ok, ok ? 0 : 1, ok ? "Removed APDU rule" : "Rule not found");
+                }
+                if ("clear".equals(rSub)) {
+                    clearHceRules();
+                    return new StudioUsbOtgBridge.CommandResult(true, 0, "Cleared all custom APDU rules");
+                }
+                return new StudioUsbOtgBridge.CommandResult(false, 1, "Unknown rule action '" + rSub + "' (use list|add|rm|clear)");
+            }
+            default:
+                return new StudioUsbOtgBridge.CommandResult(false, 1,
+                    "Unknown emu subcommand '" + sub + "'. Run 'nfc-bridge --help'.");
         }
     }
 

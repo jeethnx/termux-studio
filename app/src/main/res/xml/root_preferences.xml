@@ -339,8 +339,8 @@
 
         <Preference
             app:key="studio_nfc_hardware_suite"
-            app:title="NFC Suite"
-            app:summary="Direct NFC tag read, write, clone, memory dump, raw APDU/RF transceive &amp; task rules"
+            app:title="NFC &amp; HCE Emulator Suite"
+            app:summary="Built-in NFC emulator, APDU signal mimicry, tag scanner, writer &amp; terminal CLI"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

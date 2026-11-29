@@ -142,6 +142,7 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.usb_bridge, new File(binDir, "usb-bridge"));
             writePortableFromRaw(context, R.raw.adb_bridge, new File(binDir, "adb-bridge"));
             writePortableFromRaw(context, R.raw.nfc_bridge, new File(binDir, "nfc-bridge"));
+            writePortableFromRaw(context, R.raw.nfc_bridge, new File(binDir, "studio-nfc"));
             writePortableFromRaw(context, R.raw.hw_bridge, new File(binDir, "hw-bridge"));
             writePortableFromRaw(context, R.raw.studio_vault_flag, new File(binDir, ".studio_vault_flag.sh"));
             writeExec(new File(binDir, "termux-api"), buildPortableTermuxApiEntrypoint());

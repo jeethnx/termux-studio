@@ -327,4 +327,8 @@
     <string name="remote_floating_pill_description">Active remote servers</string>
     <string name="remote_sandbox_title">Remote interface</string>
 
+    <!-- Built-in NFC HCE Emulator service -->
+    <string name="studio_nfc_hce_service_desc">Termux Studio NFC &amp; HCE Emulator</string>
+    <string name="studio_nfc_hce_aid_group_desc">Termux Studio Type 4 NDEF &amp; Custom APDU Emulator</string>
+
 </resources>

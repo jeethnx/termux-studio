@@ -108,11 +108,32 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         SUBCOMMAND_DICT.put("pkg", Arrays.asList("install", "uninstall", "upgrade", "update", "search", "show", "list-installed", "autoclean", "files"));
         SUBCOMMAND_DICT.put("apt", Arrays.asList("install", "remove", "upgrade", "update", "search", "show", "autoremove", "list", "purge"));
         SUBCOMMAND_DICT.put("apk", Arrays.asList("add", "del", "update", "upgrade", "search", "info", "list"));
+        SUBCOMMAND_DICT.put("dnf", Arrays.asList("install", "remove", "upgrade", "update", "search", "info", "list", "autoremove"));
+        SUBCOMMAND_DICT.put("yum", Arrays.asList("install", "remove", "update", "search", "info", "list"));
+        SUBCOMMAND_DICT.put("pacman", Arrays.asList("-S", "-Syu", "-Rns", "-Ss", "-Qi", "-Q"));
+        SUBCOMMAND_DICT.put("brew", Arrays.asList("install", "uninstall", "upgrade", "update", "search", "info", "list"));
         SUBCOMMAND_DICT.put("pip", Arrays.asList("install", "uninstall", "list", "freeze", "show", "search", "check"));
         SUBCOMMAND_DICT.put("npm", Arrays.asList("install", "run", "start", "test", "build", "init", "update", "audit"));
         SUBCOMMAND_DICT.put("cargo", Arrays.asList("build", "run", "test", "check", "new", "init", "add", "clean"));
+        SUBCOMMAND_DICT.put("docker", Arrays.asList("ps", "images", "run", "exec", "logs", "build", "compose", "stop", "rm", "pull", "restart", "inspect"));
+        SUBCOMMAND_DICT.put("systemctl", Arrays.asList("status", "restart", "start", "stop", "reload", "enable", "disable", "list-units", "daemon-reload"));
+        SUBCOMMAND_DICT.put("journalctl", Arrays.asList("-u", "-f", "-xe", "--since", "-n"));
         SUBCOMMAND_DICT.put("proot-distro", Arrays.asList("list", "install", "login", "remove", "backup", "restore", "reset"));
+        SUBCOMMAND_DICT.put("nfc-bridge", Arrays.asList("status", "emu", "read", "last", "write-text", "write-uri", "transceive", "tasks", "bind-task", "ui"));
+        SUBCOMMAND_DICT.put("studio-nfc", Arrays.asList("status", "emu", "read", "last", "write-text", "write-uri", "transceive", "tasks", "bind-task", "ui"));
+        SUBCOMMAND_DICT.put("usb-bridge", Arrays.asList("status", "list", "info", "serial", "format", "ui"));
     }
+
+    /** Matches standard remote/local shell prompts when OSC 133 markers are absent (e.g. remote SSH servers). */
+    private static final Pattern PAT_FALLBACK_PROMPT = Pattern.compile(
+        "^(?:\\([^)\\n]{1,32}\\)\\s*)?(?:\\[?[A-Za-z0-9._-]+@[A-Za-z0-9._-]+[^$#%❯➜\\n]{0,80}\\]?|~?/[A-Za-z0-9._/~-]{0,60}|~)?\\s*([$#%❯➜])\\s(.*)$"
+    );
+    private static final Pattern PAT_REMOTE_USER_HOST = Pattern.compile(
+        "(?:\\[?|^|\\s)([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?::|\\s|\\])"
+    );
+    private static final Pattern PAT_PASSWORD_PROMPT = Pattern.compile(
+        "(?i)(password|passphrase|pin|otp|verification code|enter secret)\\s*:"
+    );
 
     private static final List<String> FILE_ARG_COMMANDS = Arrays.asList(
         "cat", "bat", "head", "tail", "less", "more", "nano", "vim", "nvim", "rm", "cp", "mv",
@@ -159,6 +180,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
     private @Nullable Suggestion mActiveGhostSuggestion = null;
     private @Nullable String mLastAnalyzedPromptInput = null;
     private @Nullable Runnable mTypingDebounceRunnable = null;
+    private @Nullable String mLastRemoteErrorKey = null;
 
     public StudioAiCopilotEngine(@NonNull TermuxActivity activity,
                                  @NonNull StudioAiPanelController aiPanelController,
@@ -203,7 +225,11 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         TerminalSession session = mActivity.getCurrentSession();
         if (session == null || !session.isRunning()) return false;
         TerminalEmulator emu = session.getEmulator();
-        if (emu == null || !emu.isAtShellPrompt() || !emu.isCursorAtEndOfPromptLine()) return false;
+        if (emu == null || emu.isAlternateBufferActive()) return false;
+        boolean atPrompt = emu.isAtShellPrompt()
+            ? emu.isCursorAtEndOfPromptLine()
+            : (extractLivePromptInputWithFallback(emu) != null);
+        if (!atPrompt) return false;
 
         clearGhostText();
         hideBar();
@@ -270,9 +296,16 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         if (mActiveCommand != null && !mActiveCommand.isEmpty()) return;
         TerminalEmulator emu = session.getEmulator();
         if (emu == null) return;
-        String typed = emu.getActivePromptInput();
+        String typed = extractLivePromptInputWithFallback(emu);
         if (typed != null && !typed.trim().isEmpty()) {
             mActiveCommand = typed.trim();
+            // On remote SSH / non-OSC133 sessions, track package installs to refresh remote inventory
+            if (!emu.isAtShellPrompt() && isPackageChangeCommand(mActiveCommand)) {
+                RemoteServerManager.Server srv = RemoteServerManager.getInstance(mActivity).getServerForSession(session);
+                if (srv != null) {
+                    mMain.postDelayed(() -> StudioSystemInventory.invalidateRemote(mActivity, srv), 4_000L);
+                }
+            }
         }
     }
 
@@ -362,7 +395,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         }
     }
 
-    /** Called when terminal screen text updates — drives real-time inline ghost text! */
+    /** Called when terminal screen text updates — drives real-time inline ghost text across ALL envs (Native, PRoot & Remote SSH)! */
     public void onTerminalOutput(@Nullable TerminalSession session) {
         if (session == null || !isActive()) {
             if (!isActive()) {
@@ -372,7 +405,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             return;
         }
         TerminalEmulator emu = session.getEmulator();
-        if (emu == null || emu.isAlternateBufferActive() || !emu.isAtShellPrompt()) {
+        if (emu == null || emu.isAlternateBufferActive()) {
             clearGhostText();
             return;
         }
@@ -387,16 +420,34 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             return;
         }
         TerminalEmulator emu = session.getEmulator();
-        if (emu == null || !emu.isAtShellPrompt() || !emu.isCursorAtEndOfPromptLine()) {
+        if (emu == null || emu.isAlternateBufferActive()) {
             clearGhostText();
             return;
         }
 
-        String typed = emu.getActivePromptInput();
+        boolean usingOsc133 = emu.isAtShellPrompt();
+        String typed;
+        if (usingOsc133) {
+            if (!emu.isCursorAtEndOfPromptLine()) {
+                clearGhostText();
+                return;
+            }
+            typed = emu.getActivePromptInput();
+        } else {
+            typed = extractLivePromptInputWithFallback(emu);
+        }
+
         if (typed == null) {
             clearGhostText();
             return;
         }
+
+        // In remote SSH / non-OSC133 sessions, when a fresh empty prompt reappears after an error,
+        // automatically inspect the recent terminal lines so error-fix & autocorrect work on servers too!
+        if (!usingOsc133 && typed.trim().isEmpty()) {
+            maybeDetectNonOsc133Error(session);
+        }
+
         if (typed.equals(mLastAnalyzedPromptInput)) return;
         mLastAnalyzedPromptInput = typed;
 
@@ -413,9 +464,10 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             return;
         }
 
-        String env = getActiveEnvName();
-        StudioSystemInventory.Snapshot inventory = StudioSystemInventory.getSnapshot(mActivity, env);
-        List<String> cwdEntries = StudioSystemInventory.listCwdEntries(session);
+        StudioSystemInventory.Snapshot inventory = resolveSnapshotForSession(session);
+        List<String> cwdEntries = inventory.isRemote
+            ? Collections.emptyList()
+            : StudioSystemInventory.listCwdEntries(session);
 
         Suggestion s = computeLiveSuggestion(typed, inventory, cwdEntries, mCommandFreq, mRecentCommands);
         if (s != null) {
@@ -426,6 +478,118 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             if (mCurrentBarSuggestion == null || !mCurrentBarSuggestion.isErrorOrTip) {
                 hideBar();
             }
+        }
+    }
+
+    /** Resolves the right inventory snapshot for Termux Native, PRoot Distro, OR Remote SSH Server sessions. */
+    @NonNull
+    private StudioSystemInventory.Snapshot resolveSnapshotForSession(@Nullable TerminalSession session) {
+        RemoteServerManager.Server activeSrv = RemoteServerManager.getInstance(mActivity).getServerForSession(session);
+        String cursorRow = getCursorRowText(session != null ? session.getEmulator() : null);
+        if (activeSrv != null || detectRemotePromptHint(cursorRow) != null) {
+            String hint = captureTailOutput(session != null ? session : mActivity.getCurrentSession(), 12);
+            return StudioSystemInventory.getRemoteSnapshot(mActivity, activeSrv, hint);
+        }
+        return StudioSystemInventory.getSnapshot(mActivity, getActiveEnvName());
+    }
+
+    /** Detects command errors in remote SSH / non-OSC133 sessions when a fresh prompt appears after stderr. */
+    private void maybeDetectNonOsc133Error(@NonNull TerminalSession session) {
+        String tail = captureTailOutput(session, 10);
+        if (tail.isEmpty()) return;
+        String[] lines = tail.split("\n");
+        // Exclude the bottom prompt line itself
+        StringBuilder errBody = new StringBuilder();
+        int end = Math.max(0, lines.length - 1);
+        int start = Math.max(0, end - 6);
+        for (int i = start; i < end; i++) {
+            errBody.append(lines[i]).append('\n');
+        }
+        String snippet = errBody.toString().trim();
+        if (snippet.isEmpty()) return;
+        if (!PAT_CMD_NOT_FOUND.matcher(snippet).find()
+            && !PAT_PY_MODULE.matcher(snippet).find()
+            && !PAT_NODE_MODULE.matcher(snippet).find()
+            && !PAT_PERM_DENIED.matcher(snippet).find()
+            && !PAT_ADDR_IN_USE.matcher(snippet).find()
+            && !snippet.contains("Unable to locate package")) {
+            return;
+        }
+        String dedupKey = snippet.length() > 140 ? snippet.substring(snippet.length() - 140) : snippet;
+        if (dedupKey.equals(mLastRemoteErrorKey)) return;
+        mLastRemoteErrorKey = dedupKey;
+        String failedCmd = mActiveCommand != null ? mActiveCommand : "(remote command)";
+        mActiveCommand = null;
+        mLastExitCode = 1;
+        mLastErrorSnippet = snippet;
+        handleCommandError(session, failedCmd, 1, snippet);
+    }
+
+    /**
+     * Extracts typed command input from the active cursor row when OSC 133 is unavailable
+     * (e.g., remote SSH servers, Alpine ash, custom PS1 prompts). Returns null if cursor is not
+     * at the end of a recognizable shell prompt line or if a password prompt is shown.
+     */
+    @Nullable
+    public static String extractFallbackPromptInput(@Nullable String cursorRowText, int cursorCol) {
+        if (cursorRowText == null || cursorCol <= 0) return null;
+        int safeCol = Math.min(cursorCol, cursorRowText.length());
+        String beforeCursor = cursorRowText.substring(0, safeCol);
+        String afterCursor = safeCol < cursorRowText.length() ? cursorRowText.substring(safeCol) : "";
+        if (!afterCursor.trim().isEmpty()) return null;
+        if (PAT_PASSWORD_PROMPT.matcher(beforeCursor).find()) return null;
+
+        // Fast path for exact prompt + space with empty command (e.g. "ubuntu@srv:~$ ")
+        if (beforeCursor.matches("^(?:\\([^)\\n]{1,32}\\)\\s*)?(?:\\[?[A-Za-z0-9._-]+@[A-Za-z0-9._-]+[^$#%❯➜\\n]{0,80}\\]?|~?/[A-Za-z0-9._/~-]{0,60}|~)?\\s*[$#%❯➜]\\s+$")) {
+            return "";
+        }
+        Matcher m = PAT_FALLBACK_PROMPT.matcher(beforeCursor);
+        if (!m.matches()) return null;
+        String typed = m.group(2);
+        return typed != null ? typed : "";
+    }
+
+    /** Detects a `user@host` shell prompt signature on the active cursor line (remote SSH heuristic). */
+    @Nullable
+    public static String detectRemotePromptHint(@Nullable String cursorRowText) {
+        if (cursorRowText == null || cursorRowText.isEmpty()) return null;
+        Matcher m = PAT_REMOTE_USER_HOST.matcher(cursorRowText);
+        if (m.find()) {
+            String userHost = m.group(1);
+            if (userHost != null && !userHost.contains("localhost") && !userHost.startsWith("u0_a")) {
+                return userHost;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String extractLivePromptInputWithFallback(@NonNull TerminalEmulator emu) {
+        if (emu.isAlternateBufferActive()) return null;
+        if (emu.isAtShellPrompt()) {
+            return emu.isCursorAtEndOfPromptLine() ? emu.getActivePromptInput() : null;
+        }
+        String rowText = getCursorRowText(emu);
+        if (rowText == null) return null;
+        int cursorCol = emu.getCursorCol();
+        // Preserve trailing spaces up to cursorCol if screen selection trimmed trailing blanks
+        if (cursorCol > rowText.length() && cursorCol - rowText.length() <= 4) {
+            StringBuilder sb = new StringBuilder(rowText);
+            while (sb.length() < cursorCol) sb.append(' ');
+            rowText = sb.toString();
+        }
+        return extractFallbackPromptInput(rowText, cursorCol);
+    }
+
+    @Nullable
+    private static String getCursorRowText(@Nullable TerminalEmulator emu) {
+        if (emu == null || emu.getScreen() == null) return null;
+        int row = emu.getCursorRow();
+        if (row < 0 || row >= emu.mRows) return null;
+        try {
+            return emu.getScreen().getSelectedText(0, row, emu.mColumns - 1, row);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -458,8 +622,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
                                     @NonNull String cmd,
                                     int exitCode,
                                     @NonNull String tailOutput) {
-        String env = getActiveEnvName();
-        StudioSystemInventory.Snapshot inventory = StudioSystemInventory.getSnapshot(mActivity, env);
+        StudioSystemInventory.Snapshot inventory = resolveSnapshotForSession(session);
 
         // 1. Instant inventory-grounded deterministic fix
         Suggestion instant = buildHeuristicErrorFix(cmd, exitCode, tailOutput, inventory);
@@ -481,7 +644,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         if (now - mLastAiQueryMs < AI_QUERY_COOLDOWN_MS) return;
         mLastAiQueryMs = now;
 
-        String envBrief = StudioSystemInventory.buildAiContextSummary(mActivity, env, session);
+        String envBrief = StudioSystemInventory.buildAiContextSummary(mActivity, getActiveEnvName(), session);
         String sysPrompt = "You are a precise Linux/Termux terminal diagnostic copilot.\n"
             + "RULES:\n"
             + "- ONLY suggest commands using tools listed in 'Installed tools', OR install a missing package using the exact 'Package manager' shown.\n"
@@ -1161,17 +1324,32 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
     @Override
     @Nullable
     public String getLiveTerminalContext() {
-        if (!isActive()) return null;
+        if (mDestroyed || !StudioAiConfig.isAiFeaturesEnabled(mActivity)) return null;
         TerminalSession session = mActivity.getCurrentSession();
         StringBuilder sb = new StringBuilder();
         sb.append(StudioSystemInventory.buildAiContextSummary(mActivity, getActiveEnvName(), session));
+
+        if (session != null) {
+            TerminalEmulator emu = session.getEmulator();
+            if (emu != null) {
+                String currentInput = extractLivePromptInputWithFallback(emu);
+                if (currentInput != null && !currentInput.trim().isEmpty()) {
+                    sb.append("Currently typed in prompt: ").append(currentInput.trim()).append('\n');
+                }
+            }
+            String liveScreen = captureTailOutput(session, 24);
+            if (!liveScreen.trim().isEmpty()) {
+                sb.append("Live terminal screen (most recent lines):\n");
+                sb.append(trimEllipsis(liveScreen.trim(), 1400)).append('\n');
+            }
+        }
         if (!mRecentSummaries.isEmpty()) {
             sb.append("Recent commands:\n");
             for (String s : mRecentSummaries) sb.append("- ").append(s).append('\n');
         }
         if (mLastErrorSnippet != null && !mLastErrorSnippet.trim().isEmpty()) {
             sb.append("Last error output (exit ").append(mLastExitCode).append("):\n");
-            sb.append(trimEllipsis(mLastErrorSnippet.trim(), 500));
+            sb.append(trimEllipsis(mLastErrorSnippet.trim(), 500)).append('\n');
         }
         return sb.toString();
     }
@@ -1324,8 +1502,12 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
 
     private static boolean isPackageChangeCommand(@NonNull String cmd) {
         String lower = cmd.toLowerCase(Locale.ROOT);
-        return lower.startsWith("pkg ") || lower.startsWith("apt ") || lower.startsWith("apk ")
-            || lower.startsWith("pip ") || lower.startsWith("npm ") || lower.startsWith("cargo ");
+        if (lower.startsWith("sudo ")) lower = lower.substring(5).trim();
+        return lower.startsWith("pkg ") || lower.startsWith("apt ") || lower.startsWith("apt-get ")
+            || lower.startsWith("apk ") || lower.startsWith("dnf ") || lower.startsWith("yum ")
+            || lower.startsWith("pacman ") || lower.startsWith("brew ")
+            || lower.startsWith("pip ") || lower.startsWith("pip3 ")
+            || lower.startsWith("npm ") || lower.startsWith("cargo ");
     }
 
     private static boolean isBenignExitOne(@Nullable String cmd) {
