@@ -579,9 +579,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // Service already bound (no recreate happened): honour a distro just selected in Settings.
         // On first launch / recreate this is handled in onServiceConnected() instead.
         StudioSuiteProvisioner.ensureAllScriptsAndHooksAsync(this);
-        if (WirelessAdbEngine.isPaired(this) && WirelessAdbEngine.isToggleEnabled(this)) {
-            WirelessAdbEngine.autoConnectIfPossible(this);
-        }
+        WirelessAdbEngine.autoConnectIfPossible(this);
         StudioThemeEngine.applySystemBars(this, StudioThemeEngine.CHARCOAL_BG);
         com.termux.app.custom.StudioNativeAuthority.refreshActiveDashboardIfOpen(this);
         if (StudioPermissionWizard.sWizardActive) {

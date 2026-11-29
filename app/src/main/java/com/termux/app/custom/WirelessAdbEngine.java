@@ -31,40 +31,50 @@ import com.termux.R;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.DatagramPacket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Seamless Wireless ADB pairing and auto-connect engine.
+ * Seamless Wireless ADB pairing and auto-reconnect engine.
  * <p>
- * Combines three parallel discovery mechanisms so Wireless Debugging beacons are found reliably
- * across Android 11-17 and OEM Wi-Fi stacks (including Samsung One UI):
+ * Combines four parallel discovery mechanisms so Wireless Debugging beacons are detected reliably
+ * across Android 11-17 and OEM Wi-Fi stacks (including Samsung One UI and active VPNs):
  * <ol>
- *   <li>Existing {@code adb devices} session check + {@code service.adb.tls.port} / last-port TCP probe.</li>
- *   <li>Android {@link NsdManager} with a held {@link WifiManager.MulticastLock}, normalized
- *       service-type matching, local Wi-Fi IPv4 prioritization, and tracked API 34+
- *       {@code ServiceInfoCallback} with automatic legacy {@code resolveService} fallback.</li>
- *   <li>Active {@code adb mdns services} polling ({@code ADB_MDNS_OPENSCREEN=1}) as a native
- *       mDNS listener when Android NSD is throttled or filtered.</li>
+ *   <li>Live {@code adb devices} check + {@code service.adb.tls.port} / cached port loopback probe.</li>
+ *   <li>Pure-Java RFC 6762 mDNS multicast socket listener + active PTR query ({@code 224.0.0.251:5353})
+ *       with zero dependency on Android NSD or external binaries.</li>
+ *   <li>Android {@link NsdManager} bound explicitly to the Wi-Fi {@link Network} (API 33+) with a
+ *       held {@link WifiManager.MulticastLock}, normalized service-type matching, all-interface local
+ *       IPv4 matching, and tracked API 34+ {@code ServiceInfoCallback} + legacy fallback.</li>
+ *   <li>Active {@code adb mdns services} + {@code adb devices} polling ({@code ADB_MDNS_OPENSCREEN=1},
+ *       {@code ADB_MDNS_AUTO_CONNECT=adb-tls-connect}) using non-deadlocking bounded process runners.</li>
  * </ol>
  */
 public final class WirelessAdbEngine {
@@ -92,6 +102,11 @@ public final class WirelessAdbEngine {
     public static final String SERVICE_TYPE_PAIRING = SERVICE_TYPE_PAIRING_BASE + ".";
     public static final String SERVICE_TYPE_CONNECT = SERVICE_TYPE_CONNECT_BASE + ".";
 
+    private static final String MDNS_GROUP_IPV4 = "224.0.0.251";
+    private static final int MDNS_PORT = 5353;
+
+    private static final String PREF_IS_PAIRED = "wireless_adb_is_paired";
+    private static final String PREF_TOGGLE_ENABLED = "wireless_adb_toggle_enabled";
     private static final String PREF_LAST_CONNECT_HOST = "wireless_adb_last_connect_host";
     private static final String PREF_LAST_CONNECT_PORT = "wireless_adb_last_connect_port";
 
@@ -100,12 +115,14 @@ public final class WirelessAdbEngine {
     private static NsdManager.DiscoveryListener sPairingDiscoveryListener;
     private static NsdManager.DiscoveryListener sConnectDiscoveryListener;
     private static WifiManager.MulticastLock sMulticastLock;
+    private static volatile MulticastSocket sActiveMdnsSocket;
 
     private static final Object sCallbackLock = new Object();
     private static final List<Object> sActiveServiceCallbacks = new ArrayList<>();
     private static final Set<String> sResolvingServices = Collections.synchronizedSet(new HashSet<>());
     private static final AtomicInteger sDiscoveryGeneration = new AtomicInteger(0);
     private static final AtomicBoolean sConnectInFlight = new AtomicBoolean(false);
+    private static final AtomicBoolean sLivenessCheckInFlight = new AtomicBoolean(false);
 
     private static volatile String sPairingHost;
     private static volatile int sPairingPort = -1;
@@ -115,9 +132,14 @@ public final class WirelessAdbEngine {
     private static volatile String sConnectedTarget = null;
     private static volatile String sLastErrorReason = "";
     private static volatile long sLastConnectedToastMs = 0L;
+    private static volatile long sLastDiscoveryStartMs = 0L;
+    private static volatile boolean sInteractiveSession = false;
 
     private static volatile Handler sMainHandler;
     private static Runnable sDiscoveryTimeoutRunnable;
+
+    private static final ExecutorService sAdbExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService sProbeExecutor = Executors.newCachedThreadPool();
 
     private static Handler mainHandler() {
         Handler h = sMainHandler;
@@ -133,10 +155,7 @@ public final class WirelessAdbEngine {
         return h;
     }
 
-    private static final ExecutorService sAdbExecutor = Executors.newSingleThreadExecutor();
-    private static final ExecutorService sProbeExecutor = Executors.newCachedThreadPool();
-
-    /** Parsed endpoint from {@code adb mdns services} or NSD. */
+    /** Parsed endpoint from {@code adb mdns services}, direct mDNS UDP packet, or NSD. */
     public static final class DiscoveredEndpoint {
         @NonNull public final String host;
         public final int port;
@@ -146,6 +165,19 @@ public final class WirelessAdbEngine {
             this.host = host;
             this.port = port;
             this.isPairing = isPairing;
+        }
+    }
+
+    /** Bounded result from running a subprocess without ever deadlocking on inherited daemon FDs. */
+    private static final class ProcessResult {
+        final boolean finished;
+        final int exitCode;
+        @NonNull final String output;
+
+        ProcessResult(boolean finished, int exitCode, @NonNull String output) {
+            this.finished = finished;
+            this.exitCode = exitCode;
+            this.output = output;
         }
     }
 
@@ -163,7 +195,7 @@ public final class WirelessAdbEngine {
     @NonNull
     public static String getHumanStatus(@NonNull Context context) {
         boolean enabled = isToggleEnabled(context);
-        boolean paired = isPaired(context);
+        boolean paired = isLikelyPaired(context);
         if (!enabled) return "Off";
         switch (sState) {
             case CONNECTED:
@@ -175,7 +207,7 @@ public final class WirelessAdbEngine {
             case PAIRING_CODE_NEEDED:
                 return "Waiting to pair (enter code in notification)";
             case SCANNING_BEACONS:
-                return paired ? "Connecting (searching for Wireless Debugging)..." : "Searching for Wireless Debugging...";
+                return paired ? "Reconnecting (searching for Wireless Debugging)..." : "Searching for Wireless Debugging...";
             case ERROR:
                 return sLastErrorReason.isEmpty() ? "Can't connect" : ("Can't connect: " + sLastErrorReason);
             case IDLE:
@@ -203,21 +235,50 @@ public final class WirelessAdbEngine {
         } catch (Throwable ignored) {}
     }
 
+    /** True if {@code ~/.android/adbkey} already exists on disk from a prior pairing/ADB run. */
+    public static boolean hasExistingAdbKeys() {
+        try {
+            File key = new File(TermuxConstants.TERMUX_HOME_DIR_PATH + "/.android/adbkey");
+            return key.isFile() && key.length() > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static boolean isPaired(@NonNull Context context) {
-        return StudioPrefsManager.getSharedPreferences(context).getBoolean("wireless_adb_is_paired", false);
+        return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_IS_PAIRED, false);
+    }
+
+    /** True if previously paired in prefs OR existing ADB keypair is present on disk. */
+    public static boolean isLikelyPaired(@NonNull Context context) {
+        return isPaired(context) || hasExistingAdbKeys();
     }
 
     public static void setPaired(@NonNull Context context, boolean paired) {
-        StudioPrefsManager.getSharedPreferences(context).edit().putBoolean("wireless_adb_is_paired", paired).apply();
+        StudioPrefsManager.getSharedPreferences(context).edit().putBoolean(PREF_IS_PAIRED, paired).apply();
     }
 
+    /**
+     * True if Wireless ADB auto-connect is enabled.
+     * Defaults to {@code true} whenever the device is already paired or has existing ADB keys,
+     * and only returns {@code false} when explicitly toggled OFF by the user or never paired yet.
+     */
     public static boolean isToggleEnabled(@NonNull Context context) {
-        return StudioPrefsManager.getSharedPreferences(context)
-            .getBoolean("wireless_adb_toggle_enabled", isPaired(context));
+        android.content.SharedPreferences prefs = StudioPrefsManager.getSharedPreferences(context);
+        if (prefs.contains(PREF_TOGGLE_ENABLED)) {
+            return prefs.getBoolean(PREF_TOGGLE_ENABLED, false);
+        }
+        return isLikelyPaired(context);
+    }
+
+    /** True ONLY if the user explicitly switched the Wireless ADB toggle OFF. */
+    private static boolean isExplicitlyDisabled(@NonNull Context context) {
+        android.content.SharedPreferences prefs = StudioPrefsManager.getSharedPreferences(context);
+        return prefs.contains(PREF_TOGGLE_ENABLED) && !prefs.getBoolean(PREF_TOGGLE_ENABLED, true);
     }
 
     public static void setToggleEnabled(@NonNull Context context, boolean enabled) {
-        StudioPrefsManager.getSharedPreferences(context).edit().putBoolean("wireless_adb_toggle_enabled", enabled).apply();
+        StudioPrefsManager.getSharedPreferences(context).edit().putBoolean(PREF_TOGGLE_ENABLED, enabled).apply();
     }
 
     private static void saveLastConnectTarget(@NonNull Context context, @NonNull String host, int port) {
@@ -236,13 +297,13 @@ public final class WirelessAdbEngine {
         }
     }
 
-    private static void scheduleDiscoveryTimeout(@NonNull Context context) {
+    private static void scheduleDiscoveryTimeout(@NonNull Context context, final boolean showToast) {
         cancelDiscoveryTimeout();
         Context appContext = context.getApplicationContext();
         sDiscoveryTimeoutRunnable = () -> {
             if (!isToggleEnabled(appContext)) return;
             if (sState == State.SCANNING_BEACONS || sState == State.CONNECTING) {
-                boolean paired = isPaired(appContext);
+                boolean paired = isLikelyPaired(appContext);
                 boolean wirelessOn = SystemTelemetryHelper.isWirelessDebuggingEnabled(appContext);
                 if (!SystemTelemetryHelper.isWifiActive(appContext)) {
                     sLastErrorReason = "Wi-Fi is off";
@@ -251,15 +312,17 @@ public final class WirelessAdbEngine {
                 } else if (!paired) {
                     sLastErrorReason = "Not paired yet (hold ADB icon to pair)";
                 } else {
-                    sLastErrorReason = "No Wireless Debugging beacon found — toggle Wireless debugging off/on or hold ADB icon";
+                    sLastErrorReason = "No Wireless Debugging beacon found — toggle Wireless debugging off/on";
                 }
-                sState = State.ERROR;
+                sState = showToast ? State.ERROR : State.IDLE;
                 stopDiscovery();
                 notifyStateChanged(appContext);
-                Toast.makeText(appContext, "Wireless ADB: Can't connect — " + sLastErrorReason, Toast.LENGTH_LONG).show();
+                if (showToast) {
+                    Toast.makeText(appContext, "Wireless ADB: Can't connect — " + sLastErrorReason, Toast.LENGTH_LONG).show();
+                }
             }
         };
-        mainHandler().postDelayed(sDiscoveryTimeoutRunnable, 20_000L);
+        mainHandler().postDelayed(sDiscoveryTimeoutRunnable, 25_000L);
     }
 
     public static void disconnect(@NonNull Context context) {
@@ -275,11 +338,7 @@ public final class WirelessAdbEngine {
         if (prevTarget != null && !prevTarget.isEmpty()) {
             sAdbExecutor.execute(() -> {
                 try {
-                    String cmd = "unset LD_PRELOAD; \"" + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" disconnect " + prevTarget;
-                    ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
-                    configureTermuxProcessEnv(pb);
-                    Process p = pb.start();
-                    waitForTimeout(p, 5);
+                    runQuickAdbCommand("disconnect " + prevTarget, 4);
                 } catch (Throwable ignored) {}
             });
         }
@@ -288,7 +347,7 @@ public final class WirelessAdbEngine {
 
     /** Short-press handler for the HUD ADB button: toggles Wireless ADB ON/OFF and reports live status. */
     public static void toggleFromHud(@NonNull Activity activity) {
-        if (isToggleEnabled(activity)) {
+        if (isToggleEnabled(activity) && sState != State.ERROR && sState != State.IDLE) {
             setToggleEnabled(activity, false);
             disconnect(activity);
             Toast.makeText(activity, "Wireless ADB: Off", Toast.LENGTH_SHORT).show();
@@ -327,22 +386,20 @@ public final class WirelessAdbEngine {
         }
 
         if (sState == State.CONNECTED) {
-            notifyStateChanged(appContext);
-            if (showToast) {
-                Toast.makeText(appContext, "Wireless ADB: Connected"
-                    + (sConnectedTarget != null ? " (" + sConnectedTarget + ")" : ""), Toast.LENGTH_SHORT).show();
-            }
+            verifyConnectedOrReconnect(appContext, showToast);
             return;
         }
 
-        boolean paired = isPaired(appContext);
+        boolean paired = isLikelyPaired(appContext);
         boolean wirelessOn = SystemTelemetryHelper.isWirelessDebuggingEnabled(appContext);
+        sInteractiveSession = showToast;
         sState = paired && wirelessOn ? State.CONNECTING : State.SCANNING_BEACONS;
         sConnectInFlight.set(false);
+        sLastDiscoveryStartMs = System.currentTimeMillis();
 
         ensureNotificationChannel(appContext);
         startAllDiscovery(appContext);
-        scheduleDiscoveryTimeout(appContext);
+        scheduleDiscoveryTimeout(appContext, showToast);
         notifyStateChanged(appContext);
 
         if (showToast) {
@@ -352,18 +409,20 @@ public final class WirelessAdbEngine {
             } else if (!paired) {
                 msg = "Wireless ADB: Searching beacons (hold ADB icon to pair with code)";
             } else {
-                msg = "Wireless ADB: Connecting...";
+                msg = "Wireless ADB: Reconnecting...";
             }
             Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show();
         }
     }
 
-    /** Long-press handler for the HUD ADB button: opens Wireless Debugging settings & listens for pairing/connect beacons. */
+    /** Long-press handler for the HUD ADB button: opens Wireless Debugging settings & listens for both connect and pairing beacons. */
     public static synchronized void openWirelessDebuggingSettings(@NonNull Activity activity) {
         setToggleEnabled(activity, true);
+        sInteractiveSession = true;
         sLastErrorReason = "";
         sState = State.SCANNING_BEACONS;
         sConnectInFlight.set(false);
+        sLastDiscoveryStartMs = System.currentTimeMillis();
         android.util.Log.d(LOG_TAG, "LAUNCHER_TRIGGERED");
         ensureNotificationChannel(activity);
         cancelDiscoveryTimeout();
@@ -375,7 +434,7 @@ public final class WirelessAdbEngine {
             direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             if (direct.resolveActivity(activity.getPackageManager()) != null) {
                 activity.startActivity(direct);
-                Toast.makeText(activity, "Wireless ADB: Waiting to pair — enable Wireless debugging or tap Pair with code", Toast.LENGTH_LONG).show();
+                Toast.makeText(activity, "Wireless ADB: Enable Wireless debugging or tap Pair with code", Toast.LENGTH_LONG).show();
                 return;
             }
         } catch (Throwable ignored) {}
@@ -399,7 +458,7 @@ public final class WirelessAdbEngine {
                 }
                 tileIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 activity.startActivity(tileIntent);
-                Toast.makeText(activity, "Wireless ADB: Waiting to pair — tap Pair device with pairing code", Toast.LENGTH_LONG).show();
+                Toast.makeText(activity, "Wireless ADB: Enable Wireless debugging or tap Pair with code", Toast.LENGTH_LONG).show();
                 return;
             } catch (Throwable ignored) {}
         }
@@ -430,7 +489,8 @@ public final class WirelessAdbEngine {
     }
 
     public static void onButtonLongClicked(@NonNull Activity activity) {
-        setPaired(activity, false);
+        // Keep paired state intact so returning with Wireless Debugging ON still auto-reconnects,
+        // while also listening for pairing beacons if the user chooses Pair with pairing code.
         openWirelessDebuggingSettings(activity);
     }
 
@@ -438,13 +498,76 @@ public final class WirelessAdbEngine {
         openWirelessDebuggingSettings(activity);
     }
 
+    /**
+     * Automatically reconnects whenever the device is already paired (or has existing ADB keys),
+     * Wi-Fi + Wireless Debugging are ON, and the user has not explicitly switched Wireless ADB OFF.
+     * Also verifies existing {@code CONNECTED} sessions so stale rotated ports reconnect immediately.
+     */
     public static synchronized void autoConnectIfPossible(@NonNull Context context) {
-        if (!isToggleEnabled(context)) return;
+        Context appContext = context.getApplicationContext();
+        if (isExplicitlyDisabled(appContext)) return;
+        if (!isLikelyPaired(appContext)) return;
+        if (!SystemTelemetryHelper.isWifiActive(appContext)) return;
+
         if (sState == State.CONNECTED) {
-            Logger.logInfo(LOG_TAG, "Wireless ADB is already connected. Skipping autoConnect.");
+            verifyConnectedOrReconnect(appContext, false);
             return;
         }
-        enableAndConnect(context, false);
+        if (sState == State.PAIRING || sState == State.PAIRING_CODE_NEEDED) {
+            return;
+        }
+        long ageMs = System.currentTimeMillis() - sLastDiscoveryStartMs;
+        if ((sState == State.SCANNING_BEACONS || sState == State.CONNECTING) && ageMs < 6_000L) {
+            return;
+        }
+        enableAndConnect(appContext, false);
+    }
+
+    /** Verifies in background that {@link #sConnectedTarget} is still alive; reconnects immediately if port rotated. */
+    private static void verifyConnectedOrReconnect(@NonNull Context appContext, final boolean showToast) {
+        final String currentTarget = sConnectedTarget;
+        if (currentTarget == null || currentTarget.isEmpty()) {
+            sState = State.IDLE;
+            enableAndConnect(appContext, showToast);
+            return;
+        }
+        if (!sLivenessCheckInFlight.compareAndSet(false, true)) return;
+        sProbeExecutor.execute(() -> {
+            try {
+                boolean alive = isTargetStillAlive(appContext, currentTarget);
+                if (alive) {
+                    notifyStateChanged(appContext);
+                    if (showToast) {
+                        notifySuccess(appContext, "Wireless ADB: Connected (" + currentTarget + ")");
+                    }
+                } else {
+                    Logger.logInfo(LOG_TAG, "Previous Wireless ADB target " + currentTarget + " went stale — reconnecting...");
+                    sConnectedTarget = null;
+                    sState = State.IDLE;
+                    sConnectInFlight.set(false);
+                    mainHandler().post(() -> enableAndConnect(appContext, showToast));
+                }
+            } finally {
+                sLivenessCheckInFlight.set(false);
+            }
+        });
+    }
+
+    private static boolean isTargetStillAlive(@NonNull Context appContext, @NonNull String target) {
+        int colon = target.lastIndexOf(':');
+        if (colon > 0 && colon < target.length() - 1) {
+            try {
+                int port = Integer.parseInt(target.substring(colon + 1));
+                String host = target.substring(0, colon);
+                if (!isTcpPortOpen("127.0.0.1", port, 300) && !isTcpPortOpen(host, port, 300)) {
+                    return false;
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        String devicesOut = runQuickAdbCommand("devices", 3);
+        Set<String> localIps = getAllLocalIpv4s(appContext);
+        String online = parseAlreadyConnectedTarget(devicesOut, localIps);
+        return online != null;
     }
 
     /**
@@ -454,21 +577,30 @@ public final class WirelessAdbEngine {
     public static synchronized void onEnvironmentChanged(@NonNull Context context) {
         Context appContext = context.getApplicationContext();
         boolean wifiOn = SystemTelemetryHelper.isWifiActive(appContext);
-        boolean wirelessSettingOn = SystemTelemetryHelper.isWirelessDebuggingEnabled(appContext);
-        if (!wifiOn || !wirelessSettingOn) {
+        if (!wifiOn) {
             if (sState == State.CONNECTED || sState == State.CONNECTING || sState == State.SCANNING_BEACONS) {
                 cancelDiscoveryTimeout();
                 stopDiscovery();
                 sConnectedTarget = null;
                 sConnectInFlight.set(false);
-                sLastErrorReason = !wifiOn ? "Wi-Fi is off" : "Wireless debugging is off";
+                sLastErrorReason = "Wi-Fi is off";
                 sState = State.IDLE;
                 notifyStateChanged(appContext);
             }
             return;
         }
-        if (isToggleEnabled(appContext) && (sState == State.IDLE || sState == State.ERROR)) {
-            enableAndConnect(appContext, false);
+        boolean wirelessSettingOn = SystemTelemetryHelper.isWirelessDebuggingEnabled(appContext);
+        if (!wirelessSettingOn && sState == State.CONNECTED) {
+            // Confirm port actually closed before tearing down (some OEMs restrict Settings.Global.adb_wifi_enabled)
+            verifyConnectedOrReconnect(appContext, false);
+            return;
+        }
+        if (!isExplicitlyDisabled(appContext) && isLikelyPaired(appContext)) {
+            if (sState == State.IDLE || sState == State.ERROR) {
+                enableAndConnect(appContext, false);
+            } else if (sState == State.CONNECTED) {
+                verifyConnectedOrReconnect(appContext, false);
+            }
         }
     }
 
@@ -497,11 +629,20 @@ public final class WirelessAdbEngine {
 
     /**
      * Parses {@code adb mdns services} output into discovered pairing/connect endpoints,
-     * prioritizing entries whose IPv4 address matches {@code localWifiIp} or loopback.
+     * prioritizing entries whose IPv4 address matches any local IPv4 or loopback.
      */
     @NonNull
     public static List<DiscoveredEndpoint> parseMdnsServicesOutput(@Nullable String output,
                                                                    @Nullable String localWifiIp) {
+        Set<String> localSet = new HashSet<>();
+        localSet.add("127.0.0.1");
+        if (localWifiIp != null && !localWifiIp.isEmpty()) localSet.add(localWifiIp);
+        return parseMdnsServicesOutput(output, localSet);
+    }
+
+    @NonNull
+    public static List<DiscoveredEndpoint> parseMdnsServicesOutput(@Nullable String output,
+                                                                   @NonNull Set<String> localIpv4s) {
         if (output == null || output.trim().isEmpty()) return Collections.emptyList();
         List<DiscoveredEndpoint> preferred = new ArrayList<>();
         List<DiscoveredEndpoint> fallback = new ArrayList<>();
@@ -532,9 +673,7 @@ public final class WirelessAdbEngine {
             if (port < 1024 || port > 65535) continue;
 
             DiscoveredEndpoint ep = new DiscoveredEndpoint(host, port, isPairing);
-            boolean isLocal = (localWifiIp != null && localWifiIp.equals(host))
-                || "127.0.0.1".equals(host);
-            if (isLocal) {
+            if (localIpv4s.contains(host)) {
                 preferred.add(ep);
             } else {
                 fallback.add(ep);
@@ -546,10 +685,19 @@ public final class WirelessAdbEngine {
         return merged;
     }
 
-    /** Parses {@code adb devices} output and returns an already-online TCP Wireless ADB target if present. */
+    /** Parses {@code adb devices} output and returns an already-online TCP/TLS Wireless ADB target if present. */
     @Nullable
     public static String parseAlreadyConnectedTarget(@Nullable String adbDevicesOutput,
                                                      @Nullable String localWifiIp) {
+        Set<String> localSet = new HashSet<>();
+        localSet.add("127.0.0.1");
+        if (localWifiIp != null && !localWifiIp.isEmpty()) localSet.add(localWifiIp);
+        return parseAlreadyConnectedTarget(adbDevicesOutput, localSet);
+    }
+
+    @Nullable
+    public static String parseAlreadyConnectedTarget(@Nullable String adbDevicesOutput,
+                                                     @NonNull Set<String> localIpv4s) {
         if (adbDevicesOutput == null || adbDevicesOutput.trim().isEmpty()) return null;
         String firstOnline = null;
         for (String raw : adbDevicesOutput.split("\\r?\\n")) {
@@ -560,17 +708,228 @@ public final class WirelessAdbEngine {
             String serial = parts[0];
             String status = parts[1];
             if (!"device".equalsIgnoreCase(status)) continue;
-            boolean isTcp = serial.contains(":") || serial.contains("_adb-tls-connect._tcp");
-            if (!isTcp) continue;
-            if (localWifiIp != null && serial.startsWith(localWifiIp + ":")) return serial;
-            if (serial.startsWith("127.0.0.1:")) return serial;
+            boolean isMdnsTls = serial.contains("_adb-tls-connect._tcp");
+            boolean isTcp = serial.contains(":");
+            if (!isTcp && !isMdnsTls) continue;
+            if (isMdnsTls) return serial;
+            int colon = serial.lastIndexOf(':');
+            if (colon > 0) {
+                String host = serial.substring(0, colon);
+                if (localIpv4s.contains(host)) return serial;
+            }
             if (firstOnline == null) firstOnline = serial;
         }
         return firstOnline;
     }
 
+    /**
+     * Builds a standard RFC 6762 DNS-SD PTR query packet for one or more service names
+     * (e.g. {@code "_adb-tls-connect._tcp.local"}).
+     */
+    @NonNull
+    public static byte[] buildMdnsPtrQuery(boolean unicastResponse, @NonNull String... serviceNames) {
+        return buildMdnsQuery(12, unicastResponse, serviceNames);
+    }
+
+    /** Builds a generic RFC 6762 DNS query packet (e.g. QTYPE=12 PTR, 33 SRV, 255 ANY). */
+    @NonNull
+    public static byte[] buildMdnsQuery(int qtype, boolean unicastResponse, @NonNull String... names) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        // 12-byte DNS header: ID=0, Flags=0, QDCOUNT=N, AN=0, NS=0, AR=0
+        out.write(0x00); out.write(0x00);
+        out.write(0x00); out.write(0x00);
+        out.write((names.length >> 8) & 0xFF); out.write(names.length & 0xFF);
+        out.write(0x00); out.write(0x00);
+        out.write(0x00); out.write(0x00);
+        out.write(0x00); out.write(0x00);
+        for (String name : names) {
+            for (String label : name.split("\\.")) {
+                if (label.isEmpty()) continue;
+                byte[] lb = label.getBytes(StandardCharsets.UTF_8);
+                if (lb.length > 63) continue;
+                out.write(lb.length);
+                out.write(lb, 0, lb.length);
+            }
+            out.write(0x00); // root terminator
+            out.write((qtype >> 8) & 0xFF); out.write(qtype & 0xFF);
+            out.write(unicastResponse ? 0x80 : 0x00); out.write(0x01); // QCLASS = IN (| QU)
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Extracts Wireless ADB service instance names from PTR answers so we can immediately send a
+     * follow-up SRV/ANY query when a responder omits Additional SRV/A records.
+     */
+    @NonNull
+    public static List<String> parseMdnsPtrTargets(@NonNull byte[] data, int len) {
+        if (len < 12 || data.length < len) return Collections.emptyList();
+        if ((u16(data, 2) & 0x8000) == 0) return Collections.emptyList();
+        int qdCount = u16(data, 4);
+        int totalRr = u16(data, 6) + u16(data, 8) + u16(data, 10);
+        if (totalRr <= 0 || totalRr > 256) return Collections.emptyList();
+
+        int[] cursor = new int[]{12};
+        for (int i = 0; i < qdCount; i++) {
+            if (decodeDnsName(data, len, cursor) == null) return Collections.emptyList();
+            if (cursor[0] + 4 > len) return Collections.emptyList();
+            cursor[0] += 4;
+        }
+
+        List<String> targets = new ArrayList<>();
+        for (int i = 0; i < totalRr; i++) {
+            String owner = decodeDnsName(data, len, cursor);
+            if (owner == null || cursor[0] + 10 > len) break;
+            int rrType = u16(data, cursor[0]);
+            int rdLen = u16(data, cursor[0] + 8);
+            int rdStart = cursor[0] + 10;
+            int rdEnd = rdStart + rdLen;
+            if (rdEnd > len) break;
+
+            if (rrType == 12 && rdLen > 0
+                && (matchesNsdServiceType(owner, SERVICE_TYPE_CONNECT_BASE)
+                || matchesNsdServiceType(owner, SERVICE_TYPE_PAIRING_BASE))) {
+                int[] ptrCur = new int[]{rdStart};
+                String instance = decodeDnsName(data, len, ptrCur);
+                if (instance != null && !instance.isEmpty()) {
+                    targets.add(instance);
+                }
+            }
+            cursor[0] = rdEnd;
+        }
+        return targets;
+    }
+
+    /**
+     * Parses a raw RFC 6762 mDNS UDP response packet into Wireless ADB pairing/connect endpoints.
+     * Supports RFC 1035 label compression pointers, SRV records, and A records (with sender IPv4 fallback).
+     */
+    @NonNull
+    public static List<DiscoveredEndpoint> parseMdnsResponsePacket(@NonNull byte[] data,
+                                                                   int len,
+                                                                   @Nullable String senderIpv4,
+                                                                   @NonNull Set<String> localIpv4s) {
+        if (len < 12 || data.length < len) return Collections.emptyList();
+        int flags = u16(data, 2);
+        if ((flags & 0x8000) == 0) return Collections.emptyList(); // Not a DNS response
+
+        int qdCount = u16(data, 4);
+        int anCount = u16(data, 6);
+        int nsCount = u16(data, 8);
+        int arCount = u16(data, 10);
+        int totalRr = anCount + nsCount + arCount;
+        if (totalRr <= 0 || totalRr > 256) return Collections.emptyList();
+
+        int[] cursor = new int[]{12};
+        for (int i = 0; i < qdCount; i++) {
+            if (decodeDnsName(data, len, cursor) == null) return Collections.emptyList();
+            if (cursor[0] + 4 > len) return Collections.emptyList();
+            cursor[0] += 4;
+        }
+
+        List<String[]> srvRecords = new ArrayList<>(); // [targetLower, portStr, "P"|"C"]
+        Map<String, String> aRecords = new HashMap<>(); // hostLower -> ipv4
+
+        for (int i = 0; i < totalRr; i++) {
+            String owner = decodeDnsName(data, len, cursor);
+            if (owner == null || cursor[0] + 10 > len) break;
+            int rrType = u16(data, cursor[0]);
+            int rdLen = u16(data, cursor[0] + 8);
+            int rdStart = cursor[0] + 10;
+            int rdEnd = rdStart + rdLen;
+            if (rdEnd > len) break;
+
+            if (rrType == 33 && rdLen >= 7) { // SRV
+                int port = u16(data, rdStart + 4);
+                int[] targetCur = new int[]{rdStart + 6};
+                String targetHost = decodeDnsName(data, len, targetCur);
+                if (targetHost != null && port >= 1024 && port <= 65535) {
+                    boolean isPairing = matchesNsdServiceType(owner, SERVICE_TYPE_PAIRING_BASE);
+                    boolean isConnect = matchesNsdServiceType(owner, SERVICE_TYPE_CONNECT_BASE);
+                    if (isPairing || isConnect) {
+                        srvRecords.add(new String[]{
+                            targetHost.toLowerCase(Locale.ROOT),
+                            String.valueOf(port),
+                            isPairing ? "P" : "C"
+                        });
+                    }
+                }
+            } else if (rrType == 1 && rdLen == 4) { // A (IPv4)
+                String ipv4 = (data[rdStart] & 0xFF) + "."
+                    + (data[rdStart + 1] & 0xFF) + "."
+                    + (data[rdStart + 2] & 0xFF) + "."
+                    + (data[rdStart + 3] & 0xFF);
+                aRecords.put(owner.toLowerCase(Locale.ROOT), ipv4);
+            }
+            cursor[0] = rdEnd;
+        }
+
+        if (srvRecords.isEmpty()) return Collections.emptyList();
+        String normSender = senderIpv4;
+        if (normSender != null && normSender.startsWith("::ffff:")) {
+            normSender = normSender.substring("::ffff:".length());
+        }
+        List<DiscoveredEndpoint> preferred = new ArrayList<>();
+        List<DiscoveredEndpoint> fallback = new ArrayList<>();
+        for (String[] srv : srvRecords) {
+            String hostIp = aRecords.get(srv[0]);
+            if (hostIp == null && normSender != null && !normSender.isEmpty() && !normSender.contains(":")) {
+                hostIp = normSender;
+            }
+            if (hostIp == null) continue;
+            int port = Integer.parseInt(srv[1]);
+            boolean isPairing = "P".equals(srv[2]);
+            DiscoveredEndpoint ep = new DiscoveredEndpoint(hostIp, port, isPairing);
+            if (localIpv4s.contains(hostIp)) {
+                preferred.add(ep);
+            } else {
+                fallback.add(ep);
+            }
+        }
+        List<DiscoveredEndpoint> merged = new ArrayList<>(preferred.size() + fallback.size());
+        merged.addAll(preferred);
+        merged.addAll(fallback);
+        return merged;
+    }
+
+    private static int u16(@NonNull byte[] data, int offset) {
+        return ((data[offset] & 0xFF) << 8) | (data[offset + 1] & 0xFF);
+    }
+
+    @Nullable
+    private static String decodeDnsName(@NonNull byte[] data, int len, @NonNull int[] cursor) {
+        StringBuilder sb = new StringBuilder();
+        int pos = cursor[0];
+        boolean jumped = false;
+        int jumps = 0;
+        while (pos < len) {
+            int labelLen = data[pos] & 0xFF;
+            if (labelLen == 0) {
+                if (!jumped) cursor[0] = pos + 1;
+                return sb.toString();
+            }
+            if ((labelLen & 0xC0) == 0xC0) {
+                if (pos + 1 >= len || ++jumps > 16) return null;
+                int ptr = ((labelLen & 0x3F) << 8) | (data[pos + 1] & 0xFF);
+                if (ptr >= len) return null;
+                if (!jumped) {
+                    cursor[0] = pos + 2;
+                    jumped = true;
+                }
+                pos = ptr;
+            } else {
+                pos++;
+                if (pos + labelLen > len) return null;
+                if (sb.length() > 0) sb.append('.');
+                sb.append(new String(data, pos, labelLen, StandardCharsets.UTF_8));
+                pos += labelLen;
+            }
+        }
+        return null;
+    }
+
     /* ---------------------------------------------------------------------------------------- */
-    /* Multi-Strategy Discovery (NSD + MulticastLock + adb mdns services + Local Port Probe)    */
+    /* Multi-Strategy Discovery (Direct mDNS + Wi-Fi NSD + adb mdns/devices + Local Port Probe) */
     /* ---------------------------------------------------------------------------------------- */
 
     private static synchronized void startAllDiscovery(@NonNull Context context) {
@@ -580,14 +939,24 @@ public final class WirelessAdbEngine {
 
         acquireMulticastLock(appContext);
         startNsdDiscovery(appContext, gen);
+        startDirectMdnsProbe(appContext, gen);
         startActiveBeaconProbes(appContext, gen);
     }
 
     private static synchronized void stopDiscovery() {
         sDiscoveryGeneration.incrementAndGet();
         stopNsdDiscovery();
+        closeDirectMdnsSocket();
         releaseMulticastLock();
         sResolvingServices.clear();
+    }
+
+    private static void closeDirectMdnsSocket() {
+        MulticastSocket sock = sActiveMdnsSocket;
+        sActiveMdnsSocket = null;
+        if (sock != null) {
+            try { sock.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static synchronized void acquireMulticastLock(@NonNull Context appContext) {
@@ -613,6 +982,21 @@ public final class WirelessAdbEngine {
                 sMulticastLock.release();
             }
         } catch (Throwable ignored) {}
+    }
+
+    @Nullable
+    private static Network findWifiNetwork(@NonNull Context appContext) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            for (Network network : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return network;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static synchronized void startNsdDiscovery(@NonNull Context appContext, final int gen) {
@@ -683,15 +1067,29 @@ public final class WirelessAdbEngine {
             public void onServiceLost(NsdServiceInfo serviceInfo) {}
         };
 
-        try {
-            sNsdManager.discoverServices(SERVICE_TYPE_PAIRING_BASE, NsdManager.PROTOCOL_DNS_SD, sPairingDiscoveryListener);
-        } catch (Throwable t) {
-            Logger.logWarn(LOG_TAG, "Failed starting NSD pairing discovery: " + t.getMessage());
+        // Bind NSD strictly to Wi-Fi only when a VPN is active; otherwise let Android NSD
+        // discover across all local interfaces (including local mdnsd loopback) seamlessly.
+        Network wifiNetwork = SystemTelemetryHelper.isVpnActive(appContext) ? findWifiNetwork(appContext) : null;
+        discoverServiceSafely(SERVICE_TYPE_PAIRING_BASE, wifiNetwork, sPairingDiscoveryListener);
+        discoverServiceSafely(SERVICE_TYPE_CONNECT_BASE, wifiNetwork, sConnectDiscoveryListener);
+    }
+
+    private static void discoverServiceSafely(@NonNull String serviceType,
+                                              @Nullable Network wifiNetwork,
+                                              @NonNull NsdManager.DiscoveryListener listener) {
+        if (sNsdManager == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && wifiNetwork != null) {
+            try {
+                sNsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, wifiNetwork, sProbeExecutor, listener);
+                return;
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Wi-Fi Network NSD fallback for " + serviceType + ": " + t.getMessage());
+            }
         }
         try {
-            sNsdManager.discoverServices(SERVICE_TYPE_CONNECT_BASE, NsdManager.PROTOCOL_DNS_SD, sConnectDiscoveryListener);
+            sNsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener);
         } catch (Throwable t) {
-            Logger.logWarn(LOG_TAG, "Failed starting NSD connect discovery: " + t.getMessage());
+            Logger.logWarn(LOG_TAG, "Failed starting NSD discovery for " + serviceType + ": " + t.getMessage());
         }
     }
 
@@ -722,60 +1120,220 @@ public final class WirelessAdbEngine {
     }
 
     /**
-     * Runs fast parallel probes alongside NSD:
+     * Pure-Java RFC 6762 mDNS listener &amp; active PTR querier on {@code 224.0.0.251:5353}.
+     * Catches {@code _adb-tls-connect._tcp.local} and {@code _adb-tls-pairing._tcp.local}
+     * directly from the local mDNS responder even when Android NsdManager is throttled or filtered.
+     */
+    private static void startDirectMdnsProbe(@NonNull Context appContext, final int gen) {
+        sProbeExecutor.execute(() -> {
+            MulticastSocket socket = null;
+            try {
+                InetAddress group = InetAddress.getByName(MDNS_GROUP_IPV4);
+                try {
+                    socket = new MulticastSocket(null);
+                    socket.setReuseAddress(true);
+                    socket.bind(new InetSocketAddress(MDNS_PORT));
+                } catch (Throwable bindErr) {
+                    // System mdnsd may exclusively hold UDP 5353 on Android 14-16: fall back to an
+                    // ephemeral port so RFC 6762 QU=1 unicast responses still return directly to us!
+                    if (socket != null) {
+                        try { socket.close(); } catch (Throwable ignored) {}
+                    }
+                    socket = new MulticastSocket();
+                    socket.setReuseAddress(true);
+                }
+                socket.setSoTimeout(1200);
+                socket.setTimeToLive(255);
+                try {
+                    // false = ENABLE multicast loopback so the device's own mdnsd sees our PTR query
+                    socket.setLoopbackMode(false);
+                } catch (Throwable ignored) {}
+                try {
+                    NetworkInterface wifiIf = findWifiNetworkInterface();
+                    if (wifiIf != null) {
+                        socket.setNetworkInterface(wifiIf);
+                        if (socket.getLocalPort() == MDNS_PORT) {
+                            socket.joinGroup(new InetSocketAddress(group, MDNS_PORT), wifiIf);
+                        }
+                    } else if (socket.getLocalPort() == MDNS_PORT) {
+                        socket.joinGroup(group);
+                    }
+                } catch (Throwable ignored) {
+                    if (socket.getLocalPort() == MDNS_PORT) {
+                        try { socket.joinGroup(group); } catch (Throwable ignored2) {}
+                    }
+                }
+                sActiveMdnsSocket = socket;
+
+                byte[] quQuery = buildMdnsPtrQuery(true,
+                    SERVICE_TYPE_CONNECT_BASE + ".local",
+                    SERVICE_TYPE_PAIRING_BASE + ".local");
+                byte[] qmQuery = buildMdnsPtrQuery(false,
+                    SERVICE_TYPE_CONNECT_BASE + ".local",
+                    SERVICE_TYPE_PAIRING_BASE + ".local");
+                InetAddress loopbackAddr = InetAddress.getByName("127.0.0.1");
+                String localWifi = getLocalWifiIpv4(appContext);
+                InetAddress wifiAddr = (localWifi != null && !localWifi.isEmpty())
+                    ? InetAddress.getByName(localWifi) : null;
+
+                long deadline = System.currentTimeMillis() + 24_000L;
+                long lastQuerySent = 0L;
+                byte[] buf = new byte[4096];
+
+                while (sDiscoveryGeneration.get() == gen
+                    && sState != State.CONNECTED
+                    && sState != State.PAIRING
+                    && System.currentTimeMillis() < deadline) {
+
+                    long now = System.currentTimeMillis();
+                    if (now - lastQuerySent >= 2200L) {
+                        lastQuerySent = now;
+                        try {
+                            socket.send(new DatagramPacket(quQuery, quQuery.length, group, MDNS_PORT));
+                            socket.send(new DatagramPacket(qmQuery, qmQuery.length, group, MDNS_PORT));
+                            // Also query local mdnsd via unicast (bypasses Wi-Fi multicast filtering / AP isolation)
+                            socket.send(new DatagramPacket(quQuery, quQuery.length, loopbackAddr, MDNS_PORT));
+                            if (wifiAddr != null) {
+                                socket.send(new DatagramPacket(quQuery, quQuery.length, wifiAddr, MDNS_PORT));
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+
+                    DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                    try {
+                        socket.receive(packet);
+                    } catch (SocketTimeoutException ste) {
+                        continue;
+                    }
+                    if (sDiscoveryGeneration.get() != gen) break;
+
+                    String senderIp = packet.getAddress() != null ? packet.getAddress().getHostAddress() : null;
+                    Set<String> localIps = getAllLocalIpv4s(appContext);
+                    List<DiscoveredEndpoint> endpoints =
+                        parseMdnsResponsePacket(packet.getData(), packet.getLength(), senderIp, localIps);
+                    if (endpoints.isEmpty()) {
+                        // Some mDNS responders send PTR first without Additional SRV/A records:
+                        // immediately ask for SRV/ANY for each discovered instance name!
+                        List<String> ptrTargets = parseMdnsPtrTargets(packet.getData(), packet.getLength());
+                        for (String instance : ptrTargets) {
+                            try {
+                                byte[] srvQ = buildMdnsQuery(33, true, instance);
+                                socket.send(new DatagramPacket(srvQ, srvQ.length, group, MDNS_PORT));
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                    for (DiscoveredEndpoint ep : endpoints) {
+                        if (sDiscoveryGeneration.get() != gen || sState == State.CONNECTED) break;
+                        if (ep.isPairing) {
+                            if (sState != State.PAIRING_CODE_NEEDED || ep.port != sPairingPort) {
+                                handleResolvedEndpoint(appContext, ep.host, ep.port, true);
+                            }
+                        } else if (!sConnectInFlight.get()) {
+                            handleResolvedEndpoint(appContext, ep.host, ep.port, false);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Logger.logDebug(LOG_TAG, "Direct mDNS socket stopped: " + t.getMessage());
+            } finally {
+                if (socket != null) {
+                    if (sActiveMdnsSocket == socket) sActiveMdnsSocket = null;
+                    try { socket.close(); } catch (Throwable ignored) {}
+                }
+            }
+        });
+    }
+
+    @Nullable
+    private static NetworkInterface findWifiNetworkInterface() {
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback() || !nif.supportsMulticast()) continue;
+                String name = nif.getName().toLowerCase(Locale.ROOT);
+                if (name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("swlan")) {
+                    return nif;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * Runs fast parallel probes alongside NSD and direct mDNS:
      * 1. Checks if {@code adb devices} is already connected.
-     * 2. Probes {@code service.adb.tls.port} and last-known connect port on localhost / local Wi-Fi IP.
-     * 3. Polls {@code adb mdns services} (openscreen native mDNS) every 1.5s while scanning.
+     * 2. Probes {@code service.adb.tls.port} and last-known connect port on loopback &amp; Wi-Fi IP.
+     * 3. Ensures {@code adb} daemon is running with {@code ADB_MDNS_OPENSCREEN=1} and
+     *    {@code ADB_MDNS_AUTO_CONNECT=adb-tls-connect}, then polls BOTH {@code adb devices}
+     *    and {@code adb mdns services} every 1.5s without ever blocking on daemon FDs.
      */
     private static void startActiveBeaconProbes(@NonNull Context appContext, final int gen) {
         sProbeExecutor.execute(() -> {
-            final String localIp = getLocalWifiIpv4(appContext);
+            final Set<String> localIps = getAllLocalIpv4s(appContext);
+            final String primaryLocalIp = getLocalWifiIpv4(appContext);
 
-            // 1. Fast check: is adb already connected to this device?
+            // 1. Instant probe: system property service.adb.tls.port or cached last-known port
+            if (sDiscoveryGeneration.get() == gen && sState != State.CONNECTED) {
+                boolean triedFastPort = false;
+                int sysPort = readSystemTlsPort();
+                if (sysPort > 1024 && sysPort <= 65535) {
+                    if (isTcpPortOpen("127.0.0.1", sysPort, 300)) {
+                        String host = primaryLocalIp != null ? primaryLocalIp : "127.0.0.1";
+                        Logger.logInfo(LOG_TAG, "Detected live Wireless ADB via service.adb.tls.port=" + sysPort);
+                        handleResolvedEndpoint(appContext, host, sysPort, false);
+                        triedFastPort = true;
+                    }
+                }
+                if (!triedFastPort) {
+                    String cachedHost = StudioPrefsManager.getSharedPreferences(appContext)
+                        .getString(PREF_LAST_CONNECT_HOST, null);
+                    int cachedPort = StudioPrefsManager.getSharedPreferences(appContext)
+                        .getInt(PREF_LAST_CONNECT_PORT, -1);
+                    if (cachedPort > 1024 && cachedPort <= 65535) {
+                        String tryHost = (cachedHost != null && !cachedHost.isEmpty() && localIps.contains(cachedHost))
+                            ? cachedHost
+                            : (primaryLocalIp != null ? primaryLocalIp : "127.0.0.1");
+                        if (isTcpPortOpen("127.0.0.1", cachedPort, 300) || isTcpPortOpen(tryHost, cachedPort, 300)) {
+                            Logger.logInfo(LOG_TAG, "Detected live Wireless ADB on cached port " + tryHost + ":" + cachedPort);
+                            handleResolvedEndpoint(appContext, tryHost, cachedPort, false);
+                            triedFastPort = true;
+                        }
+                    }
+                }
+                if (triedFastPort) {
+                    // Wait briefly for the fast connect to finish; if the cached port was stale,
+                    // continue seamlessly into adb devices + adb mdns services polling below!
+                    for (int w = 0; w < 6 && sDiscoveryGeneration.get() == gen && sState != State.CONNECTED; w++) {
+                        try { Thread.sleep(400L); } catch (InterruptedException e) { return; }
+                        if (!sConnectInFlight.get()) break;
+                    }
+                    if (sState == State.CONNECTED || sDiscoveryGeneration.get() != gen) return;
+                }
+            }
+
+            // 2. Native adb daemon check + openscreen mDNS polling (non-deadlocking!)
             File adbBin = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb");
-            if (adbBin.canExecute() && sDiscoveryGeneration.get() == gen && sState != State.CONNECTED) {
-                String devicesOut = runQuickAdbCommand("devices", 5);
-                String already = parseAlreadyConnectedTarget(devicesOut, localIp);
+            if (!adbBin.canExecute()) return;
+
+            ensureAdbServerRunning(true);
+
+            for (int attempt = 0; attempt < 15; attempt++) {
+                if (sDiscoveryGeneration.get() != gen) return;
+                if (sState == State.CONNECTED || sState == State.PAIRING) return;
+
+                // 2a. Check `adb devices` — catches both pre-existing sessions and adb's own ADB_MDNS_AUTO_CONNECT
+                String devicesOut = runQuickAdbCommand("devices", 3);
+                String already = parseAlreadyConnectedTarget(devicesOut, localIps);
                 if (already != null && sDiscoveryGeneration.get() == gen) {
-                    Logger.logInfo(LOG_TAG, "Wireless ADB already connected: " + already);
+                    Logger.logInfo(LOG_TAG, "Wireless ADB connected via adb devices: " + already);
                     markAlreadyConnected(appContext, already);
                     return;
                 }
-            }
 
-            // 2. Fast probe: system property service.adb.tls.port or cached last-known port
-            if (sDiscoveryGeneration.get() == gen && sState != State.CONNECTED) {
-                int sysPort = readSystemTlsPort();
-                if (sysPort > 1024 && sysPort <= 65535) {
-                    String probeHost = localIp != null ? localIp : "127.0.0.1";
-                    if (isTcpPortOpen("127.0.0.1", sysPort, 350)) {
-                        Logger.logInfo(LOG_TAG, "Detected live Wireless ADB via service.adb.tls.port=" + sysPort);
-                        handleResolvedEndpoint(appContext, probeHost, sysPort, false);
-                        return;
-                    }
-                }
-                String cachedHost = StudioPrefsManager.getSharedPreferences(appContext)
-                    .getString(PREF_LAST_CONNECT_HOST, null);
-                int cachedPort = StudioPrefsManager.getSharedPreferences(appContext)
-                    .getInt(PREF_LAST_CONNECT_PORT, -1);
-                if (cachedPort > 1024 && cachedPort <= 65535 && cachedHost != null && !cachedHost.isEmpty()
-                    && (localIp == null || localIp.equals(cachedHost) || "127.0.0.1".equals(cachedHost))) {
-                    if (isTcpPortOpen(cachedHost, cachedPort, 350)) {
-                        Logger.logInfo(LOG_TAG, "Detected live Wireless ADB on cached port " + cachedHost + ":" + cachedPort);
-                        handleResolvedEndpoint(appContext, cachedHost, cachedPort, false);
-                        return;
-                    }
-                }
-            }
-
-            // 3. Poll native `adb mdns services` (catches both pairing & connect beacons if NSD misses)
-            if (!adbBin.canExecute()) return;
-            runQuickAdbCommand("start-server", 6);
-            for (int attempt = 0; attempt < 12; attempt++) {
-                if (sDiscoveryGeneration.get() != gen) return;
-                if (sState == State.CONNECTED || sState == State.PAIRING) return;
-                String mdnsOut = runQuickAdbCommand("mdns services", 4);
-                List<DiscoveredEndpoint> endpoints = parseMdnsServicesOutput(mdnsOut, localIp);
+                // 2b. Check `adb mdns services` — catches both pairing & connect beacons
+                String mdnsOut = runQuickAdbCommand("mdns services", 3);
+                List<DiscoveredEndpoint> endpoints = parseMdnsServicesOutput(mdnsOut, localIps);
                 for (DiscoveredEndpoint ep : endpoints) {
                     if (sDiscoveryGeneration.get() != gen || sState == State.CONNECTED) return;
                     if (ep.isPairing) {
@@ -789,6 +1347,40 @@ public final class WirelessAdbEngine {
                 try { Thread.sleep(1500L); } catch (InterruptedException e) { return; }
             }
         });
+    }
+
+    /**
+     * Starts the local {@code adb} daemon cleanly with stdin/stdout/stderr detached ({@code /dev/null})
+     * so it can NEVER hold Java pipe FDs open and deadlock subprocess readers.
+     * If {@code verifyMdns} is true and no device is connected yet while {@code adb mdns check} shows
+     * openscreen is inactive, restarts the daemon once with {@code ADB_MDNS_OPENSCREEN=1}.
+     */
+    private static void ensureAdbServerRunning(boolean verifyMdns) {
+        try {
+            File adbBin = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb");
+            if (!adbBin.canExecute()) return;
+
+            String startCmd = "unset LD_PRELOAD; \"" + adbBin.getAbsolutePath()
+                + "\" start-server </dev/null >/dev/null 2>&1";
+            ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", startCmd);
+            configureTermuxProcessEnv(pb);
+            runProcessWithTimeout(pb, 5_000L);
+
+            if (verifyMdns) {
+                String check = runQuickAdbCommand("mdns check", 2).toLowerCase(Locale.ROOT);
+                if (!check.contains("openscreen")) {
+                    String devOut = runQuickAdbCommand("devices", 2);
+                    if (parseAlreadyConnectedTarget(devOut, Collections.singleton("127.0.0.1")) == null) {
+                        String restartCmd = "unset LD_PRELOAD; \"" + adbBin.getAbsolutePath()
+                            + "\" kill-server </dev/null >/dev/null 2>&1; \""
+                            + adbBin.getAbsolutePath() + "\" start-server </dev/null >/dev/null 2>&1";
+                        ProcessBuilder rpb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", restartCmd);
+                        configureTermuxProcessEnv(rpb);
+                        runProcessWithTimeout(rpb, 6_000L);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void markAlreadyConnected(@NonNull Context appContext, @NonNull String target) {
@@ -831,6 +1423,47 @@ public final class WirelessAdbEngine {
         }
     }
 
+    /** Returns every local IPv4 address on this device (all Wi-Fi LinkAddresses, interfaces, and 127.0.0.1). */
+    @NonNull
+    public static Set<String> getAllLocalIpv4s(@NonNull Context context) {
+        Set<String> ips = new LinkedHashSet<>();
+        ips.add("127.0.0.1");
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                for (Network network : cm.getAllNetworks()) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                    LinkProperties lp = cm.getLinkProperties(network);
+                    if (lp == null) continue;
+                    for (LinkAddress la : lp.getLinkAddresses()) {
+                        InetAddress addr = la.getAddress();
+                        if (addr instanceof Inet4Address) {
+                            String ip = addr.getHostAddress();
+                            if (ip != null && !ip.isEmpty()) ips.add(ip);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp()) continue;
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address) {
+                        String ip = addr.getHostAddress();
+                        if (ip != null && !ip.isEmpty()) ips.add(ip);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return ips;
+    }
+
     @Nullable
     public static String getLocalWifiIpv4(@NonNull Context context) {
         try {
@@ -857,7 +1490,7 @@ public final class WirelessAdbEngine {
                 NetworkInterface nif = ifaces.nextElement();
                 if (!nif.isUp() || nif.isLoopback()) continue;
                 String name = nif.getName().toLowerCase(Locale.ROOT);
-                if (!name.startsWith("wlan") && !name.startsWith("wifi") && !name.startsWith("eth")) continue;
+                if (!name.startsWith("wlan") && !name.startsWith("wifi") && !name.startsWith("swlan") && !name.startsWith("eth")) continue;
                 Enumeration<InetAddress> addrs = nif.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress addr = addrs.nextElement();
@@ -877,13 +1510,15 @@ public final class WirelessAdbEngine {
                                                boolean isPairing) {
         if (host.contains(":") || host.startsWith("fe80") || port <= 0) return;
 
-        // If multiple Android devices advertise Wireless ADB on the same Wi-Fi network,
-        // ignore other devices when we know this device's own local Wi-Fi IPv4.
-        String localIp = getLocalWifiIpv4(appContext);
-        if (localIp != null && !localIp.equals(host) && !"127.0.0.1".equals(host)) {
-            Logger.logDebug(LOG_TAG, "Skipping remote LAN Wireless ADB beacon " + host + ":" + port
-                + " (local Wi-Fi IP is " + localIp + ")");
-            return;
+        // Ignore other devices on the same Wi-Fi LAN if we know our local IPv4 set (more than loopback)
+        Set<String> localIps = getAllLocalIpv4s(appContext);
+        if (localIps.size() > 1 && !localIps.contains(host)) {
+            // Double-check loopback before rejecting: if the port is actually listening on 127.0.0.1, it's local!
+            if (!isTcpPortOpen("127.0.0.1", port, 200)) {
+                Logger.logDebug(LOG_TAG, "Skipping remote LAN Wireless ADB beacon " + host + ":" + port);
+                return;
+            }
+            host = "127.0.0.1";
         }
 
         Logger.logInfo(LOG_TAG, "Resolved " + (isPairing ? "Pairing" : "Connect") + " service: " + host + ":" + port);
@@ -907,7 +1542,7 @@ public final class WirelessAdbEngine {
     }
 
     @Nullable
-    private static String pickIpv4Address(@NonNull NsdServiceInfo resolvedInfo, @Nullable String preferredLocalIp) {
+    private static String pickIpv4Address(@NonNull NsdServiceInfo resolvedInfo, @NonNull Set<String> localIps) {
         String firstIpv4 = null;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             try {
@@ -915,7 +1550,7 @@ public final class WirelessAdbEngine {
                     if (addr instanceof Inet4Address) {
                         String ip = addr.getHostAddress();
                         if (ip != null && !ip.isEmpty()) {
-                            if (preferredLocalIp != null && preferredLocalIp.equals(ip)) return ip;
+                            if (localIps.contains(ip)) return ip;
                             if (firstIpv4 == null) firstIpv4 = ip;
                         }
                     }
@@ -942,7 +1577,7 @@ public final class WirelessAdbEngine {
         final String key = (isPairing ? "P:" : "C:") + serviceInfo.getServiceName();
         if (!sResolvingServices.add(key)) return;
 
-        final String localIp = getLocalWifiIpv4(appContext);
+        final Set<String> localIps = getAllLocalIpv4s(appContext);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             try {
@@ -954,7 +1589,7 @@ public final class WirelessAdbEngine {
                         sResolvingServices.remove(key);
                         Logger.logWarn(LOG_TAG, "ServiceInfoCallback registration failed: " + errorCode);
                         if (sDiscoveryGeneration.get() == gen && resolvedOnce.compareAndSet(false, true)) {
-                            resolveServiceLegacy(appContext, serviceInfo, isPairing, gen, key, localIp);
+                            resolveServiceLegacy(appContext, serviceInfo, isPairing, gen, key, localIps);
                         }
                     }
 
@@ -964,7 +1599,7 @@ public final class WirelessAdbEngine {
                             unregisterSingleCallback(this);
                             return;
                         }
-                        String ipv4 = pickIpv4Address(updated, localIp);
+                        String ipv4 = pickIpv4Address(updated, localIps);
                         if (ipv4 != null && updated.getPort() > 0 && resolvedOnce.compareAndSet(false, true)) {
                             unregisterSingleCallback(this);
                             sResolvingServices.remove(key);
@@ -994,7 +1629,7 @@ public final class WirelessAdbEngine {
             }
         }
 
-        resolveServiceLegacy(appContext, serviceInfo, isPairing, gen, key, localIp);
+        resolveServiceLegacy(appContext, serviceInfo, isPairing, gen, key, localIps);
     }
 
     @SuppressWarnings("deprecation")
@@ -1003,7 +1638,7 @@ public final class WirelessAdbEngine {
                                              boolean isPairing,
                                              final int gen,
                                              @NonNull String key,
-                                             @Nullable String localIp) {
+                                             @NonNull Set<String> localIps) {
         if (sNsdManager == null || sDiscoveryGeneration.get() != gen) {
             sResolvingServices.remove(key);
             return;
@@ -1020,7 +1655,7 @@ public final class WirelessAdbEngine {
                 public void onServiceResolved(NsdServiceInfo resolvedInfo) {
                     sResolvingServices.remove(key);
                     if (sDiscoveryGeneration.get() != gen) return;
-                    String ipv4 = pickIpv4Address(resolvedInfo, localIp);
+                    String ipv4 = pickIpv4Address(resolvedInfo, localIps);
                     if (ipv4 != null && resolvedInfo.getPort() > 0) {
                         handleResolvedEndpoint(appContext, ipv4, resolvedInfo.getPort(), isPairing);
                     }
@@ -1097,7 +1732,83 @@ public final class WirelessAdbEngine {
         }
     }
 
-    /** Runs a quick non-interactive {@code adb <args>} command and returns stdout+stderr. */
+    /**
+     * Runs a subprocess with a strict deadline without ever deadlocking if a forked background
+     * daemon (like {@code adb server}) inherits the stdout/stderr pipe FDs.
+     */
+    @NonNull
+    private static ProcessResult runProcessWithTimeout(@NonNull ProcessBuilder pb, long timeoutMs) {
+        Process proc = null;
+        try {
+            pb.redirectErrorStream(true);
+            proc = pb.start();
+            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+
+            final InputStream in = proc.getInputStream();
+            final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            Thread reader = new Thread(() -> {
+                byte[] buf = new byte[2048];
+                try {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        bos.write(buf, 0, n);
+                    }
+                } catch (Throwable ignored) {}
+            }, "WirelessAdb-ProcReader");
+            reader.setDaemon(true);
+            reader.start();
+
+            boolean finished;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            } else {
+                long deadline = System.currentTimeMillis() + timeoutMs;
+                finished = false;
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        proc.exitValue();
+                        finished = true;
+                        break;
+                    } catch (IllegalThreadStateException e) {
+                        try { Thread.sleep(100L); } catch (InterruptedException ie) { break; }
+                    }
+                }
+            }
+
+            if (!finished) {
+                destroyProcess(proc);
+                try { in.close(); } catch (Throwable ignored) {}
+                try { reader.join(300L); } catch (InterruptedException ignored) {}
+                return new ProcessResult(false, -1, bos.toString(StandardCharsets.UTF_8.name()));
+            }
+
+            // Wait briefly for the reader to flush remaining bytes; if a forked adb daemon kept
+            // the pipe open, close our end after 400ms so we NEVER deadlock!
+            try { reader.join(400L); } catch (InterruptedException ignored) {}
+            if (reader.isAlive()) {
+                try { in.close(); } catch (Throwable ignored) {}
+                try { reader.join(150L); } catch (InterruptedException ignored) {}
+            }
+            return new ProcessResult(true, proc.exitValue(), bos.toString(StandardCharsets.UTF_8.name()));
+        } catch (Throwable t) {
+            if (proc != null) {
+                destroyProcess(proc);
+            }
+            return new ProcessResult(false, -1, "");
+        }
+    }
+
+    private static void destroyProcess(@NonNull Process proc) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                proc.destroyForcibly();
+            } else {
+                proc.destroy();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Runs a quick non-interactive {@code adb <args>} command and returns stdout+stderr safely. */
     @NonNull
     private static String runQuickAdbCommand(@NonNull String adbArgs, long timeoutSec) {
         try {
@@ -1106,12 +1817,7 @@ public final class WirelessAdbEngine {
             String cmd = "unset LD_PRELOAD; \"" + adbBin.getAbsolutePath() + "\" " + adbArgs;
             ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
             configureTermuxProcessEnv(pb);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            try { p.getOutputStream().close(); } catch (Throwable ignored) {}
-            String out = readStream(p.getInputStream());
-            waitForTimeout(p, timeoutSec);
-            return out;
+            return runProcessWithTimeout(pb, timeoutSec * 1000L).output;
         } catch (Throwable ignored) {
             return "";
         }
@@ -1127,11 +1833,7 @@ public final class WirelessAdbEngine {
                 + "/apt-get\" install -y android-tools";
             ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", installCmd);
             configureTermuxProcessEnv(pb);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            try { p.getOutputStream().close(); } catch (Throwable ignored) {}
-            readStream(p.getInputStream());
-            waitForTimeout(p, 90);
+            runProcessWithTimeout(pb, 90_000L);
             return adbBin.canExecute();
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "ensureAdbBinaryInstalled failed: " + t.getMessage());
@@ -1140,10 +1842,19 @@ public final class WirelessAdbEngine {
     }
 
     private static void configureTermuxProcessEnv(@NonNull ProcessBuilder pb) {
+        try {
+            File tmpDir = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
+            if (!tmpDir.exists()) //noinspection ResultOfMethodCallIgnored
+                tmpDir.mkdirs();
+            File androidDir = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".android");
+            if (!androidDir.exists()) //noinspection ResultOfMethodCallIgnored
+                androidDir.mkdirs();
+        } catch (Throwable ignored) {}
         pb.environment().put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
         pb.environment().put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
         pb.environment().put("ANDROID_USER_HOME", TermuxConstants.TERMUX_HOME_DIR_PATH + "/.android");
         pb.environment().put("ADB_MDNS_OPENSCREEN", "1");
+        pb.environment().put("ADB_MDNS_AUTO_CONNECT", "adb-tls-connect");
         pb.environment().put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
         pb.environment().put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH);
         pb.environment().put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
@@ -1177,20 +1888,33 @@ public final class WirelessAdbEngine {
                 notifyError(appContext, "Failed installing android-tools (adb)");
                 return;
             }
-            android.util.Log.d(LOG_TAG, "PAIR_START: " + host + ":" + port);
-            String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
-                + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
-                + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" pair " + host + ":" + port + " " + code.trim();
-            ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
-            configureTermuxProcessEnv(pb);
-            pb.redirectErrorStream(true);
-            Process proc = pb.start();
-            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
-            String out = readStream(proc.getInputStream());
-            boolean done = waitForTimeout(proc, 18);
-            int exitCode = done ? proc.exitValue() : -1;
-            boolean success = done && (exitCode == 0 || out.contains("Successfully paired"));
-            android.util.Log.d(LOG_TAG, "PAIR_RESULT: success=" + success + " detail=" + out.trim());
+            ensureAdbServerRunning(false);
+
+            // Try primary host, fallback to 127.0.0.1 if VPN/hairpin blocks local LAN IP
+            List<String> pairHosts = new ArrayList<>();
+            if (SystemTelemetryHelper.isVpnActive(appContext)) {
+                pairHosts.add("127.0.0.1");
+                if (!"127.0.0.1".equals(host)) pairHosts.add(host);
+            } else {
+                pairHosts.add(host);
+                if (!"127.0.0.1".equals(host)) pairHosts.add("127.0.0.1");
+            }
+
+            boolean success = false;
+            String lastOut = "";
+            for (String tryHost : pairHosts) {
+                android.util.Log.d(LOG_TAG, "PAIR_START: " + tryHost + ":" + port);
+                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
+                    + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
+                    + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" pair " + tryHost + ":" + port + " " + code.trim();
+                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
+                configureTermuxProcessEnv(pb);
+                ProcessResult res = runProcessWithTimeout(pb, 15_000L);
+                lastOut = res.output;
+                success = res.finished && (res.exitCode == 0 || lastOut.contains("Successfully paired"));
+                android.util.Log.d(LOG_TAG, "PAIR_RESULT (" + tryHost + "): success=" + success + " detail=" + lastOut.trim());
+                if (success) break;
+            }
 
             if (success) {
                 setPaired(appContext, true);
@@ -1203,10 +1927,10 @@ public final class WirelessAdbEngine {
                     sState = State.CONNECTING;
                     notifyStateChanged(appContext);
                     startAllDiscovery(appContext);
-                    scheduleDiscoveryTimeout(appContext);
+                    scheduleDiscoveryTimeout(appContext, true);
                 }
             } else {
-                notifyError(appContext, out.trim().isEmpty() ? "Pairing failed" : out.trim());
+                notifyError(appContext, lastOut.trim().isEmpty() ? "Pairing failed" : lastOut.trim());
             }
         } catch (Throwable t) {
             android.util.Log.e(LOG_TAG, "Pairing error", t);
@@ -1218,8 +1942,8 @@ public final class WirelessAdbEngine {
 
     private static void connectAdbAsync(@NonNull Context context, String host, int port) {
         final Context appContext = context.getApplicationContext();
-        final String target = host + ":" + port;
-        if (sState == State.CONNECTED && target.equals(sConnectedTarget)) return;
+        final String primaryTarget = host + ":" + port;
+        if (sState == State.CONNECTED && primaryTarget.equals(sConnectedTarget)) return;
         if (!sConnectInFlight.compareAndSet(false, true)) return;
 
         final State prevState = sState;
@@ -1234,39 +1958,87 @@ public final class WirelessAdbEngine {
                     notifyError(appContext, "Wireless ADB: " + sLastErrorReason);
                     return;
                 }
-                android.util.Log.d(LOG_TAG, "CONNECT_START: " + host + ":" + port);
-                String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
-                    + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
-                    + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" connect " + host + ":" + port;
-                ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
-                configureTermuxProcessEnv(pb);
-                pb.redirectErrorStream(true);
-                Process proc = pb.start();
-                try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
-                String out = readStream(proc.getInputStream());
-                boolean done = waitForTimeout(proc, 18);
-                String lowerOut = out.toLowerCase(Locale.ROOT);
-                boolean success = done
-                    && (lowerOut.contains("connected to ") || lowerOut.contains("already connected to "))
-                    && !lowerOut.contains("failed to connect")
-                    && !lowerOut.contains("cannot connect")
-                    && !lowerOut.contains("refused");
-                android.util.Log.d(LOG_TAG, "CONNECT_RESULT: success=" + success + " detail=" + out.trim());
+                ensureAdbServerRunning(false);
 
-                if (success) {
+                // Build candidate targets: prefer 127.0.0.1 first when VPN is active so loopback
+                // bypasses VPN routing; always fall back to the alternate address on failure.
+                List<String> candidates = new ArrayList<>();
+                if (SystemTelemetryHelper.isVpnActive(appContext)) {
+                    candidates.add("127.0.0.1:" + port);
+                    if (!"127.0.0.1".equals(host)) candidates.add(host + ":" + port);
+                } else {
+                    candidates.add(host + ":" + port);
+                    if (!"127.0.0.1".equals(host)) candidates.add("127.0.0.1:" + port);
+                }
+
+                String connectedTarget = null;
+                String lastDetail = "";
+                boolean timedOutAll = true;
+                for (String candidate : candidates) {
+                    android.util.Log.d(LOG_TAG, "CONNECT_START: " + candidate);
+                    String cmd = "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
+                        + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
+                        + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" connect " + candidate;
+                    ProcessBuilder pb = new ProcessBuilder(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c", cmd);
+                    configureTermuxProcessEnv(pb);
+                    ProcessResult res = runProcessWithTimeout(pb, 10_000L);
+                    if (res.finished) timedOutAll = false;
+                    String out = res.output;
+                    String lowerOut = out.toLowerCase(Locale.ROOT);
+                    boolean ok = res.finished
+                        && (lowerOut.contains("connected to ") || lowerOut.contains("already connected to "))
+                        && !lowerOut.contains("failed to connect")
+                        && !lowerOut.contains("cannot connect")
+                        && !lowerOut.contains("refused");
+                    android.util.Log.d(LOG_TAG, "CONNECT_RESULT (" + candidate + "): ok=" + ok + " detail=" + out.trim());
+                    lastDetail = out.trim();
+
+                    if (ok) {
+                        // Allow Wireless ADB's TLS handshake up to ~1.4s to transition offline -> device
+                        // before declaring the entry genuinely stale and disconnecting it.
+                        Set<String> localIps = getAllLocalIpv4s(appContext);
+                        String verified = null;
+                        for (int checkTry = 0; checkTry < 4; checkTry++) {
+                            String devCheck = runQuickAdbCommand("devices", 3);
+                            verified = parseAlreadyConnectedTarget(devCheck, localIps);
+                            if (verified != null) break;
+                            if (devCheck.toLowerCase(Locale.ROOT).contains("unauthorized")) {
+                                lastDetail = "failed to authenticate (unauthorized)";
+                                break;
+                            }
+                            try { Thread.sleep(350L); } catch (InterruptedException ie) { break; }
+                        }
+                        if (verified != null) {
+                            connectedTarget = verified;
+                            break;
+                        }
+                        // Stale offline/unauthorized entry -> disconnect and try next candidate
+                        runQuickAdbCommand("disconnect " + candidate, 2);
+                    }
+                }
+
+                if (connectedTarget != null) {
                     cancelDiscoveryTimeout();
                     sState = State.CONNECTED;
                     sLastErrorReason = "";
                     stopDiscovery();
                     cancelNotification(appContext);
                     setPaired(appContext, true);
-                    sConnectedTarget = target;
-                    saveLastConnectTarget(appContext, host, port);
-                    writeTargetPort(appContext, target);
+                    sConnectedTarget = connectedTarget;
+                    int colon = connectedTarget.lastIndexOf(':');
+                    if (colon > 0 && colon < connectedTarget.length() - 1) {
+                        try {
+                            saveLastConnectTarget(appContext, connectedTarget.substring(0, colon),
+                                Integer.parseInt(connectedTarget.substring(colon + 1)));
+                        } catch (NumberFormatException ignored) {}
+                    } else {
+                        saveLastConnectTarget(appContext, host, port);
+                    }
+                    writeTargetPort(appContext, connectedTarget);
                     long now = System.currentTimeMillis();
                     if (prevState != State.CONNECTED && (now - sLastConnectedToastMs) > 10_000L) {
                         sLastConnectedToastMs = now;
-                        notifySuccess(appContext, "Wireless ADB: Connected (" + target + ")");
+                        notifySuccess(appContext, "Wireless ADB: Connected (" + connectedTarget + ")");
                     }
                     notifyStateChanged(appContext);
                     StudioNativeAuthority.selfElevateAllPrivileges(appContext);
@@ -1276,32 +2048,36 @@ public final class WirelessAdbEngine {
                             TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash", "-c",
                             "unset LD_PRELOAD; export PROOT_NO_SECCOMP=1 PROOT_TMP_DIR=\""
                                 + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; \""
-                                + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -s " + target
+                                + TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/adb\" -s " + connectedTarget
                                 + " shell pm grant " + appContext.getPackageName()
                                 + " android.permission.WRITE_SECURE_SETTINGS");
                         configureTermuxProcessEnv(grantPb);
-                        Process grantProc = grantPb.start();
-                        try { grantProc.getOutputStream().close(); } catch (Throwable ignored) {}
-                        waitForTimeout(grantProc, 10);
+                        runProcessWithTimeout(grantPb, 8_000L);
                         StudioPrefsManager.notifyConfigChanged();
                     } catch (Throwable ignored) {}
                 } else {
-                    String detail = out.trim();
-                    if (!done) detail = "connection timed out";
-                    else if (detail.isEmpty() || lowerOut.contains("refused") || lowerOut.contains("failed to authenticate")) {
+                    String lowerDetail = lastDetail.toLowerCase(Locale.ROOT);
+                    String detail = lastDetail;
+                    if (timedOutAll) detail = "connection timed out";
+                    else if (detail.isEmpty() || lowerDetail.contains("refused") || lowerDetail.contains("failed to authenticate") || lowerDetail.contains("unauthorized")) {
                         detail = "pairing required (hold ADB icon to pair)";
                     } else if (detail.length() > 100) {
                         detail = detail.substring(0, 100);
                     }
                     sLastErrorReason = detail;
-                    // If we are still actively scanning for a pairing beacon (user hasn't paired yet),
-                    // don't kill pairing discovery — keep listening for _adb-tls-pairing._tcp!
+                    // Keep scanning silently during background auto-reconnect so a newly discovered
+                    // rotated port can still connect without spamming error toasts.
                     if (sState != State.PAIRING_CODE_NEEDED && sState != State.PAIRING) {
-                        sState = State.ERROR;
-                        StudioErrorLogManager.getInstance(appContext).record(
-                            StudioErrorLogManager.Severity.MEDIUM, "adb", "Wireless ADB failed: " + detail);
-                        notifyStateChanged(appContext);
-                        notifyError(appContext, "Wireless ADB: Can't connect — " + detail);
+                        if (sInteractiveSession) {
+                            sState = State.ERROR;
+                            StudioErrorLogManager.getInstance(appContext).record(
+                                StudioErrorLogManager.Severity.MEDIUM, "adb", "Wireless ADB failed: " + detail);
+                            notifyStateChanged(appContext);
+                            notifyError(appContext, "Wireless ADB: Can't connect — " + detail);
+                        } else {
+                            sState = State.SCANNING_BEACONS;
+                            notifyStateChanged(appContext);
+                        }
                     }
                 }
             } catch (Throwable t) {
@@ -1358,32 +2134,6 @@ public final class WirelessAdbEngine {
             NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(NOTIF_ID);
         } catch (Throwable ignored) {}
-    }
-
-    private static boolean waitForTimeout(Process proc, long timeoutSec) {
-        long start = System.currentTimeMillis();
-        long limit = timeoutSec * 1000L;
-        while (System.currentTimeMillis() - start < limit) {
-            try {
-                proc.exitValue();
-                return true;
-            } catch (IllegalThreadStateException e) {
-                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
-            }
-        }
-        try { proc.destroy(); } catch (Throwable ignored) {}
-        return false;
-    }
-
-    private static String readStream(InputStream in) {
-        try (java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
-            byte[] buf = new byte[2048];
-            int n;
-            while ((n = in.read(buf)) != -1) { out.write(buf, 0, n); }
-            return out.toString(StandardCharsets.UTF_8.name());
-        } catch (Throwable t) {
-            return "";
-        }
     }
 
     public static class PairingReceiver extends BroadcastReceiver {

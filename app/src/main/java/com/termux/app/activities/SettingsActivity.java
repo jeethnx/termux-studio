@@ -562,7 +562,7 @@ public class SettingsActivity extends AppCompatActivity {
                         if (checked) {
                             WirelessAdbEngine.setToggleEnabled(activity, true);
                             boolean wirelessOn = com.termux.app.custom.SystemTelemetryHelper.isWirelessDebuggingEnabled(activity);
-                            if (WirelessAdbEngine.isPaired(activity) && wirelessOn) {
+                            if (WirelessAdbEngine.isLikelyPaired(activity) && wirelessOn) {
                                 WirelessAdbEngine.enableAndConnect(activity, true);
                             } else {
                                 WirelessAdbEngine.openWirelessDebuggingSettings(activity);

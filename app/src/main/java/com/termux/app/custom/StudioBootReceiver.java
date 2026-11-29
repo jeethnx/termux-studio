@@ -95,9 +95,7 @@ public final class StudioBootReceiver extends BroadcastReceiver {
         // 1. Bring up native bridges & protective proxy so boot scripts can immediately call termux-*, rish, saf-bridge, curl, etc.
         StudioNativeServices.ensureStarted(context);
         StudioProtectiveProxyServer.getInstance(context).ensureRunningIfEnabled();
-        if (WirelessAdbEngine.isPaired(context) && WirelessAdbEngine.isToggleEnabled(context)) {
-            WirelessAdbEngine.autoConnectIfPossible(context);
-        }
+        WirelessAdbEngine.autoConnectIfPossible(context);
 
         // 2. Ensure ~/.termux/boot exists and scan scripts
         File bootDir = getBootDirectory();

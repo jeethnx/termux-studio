@@ -318,6 +318,53 @@ public class StudioByteMixerAndUsbTest {
             + "R3GL303WWNE\tdevice\n";
         assertEquals("192.168.1.42:38123",
             WirelessAdbEngine.parseAlreadyConnectedTarget(devicesOut, "192.168.1.42"));
+
+        String mdnsAutoOut = "List of devices attached\n"
+            + "adb-R3GL303WWNE-abc123._adb-tls-connect._tcp\tdevice\n";
+        assertEquals("adb-R3GL303WWNE-abc123._adb-tls-connect._tcp",
+            WirelessAdbEngine.parseAlreadyConnectedTarget(mdnsAutoOut, "192.168.1.42"));
+
+        // Pure-Java RFC 6762 mDNS PTR query builder + SRV/A response packet parser (with compression pointer)
+        byte[] query = WirelessAdbEngine.buildMdnsPtrQuery(true, "_adb-tls-connect._tcp.local");
+        assertTrue(query.length > 20);
+        assertEquals(0x00, query[0]);
+        assertEquals(0x01, query[5]); // QDCOUNT = 1
+
+        // Construct a real DNS-SD response with SRV (port 39421) + A (192.168.1.42)
+        java.io.ByteArrayOutputStream resp = new java.io.ByteArrayOutputStream();
+        // Header: ID=0, Flags=0x8400 (response+AA), QD=0, AN=2, NS=0, AR=0
+        resp.write(new byte[]{0, 0, (byte) 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0}, 0, 12);
+        // Answer 1 (SRV): adb-phone._adb-tls-connect._tcp.local -> target "phone.local", port 39421 (0x99FD)
+        for (String lbl : new String[]{"adb-phone", "_adb-tls-connect", "_tcp", "local"}) {
+            byte[] b = lbl.getBytes(StandardCharsets.UTF_8);
+            resp.write(b.length);
+            resp.write(b, 0, b.length);
+        }
+        resp.write(0);
+        // TYPE=SRV(33), CLASS=IN(1), TTL=120
+        resp.write(new byte[]{0, 33, 0, 1, 0, 0, 0, 120}, 0, 8);
+        // RDATA: priority=0, weight=0, port=39421 (0x99FD), target="phone.local" (1+5 + 1+5 + 1 = 13 bytes) -> rdLen = 19
+        resp.write(new byte[]{0, 19, 0, 0, 0, 0, (byte) 0x99, (byte) 0xFD}, 0, 8);
+        int targetOffset = resp.size(); // Save offset for compression pointer test in Answer 2!
+        for (String lbl : new String[]{"phone", "local"}) {
+            byte[] b = lbl.getBytes(StandardCharsets.UTF_8);
+            resp.write(b.length);
+            resp.write(b, 0, b.length);
+        }
+        resp.write(0);
+        // Answer 2 (A): owner = compression pointer to "phone.local" -> 192.168.1.42
+        resp.write(0xC0 | ((targetOffset >> 8) & 0x3F));
+        resp.write(targetOffset & 0xFF);
+        resp.write(new byte[]{0, 1, 0, 1, 0, 0, 0, 120, 0, 4, (byte) 192, (byte) 168, 1, 42}, 0, 14);
+
+        byte[] respBytes = resp.toByteArray();
+        java.util.Set<String> localSet = new java.util.HashSet<>(java.util.Arrays.asList("127.0.0.1", "192.168.1.42"));
+        java.util.List<WirelessAdbEngine.DiscoveredEndpoint> parsed =
+            WirelessAdbEngine.parseMdnsResponsePacket(respBytes, respBytes.length, "192.168.1.42", localSet);
+        assertEquals(1, parsed.size());
+        assertEquals("192.168.1.42", parsed.get(0).host);
+        assertEquals(39421, parsed.get(0).port);
+        assertFalse(parsed.get(0).isPairing);
     }
 
     @Test
