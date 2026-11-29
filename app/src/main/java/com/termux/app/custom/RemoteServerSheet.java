@@ -90,11 +90,13 @@ public final class RemoteServerSheet {
 
     // Form state
     private String mProtocol = RemoteServerManager.PROTOCOL_SFTP;
+    private String mAuthMode = RemoteServerManager.AUTH_AUTO;
     private String mEditingId = null;
     private int mEditingLocalPort = 0;
     private boolean mPasswordKeepingSaved = false;
     private boolean mKeyKeepingSaved = false;
     private boolean mSuppressWatcher = false;
+    private boolean mAdvancedExpanded = false;
 
     private MaterialButton mSftpButton;
     private MaterialButton mFtpButton;
@@ -102,10 +104,16 @@ public final class RemoteServerSheet {
     private EditText mHostInput;
     private EditText mPortInput;
     private EditText mUserInput;
+    private View mAuthModeSection;
+    private LinearLayout mAuthModeChipsRow;
     private EditText mPasswordInput;
     private EditText mKeyInput;
     private View mKeyChipsSection;
     private LinearLayout mKeyChipsRow;
+    private MaterialButton mAdvancedToggle;
+    private LinearLayout mAdvancedContainer;
+    private EditText mJumpHostInput;
+    private EditText mExtraOptionsInput;
     private EditText mUiInput;
     private LinearLayout mEditActionsRow;
     private MaterialButton mConnectButton;
@@ -251,7 +259,12 @@ public final class RemoteServerSheet {
             meta = RemoteServerSecurityStore.getCredentialMeta(mActivity, server.id);
         }
         StringBuilder sb = new StringBuilder();
+        if (server.isSftp()) {
+            String modeLabel = authModeDisplayLabel(server.getEffectiveAuthMode());
+            sb.append(modeLabel);
+        }
         if (server.isSftp() && meta.hasKey()) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
             sb.append("Key: ").append(RemoteServerSecurityStore.maskAsterisks(Math.min(meta.keyLength, 24)));
         }
         if (meta.hasPassword()) {
@@ -262,6 +275,14 @@ public final class RemoteServerSheet {
             return "Interactive auth";
         }
         return sb.toString();
+    }
+
+    @NonNull
+    private static String authModeDisplayLabel(@NonNull String mode) {
+        if (RemoteServerManager.AUTH_KEY.equals(mode)) return "Key auth";
+        if (RemoteServerManager.AUTH_PASSWORD.equals(mode)) return "Password auth";
+        if (RemoteServerManager.AUTH_INTERACTIVE.equals(mode)) return "2FA / Interactive";
+        return "Auto (Try All)";
     }
 
     /** 32dp top corners on the #1B1E23 surface; expanded straight away. */
@@ -350,6 +371,7 @@ public final class RemoteServerSheet {
             row.addView(chipButton(label, false, () -> {
                 resetFormToNewMode();
                 mProtocol = RemoteServerManager.PROTOCOL_SFTP;
+                mAuthMode = RemoteServerManager.AUTH_AUTO;
                 updateProtocolUi(false);
                 mNameInput.setText(entry.alias);
                 mHostInput.setText(entry.host);
@@ -357,7 +379,11 @@ public final class RemoteServerSheet {
                 mUserInput.setText(entry.user);
                 setPasswordInputProgrammatically("", false);
                 setKeyInputProgrammatically(entry.keyPath, false);
+                mJumpHostInput.setText(entry.jumpHost);
+                mExtraOptionsInput.setText("");
                 mUiInput.setText("");
+                setAdvancedExpanded(!entry.jumpHost.isEmpty());
+                refreshAuthModeChips();
                 refreshKeyChips();
                 mScroll.post(() -> mScroll.fullScroll(View.FOCUS_DOWN));
             }));
@@ -379,9 +405,18 @@ public final class RemoteServerSheet {
 
         String note = server.isSftp() ? mCachedActiveNotes.get(server.id) : null;
         if (note != null) {
-            TextView noteView = text(note, 11f, false, color(R.color.text_secondary_charcoal));
+            TextView noteView = text(note, 11f, false, mPalette.primaryLight);
             noteView.setPadding(0, dp(2), 0, 0);
             card.addView(noteView);
+        }
+
+        if (server.isSftp()) {
+            String extraSummary = formatAdvancedSummary(server);
+            if (!extraSummary.isEmpty()) {
+                TextView extraView = text(extraSummary, 11f, false, color(R.color.text_secondary_charcoal));
+                extraView.setPadding(0, dp(2), 0, 0);
+                card.addView(extraView);
+            }
         }
 
         if (url != null) {
@@ -415,6 +450,19 @@ public final class RemoteServerSheet {
     }
 
     @NonNull
+    private static String formatAdvancedSummary(@NonNull RemoteServerManager.Server server) {
+        StringBuilder sb = new StringBuilder();
+        if (server.jumpHost != null && !server.jumpHost.isEmpty()) {
+            sb.append("Jump: ").append(server.jumpHost);
+        }
+        if (server.extraOptions != null && !server.extraOptions.isEmpty()) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
+            sb.append("Flags: ").append(server.extraOptions);
+        }
+        return sb.toString();
+    }
+
+    @NonNull
     private View savedCard(@NonNull RemoteServerManager.Server server) {
         LinearLayout card = card();
         card.addView(text(server.getDisplayName(), 16f, true, color(R.color.text_primary_charcoal)));
@@ -425,6 +473,15 @@ public final class RemoteServerSheet {
         TextView details = text(info, 12f, false, color(R.color.text_secondary_charcoal));
         details.setPadding(0, dp(2), 0, 0);
         card.addView(details);
+
+        if (server.isSftp()) {
+            String extraSummary = formatAdvancedSummary(server);
+            if (!extraSummary.isEmpty()) {
+                TextView extraView = text(extraSummary, 11f, false, color(R.color.text_secondary_charcoal));
+                extraView.setPadding(0, dp(2), 0, 0);
+                card.addView(extraView);
+            }
+        }
 
         List<MaterialButton> buttons = new ArrayList<>();
         buttons.add(actionButton("Connect", true, () -> reconnectSavedWithFingerprint(server, false)));
@@ -508,6 +565,10 @@ public final class RemoteServerSheet {
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         installKeyMaskWatcher();
 
+        mJumpHostInput = input("Jump Host / Bastion (-J user@bastion:22)",
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mExtraOptionsInput = input("Extra SSH Flags (e.g. -4 -A -C -D 1080)",
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         mUiInput = input("Remote AI / Web Interface Port or URL (e.g. 8080, 11434, 7860, http://127.0.0.1:8080)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         mPortInput.setText("22");
@@ -521,6 +582,22 @@ public final class RemoteServerSheet {
         root.addView(mHostInput);
         root.addView(mPortInput);
         root.addView(mUserInput);
+
+        // Universal SSH Auth Method selector (Auto tries all viable methods before giving up).
+        LinearLayout authWrapper = new LinearLayout(mActivity);
+        authWrapper.setOrientation(LinearLayout.VERTICAL);
+        TextView authHint = text("Authentication Method", 11f, true, color(R.color.text_secondary_charcoal));
+        authHint.setPadding(dp(4), dp(10), 0, dp(4));
+        authWrapper.addView(authHint);
+        HorizontalScrollView authScroll = new HorizontalScrollView(mActivity);
+        authScroll.setHorizontalScrollBarEnabled(false);
+        mAuthModeChipsRow = new LinearLayout(mActivity);
+        mAuthModeChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        authScroll.addView(mAuthModeChipsRow);
+        authWrapper.addView(authScroll);
+        mAuthModeSection = authWrapper;
+        root.addView(mAuthModeSection);
+
         root.addView(mPasswordInput);
         root.addView(mKeyInput);
 
@@ -539,7 +616,33 @@ public final class RemoteServerSheet {
         mKeyChipsSection = chipsWrapper;
         root.addView(mKeyChipsSection);
 
-        root.addView(mUiInput);
+        // Collapsible Material 3 section for Jump Host (-J), Extra SSH Flags, and WebUI Tunnel.
+        mAdvancedToggle = new MaterialButton(mActivity);
+        mAdvancedToggle.setAllCaps(false);
+        mAdvancedToggle.setTextSize(13f);
+        mAdvancedToggle.setMinHeight(dp(44));
+        mAdvancedToggle.setMinimumHeight(dp(44));
+        mAdvancedToggle.setInsetTop(0);
+        mAdvancedToggle.setInsetBottom(0);
+        mAdvancedToggle.setCornerRadius(dp((int) StudioDialogs.CORNER_DP));
+        mAdvancedToggle.setBackgroundTintList(ColorStateList.valueOf(color(R.color.charcoal_surface_high)));
+        mAdvancedToggle.setTextColor(mPalette.primary);
+        mAdvancedToggle.setStrokeColor(ColorStateList.valueOf(0x33FFFFFF));
+        mAdvancedToggle.setStrokeWidth(dp(1));
+        LinearLayout.LayoutParams advToggleLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        advToggleLp.topMargin = dp(10);
+        mAdvancedToggle.setLayoutParams(advToggleLp);
+        mAdvancedToggle.setOnClickListener(v -> setAdvancedExpanded(!mAdvancedExpanded));
+        root.addView(mAdvancedToggle);
+
+        mAdvancedContainer = new LinearLayout(mActivity);
+        mAdvancedContainer.setOrientation(LinearLayout.VERTICAL);
+        mAdvancedContainer.addView(mJumpHostInput);
+        mAdvancedContainer.addView(mExtraOptionsInput);
+        mAdvancedContainer.addView(mUiInput);
+        root.addView(mAdvancedContainer);
+        setAdvancedExpanded(false);
 
         // Edit-mode action row: Save Changes (requires Fingerprint auth) + Cancel Edit.
         mEditActionsRow = new LinearLayout(mActivity);
@@ -567,8 +670,48 @@ public final class RemoteServerSheet {
         mConnectSftpButton.setLayoutParams(sftpLp);
         root.addView(mConnectSftpButton);
 
+        refreshAuthModeChips();
         refreshKeyChips();
         updateProtocolUi(false);
+    }
+
+    private void setAdvancedExpanded(boolean expanded) {
+        mAdvancedExpanded = expanded;
+        if (mAdvancedContainer != null) {
+            mAdvancedContainer.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        }
+        updateAdvancedToggleLabel();
+    }
+
+    private void updateAdvancedToggleLabel() {
+        if (mAdvancedToggle == null) return;
+        boolean sftp = RemoteServerManager.PROTOCOL_SFTP.equals(mProtocol);
+        String prefix = mAdvancedExpanded ? "\u25be " : "\u25b8 ";
+        mAdvancedToggle.setText(prefix + (sftp
+            ? "Advanced SSH Options (Jump Host, Flags, WebUI)"
+            : "Advanced Options (WebUI)"));
+    }
+
+    private void refreshAuthModeChips() {
+        if (mAuthModeChipsRow == null || mAuthModeSection == null) return;
+        mAuthModeChipsRow.removeAllViews();
+        String[][] modes = new String[][]{
+            {RemoteServerManager.AUTH_AUTO, "Auto (Try All)"},
+            {RemoteServerManager.AUTH_KEY, "Key"},
+            {RemoteServerManager.AUTH_PASSWORD, "Password"},
+            {RemoteServerManager.AUTH_INTERACTIVE, "2FA / Interactive"}
+        };
+        for (String[] pair : modes) {
+            final String mode = pair[0];
+            final String label = pair[1];
+            mAuthModeChipsRow.addView(chipButton(label, mode.equals(mAuthMode), () -> {
+                mAuthMode = mode;
+                refreshAuthModeChips();
+            }));
+        }
+        StudioFontHelper.applyGlobalFont(mActivity, mAuthModeChipsRow);
+        boolean sftp = RemoteServerManager.PROTOCOL_SFTP.equals(mProtocol);
+        mAuthModeSection.setVisibility(sftp ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -732,6 +875,10 @@ public final class RemoteServerSheet {
             mProtocol = parsed.protocol;
             updateProtocolUi(false);
         }
+        if (parsed.aliasName != null && !parsed.aliasName.isEmpty()
+            && mNameInput.getText().toString().trim().isEmpty()) {
+            mNameInput.setText(parsed.aliasName);
+        }
         if (parsed.host != null && !parsed.host.isEmpty()) {
             mHostInput.setText(parsed.host);
         }
@@ -741,12 +888,28 @@ public final class RemoteServerSheet {
         if (parsed.user != null && !parsed.user.isEmpty()) {
             mUserInput.setText(parsed.user);
         }
+        if (parsed.password != null && !parsed.password.isEmpty()) {
+            setPasswordInputProgrammatically(parsed.password, false);
+        }
         if (parsed.keyPath != null && !parsed.keyPath.isEmpty()) {
             setKeyInputProgrammatically(parsed.keyPath, false);
             refreshKeyChips();
         }
+        boolean expandAdvanced = false;
+        if (parsed.jumpHost != null && !parsed.jumpHost.isEmpty()) {
+            mJumpHostInput.setText(parsed.jumpHost);
+            expandAdvanced = true;
+        }
+        if (parsed.extraOptions != null && !parsed.extraOptions.isEmpty()) {
+            mExtraOptionsInput.setText(parsed.extraOptions);
+            expandAdvanced = true;
+        }
         if (parsed.uiSpec != null && !parsed.uiSpec.isEmpty()) {
             mUiInput.setText(parsed.uiSpec);
+            expandAdvanced = true;
+        }
+        if (expandAdvanced) {
+            setAdvancedExpanded(true);
         }
         return parsed.preferSftpFiles;
     }
@@ -755,6 +918,7 @@ public final class RemoteServerSheet {
         mEditingId = server.id;
         mEditingLocalPort = server.localPort;
         mProtocol = server.protocol;
+        mAuthMode = server.getEffectiveAuthMode();
         updateProtocolUi(false);
 
         RemoteServerSecurityStore.CredentialMeta meta = resolveMetaForServer(server.id);
@@ -780,8 +944,16 @@ public final class RemoteServerSheet {
             setKeyInputProgrammatically("", false);
         }
 
-        mUiInput.setText(server.uiSpec);
+        String jump = server.jumpHost == null ? "" : server.jumpHost;
+        String extra = server.extraOptions == null ? "" : server.extraOptions;
+        String ui = server.uiSpec == null ? "" : server.uiSpec;
+        mJumpHostInput.setText(jump);
+        mExtraOptionsInput.setText(extra);
+        mUiInput.setText(ui);
+        setAdvancedExpanded(!jump.isEmpty() || !extra.isEmpty() || !ui.isEmpty());
+
         updateEditingUi();
+        refreshAuthModeChips();
         refreshKeyChips();
     }
 
@@ -789,15 +961,20 @@ public final class RemoteServerSheet {
         mEditingId = null;
         mEditingLocalPort = 0;
         mProtocol = RemoteServerManager.PROTOCOL_SFTP;
+        mAuthMode = RemoteServerManager.AUTH_AUTO;
         if (mNameInput != null) mNameInput.setText("");
         if (mHostInput != null) mHostInput.setText("");
         if (mPortInput != null) mPortInput.setText("22");
         if (mUserInput != null) mUserInput.setText("");
         if (mPasswordInput != null) setPasswordInputProgrammatically("", false);
         if (mKeyInput != null) setKeyInputProgrammatically("", false);
+        if (mJumpHostInput != null) mJumpHostInput.setText("");
+        if (mExtraOptionsInput != null) mExtraOptionsInput.setText("");
         if (mUiInput != null) mUiInput.setText("");
+        setAdvancedExpanded(false);
         updateEditingUi();
         updateProtocolUi(false);
+        refreshAuthModeChips();
         refreshKeyChips();
     }
 
@@ -864,6 +1041,19 @@ public final class RemoteServerSheet {
             }
         }
 
+        String jumpHost = sftp && mJumpHostInput != null
+            ? RemoteServerManager.sanitizeFieldInput(mJumpHostInput.getText().toString()) : "";
+        String extraOptions = sftp && mExtraOptionsInput != null
+            ? RemoteServerManager.sanitizeFieldInput(mExtraOptionsInput.getText().toString()) : "";
+
+        if (sftp && !RemoteServerManager.isValidJumpHost(jumpHost)) {
+            toast("Jump Host: enter host or user@bastion:port (comma-separated for hops)");
+            return null;
+        }
+        if (sftp && !RemoteServerManager.isValidExtraOptions(extraOptions)) {
+            toast("Extra SSH Flags contain unsupported shell characters");
+            return null;
+        }
         if (!RemoteServerManager.isValidUiSpec(ui)) {
             toast("Interface: enter a port (8080) or a URL (http://127.0.0.1:8080)");
             return null;
@@ -878,6 +1068,9 @@ public final class RemoteServerSheet {
         server.port = port;
         server.user = user;
         server.keyPath = ""; // Encrypted natively in RemoteServerSecurityStore, never in plaintext prefs
+        server.authMode = sftp ? RemoteServerManager.normalizeAuthMode(mAuthMode) : RemoteServerManager.AUTH_AUTO;
+        server.jumpHost = jumpHost;
+        server.extraOptions = extraOptions;
         server.uiSpec = ui;
 
         String newPassword = mPasswordKeepingSaved ? null : mPasswordInput.getText().toString();
@@ -994,11 +1187,15 @@ public final class RemoteServerSheet {
         boolean editing = mEditingId != null;
         styleProtocolButton(mSftpButton, sftp);
         styleProtocolButton(mFtpButton, !sftp);
+        if (mAuthModeSection != null) mAuthModeSection.setVisibility(sftp ? View.VISIBLE : View.GONE);
         if (mKeyInput != null) mKeyInput.setVisibility(sftp ? View.VISIBLE : View.GONE);
         if (mKeyChipsSection != null) {
             boolean hasChips = mKeyChipsRow != null && mKeyChipsRow.getChildCount() > 0;
             mKeyChipsSection.setVisibility(sftp && hasChips ? View.VISIBLE : View.GONE);
         }
+        if (mJumpHostInput != null) mJumpHostInput.setVisibility(sftp ? View.VISIBLE : View.GONE);
+        if (mExtraOptionsInput != null) mExtraOptionsInput.setVisibility(sftp ? View.VISIBLE : View.GONE);
+        updateAdvancedToggleLabel();
         if (mConnectButton != null) {
             if (editing) {
                 mConnectButton.setText(sftp ? "Save & Connect (SSH / SFTP)" : "Save & Connect FTP");

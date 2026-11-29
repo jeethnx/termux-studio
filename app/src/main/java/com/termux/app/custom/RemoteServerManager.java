@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -71,14 +72,20 @@ public final class RemoteServerManager {
     public static final String PROTOCOL_SFTP = "sftp";
     public static final String PROTOCOL_FTP = "ftp";
 
+    public static final String AUTH_AUTO = "auto";
+    public static final String AUTH_KEY = "key";
+    public static final String AUTH_PASSWORD = "password";
+    public static final String AUTH_INTERACTIVE = "interactive";
+
     private static final String KEY_SERVERS = "studio_remote_servers_json";
-    private static final long POLL_INTERVAL_MS = 3000L;
+    private static final long POLL_INTERVAL_MS = 2000L;
+    private static final long CLI_STABILITY_MS = 800L;
     private static final int MAX_SESSIONS = 8;
 
     private static final List<String> PREFERRED_KEY_NAMES = Arrays.asList(
         "id_ed25519", "id_ed25519_sk", "id_ecdsa", "id_ecdsa_sk", "id_rsa", "id_dsa");
 
-    /** A saved server profile. Passwords are never part of it. */
+    /** A saved server profile. Passwords and keys are encrypted natively in {@link RemoteServerSecurityStore}. */
     public static final class Server {
         public final String id;
         public String name;
@@ -86,8 +93,14 @@ public final class RemoteServerManager {
         public String host;
         public int port;
         public String user;
-        /** Optional SSH private key path (SFTP/SSH only), may start with "~/". Blank = smart auto-discovery. */
+        /** Optional SSH private key path (SFTP/SSH only), kept blank in prefs and encrypted in store. */
         public String keyPath;
+        /** Auth strategy: {@code auto} (universal try-all cascade), {@code key}, {@code password}, {@code interactive}. */
+        public String authMode;
+        /** Optional SSH Bastion / Jump Host ({@code -J user@bastion:port}). */
+        public String jumpHost;
+        /** Optional extra SSH flags/options (e.g. {@code -4 -A -C -D 1080 -o ProxyCommand=...}). */
+        public String extraOptions;
         /** Optional "Remote AI / Web Interface Port or URL" exactly as typed. */
         public String uiSpec;
         /** Local end of the SFTP tunnel to the remote web interface (0 = none). */
@@ -101,11 +114,19 @@ public final class RemoteServerManager {
             this.port = 22;
             this.user = "";
             this.keyPath = "";
+            this.authMode = AUTH_AUTO;
+            this.jumpHost = "";
+            this.extraOptions = "";
             this.uiSpec = "";
         }
 
         public boolean isSftp() {
             return PROTOCOL_SFTP.equals(protocol);
+        }
+
+        @NonNull
+        public String getEffectiveAuthMode() {
+            return normalizeAuthMode(authMode);
         }
 
         @Nullable
@@ -160,13 +181,17 @@ public final class RemoteServerManager {
         }
     }
 
-    /** Parsed result from an OpenSSH/SFTP command line, URI, or user@host:port string. */
+    /** Parsed result from an OpenSSH/SFTP/sshpass/autossh/mosh command line, URI, or user@host:port string. */
     public static final class ParsedConnection {
         @Nullable public String protocol;
+        @Nullable public String aliasName;
         @Nullable public String host;
         public int port = -1;
         @Nullable public String user;
         @Nullable public String keyPath;
+        @Nullable public String password;
+        @Nullable public String jumpHost;
+        @Nullable public String extraOptions;
         @Nullable public String uiSpec;
         public boolean preferSftpFiles;
     }
@@ -178,14 +203,34 @@ public final class RemoteServerManager {
         public final int port;
         public final String user;
         public final String keyPath;
+        public final String jumpHost;
 
         SshConfigEntry(@NonNull String alias, @NonNull String host, int port,
                        @NonNull String user, @NonNull String keyPath) {
+            this(alias, host, port, user, keyPath, "");
+        }
+
+        SshConfigEntry(@NonNull String alias, @NonNull String host, int port,
+                       @NonNull String user, @NonNull String keyPath, @NonNull String jumpHost) {
             this.alias = alias;
             this.host = host;
             this.port = port;
             this.user = user;
             this.keyPath = keyPath;
+            this.jumpHost = jumpHost;
+        }
+    }
+
+    /** Live external CLI SSH / SFTP process detected via {@code /proc/<pid>/cmdline}. */
+    private static final class DetectedCliSsh {
+        final int pid;
+        @NonNull final ParsedConnection parsed;
+        final boolean isSftp;
+
+        DetectedCliSsh(int pid, @NonNull ParsedConnection parsed, boolean isSftp) {
+            this.pid = pid;
+            this.parsed = parsed;
+            this.isSftp = isSftp;
         }
     }
 
@@ -223,6 +268,9 @@ public final class RemoteServerManager {
     private final CopyOnWriteArrayList<Listener> mListeners = new CopyOnWriteArrayList<>();
     private final Map<String, String> mPasswords = new ConcurrentHashMap<>();
     private final Map<String, TerminalSession> mActiveSessions = new ConcurrentHashMap<>();
+    private final Map<String, Set<Integer>> mExternalSshPids = new ConcurrentHashMap<>();
+    private final Map<String, String> mExternalConnectionNotes = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> mFirstSeenCliPids = new ConcurrentHashMap<>();
     private final ScheduledExecutorService mExecutor = Executors.newSingleThreadScheduledExecutor();
     private ScheduledFuture<?> mPollFuture;
     private volatile List<Server> mConnected = new ArrayList<>();
@@ -288,16 +336,37 @@ public final class RemoteServerManager {
                     if (s != null && s.mHandle != null) sManagedSessionHandles.remove(s.mHandle);
                 }
             }
+
+            // Detect active CLI SSH/SFTP sessions in Termux and auto-save their formatted configuration!
+            Map<String, Set<Integer>> liveCliByServer = new HashMap<>();
+            Map<String, String> liveCliNotes = new HashMap<>();
+            boolean needsStabilityRecheck = detectAndRegisterActiveCliSsh(liveCliByServer, liveCliNotes);
+
+            mExternalSshPids.clear();
+            mExternalSshPids.putAll(liveCliByServer);
+            mExternalConnectionNotes.clear();
+            mExternalConnectionNotes.putAll(liveCliNotes);
+
             List<Server> connected = new ArrayList<>();
             for (Server server : getServers()) {
-                boolean alive = server.isSftp() ? isSftpAlive(server) : isFtpAlive(server);
-                if (alive) connected.add(server);
+                boolean managedAlive = server.isSftp() ? isSftpAlive(server) : isFtpAlive(server);
+                Set<Integer> cliPids = liveCliByServer.get(server.id);
+                boolean cliAlive = cliPids != null && !cliPids.isEmpty();
+                if (managedAlive || cliAlive) connected.add(server);
             }
 
             StringBuilder key = new StringBuilder();
-            for (Server s : connected) key.append(s.id).append(':').append(s.localPort).append(';');
+            for (Server s : connected) {
+                key.append(s.id).append(':').append(s.localPort);
+                String note = liveCliNotes.get(s.id);
+                if (note != null) key.append(':').append(note);
+                key.append(';');
+            }
             String newKey = key.toString();
             mConnected = connected;
+            if (needsStabilityRecheck) {
+                mMainHandler.postDelayed(this::refreshNow, CLI_STABILITY_MS + 150L);
+            }
             if (newKey.equals(mLastConnectedKey)) return;
             mLastConnectedKey = newKey;
 
@@ -308,6 +377,213 @@ public final class RemoteServerManager {
         } catch (Throwable t) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Polling failed", t);
         }
+    }
+
+    /**
+     * Scans running own-UID Termux processes in {@code /proc/<pid>/cmdline} to detect active
+     * CLI {@code ssh}, {@code sftp}, {@code autossh}, {@code sshpass}, or {@code mosh} connections,
+     * auto-saves their formatted configuration into Saved Servers (with any key path or password
+     * encrypted natively in {@link RemoteServerSecurityStore}), and maps live PIDs to server IDs.
+     */
+    private boolean detectAndRegisterActiveCliSsh(@NonNull Map<String, Set<Integer>> outPidsByServer,
+                                                  @NonNull Map<String, String> outNotesByServer) {
+        boolean needsRecheck = false;
+        try {
+            File procDir = new File("/proc");
+            File[] entries = procDir.listFiles();
+            if (entries == null || entries.length == 0) return false;
+
+            Set<Integer> managedPids = collectManagedRemotePids();
+            List<SshConfigEntry> sshConfigs = null;
+            Set<Integer> seenNow = new HashSet<>();
+            long now = System.currentTimeMillis();
+
+            for (File entry : entries) {
+                String name = entry.getName();
+                if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+                int pid;
+                try {
+                    pid = Integer.parseInt(name);
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (managedPids.contains(pid)) continue;
+
+                List<String> argv = readProcCmdline(entry);
+                if (argv == null || argv.isEmpty()) continue;
+                if (!looksLikeSshBinary(argv.get(0))) continue;
+
+                if (sshConfigs == null) {
+                    sshConfigs = discoverSshConfigHosts();
+                }
+                ParsedConnection parsed = parseSshArgv(argv, sshConfigs);
+                if (parsed == null || !isValidHost(parsed.host)) continue;
+
+                seenNow.add(pid);
+                Long firstSeen = mFirstSeenCliPids.get(pid);
+                if (firstSeen == null) {
+                    mFirstSeenCliPids.put(pid, now);
+                    needsRecheck = true;
+                    continue;
+                }
+                if (now - firstSeen < CLI_STABILITY_MS) {
+                    needsRecheck = true;
+                    continue;
+                }
+
+                DetectedCliSsh detected = new DetectedCliSsh(pid, parsed, parsed.preferSftpFiles);
+                Server saved = upsertDetectedCliServer(detected);
+                if (saved == null) continue;
+
+                Set<Integer> pids = outPidsByServer.get(saved.id);
+                if (pids == null) {
+                    pids = new LinkedHashSet<>();
+                    outPidsByServer.put(saved.id, pids);
+                }
+                pids.add(pid);
+                String modeLabel = detected.isSftp ? "CLI SFTP" : "CLI SSH";
+                outNotesByServer.put(saved.id, modeLabel + " \u00b7 PID " + pid);
+            }
+
+            // Prune exited PIDs from debounce map
+            for (Integer pid : new ArrayList<>(mFirstSeenCliPids.keySet())) {
+                if (!seenNow.contains(pid)) mFirstSeenCliPids.remove(pid);
+            }
+        } catch (Throwable t) {
+            Logger.logDebug(LOG_TAG, "CLI SSH process scan skipped: " + t.getMessage());
+        }
+        return needsRecheck;
+    }
+
+    @NonNull
+    private Set<Integer> collectManagedRemotePids() {
+        Set<Integer> pids = new HashSet<>();
+        File dir = getStateDir();
+        if (!dir.isDirectory()) return pids;
+        File[] files = dir.listFiles();
+        if (files == null) return pids;
+        for (File f : files) {
+            String n = f.getName();
+            if (n.endsWith(".pid") || n.endsWith(".ftp")) {
+                int pid = readPid(f);
+                if (pid > 0) pids.add(pid);
+            }
+        }
+        return pids;
+    }
+
+    @Nullable
+    private static List<String> readProcCmdline(@NonNull File pidDir) {
+        File cmdFile = new File(pidDir, "cmdline");
+        if (!cmdFile.isFile() || !cmdFile.canRead()) return null;
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(cmdFile)) {
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int read;
+            while (total < buf.length && (read = fis.read(buf, total, buf.length - total)) > 0) {
+                total += read;
+            }
+            if (total <= 0) return null;
+            List<String> args = new ArrayList<>();
+            int start = 0;
+            for (int i = 0; i < total; i++) {
+                if (buf[i] == 0) {
+                    if (i > start) {
+                        args.add(new String(buf, start, i - start, StandardCharsets.UTF_8));
+                    }
+                    start = i + 1;
+                }
+            }
+            if (start < total) {
+                args.add(new String(buf, start, total - start, StandardCharsets.UTF_8));
+            }
+            return args.isEmpty() ? null : args;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean looksLikeSshBinary(@Nullable String arg0) {
+        if (arg0 == null || arg0.isEmpty()) return false;
+        String base = arg0;
+        int slash = base.lastIndexOf('/');
+        if (slash >= 0) base = base.substring(slash + 1);
+        base = base.toLowerCase(Locale.ROOT);
+        return base.equals("ssh") || base.equals("sftp") || base.equals("autossh")
+            || base.equals("sshpass") || base.equals("mosh") || base.equals("mosh-client");
+    }
+
+    @Nullable
+    private synchronized Server upsertDetectedCliServer(@NonNull DetectedCliSsh detected) {
+        ParsedConnection p = detected.parsed;
+        String host = stripBrackets(sanitizeFieldInput(p.host));
+        int port = isValidPort(p.port) ? p.port : 22;
+        String user = sanitizeFieldInput(p.user);
+        if (!isValidHost(host) || !isValidOptionalUser(user)) return null;
+
+        List<Server> existingList = getServers();
+        Server match = null;
+        for (Server s : existingList) {
+            if (!s.isSftp()) continue;
+            if (s.host.equalsIgnoreCase(host) && s.port == port && s.user.equals(user)) {
+                match = s;
+                break;
+            }
+        }
+
+        boolean changed = false;
+        Server target;
+        if (match == null) {
+            target = newServer();
+            target.protocol = PROTOCOL_SFTP;
+            target.host = host;
+            target.port = port;
+            target.user = user;
+            target.name = (p.aliasName != null && !p.aliasName.isEmpty()) ? p.aliasName : "";
+            target.authMode = AUTH_AUTO;
+            target.jumpHost = (p.jumpHost != null && isValidJumpHost(p.jumpHost)) ? p.jumpHost : "";
+            target.extraOptions = (p.extraOptions != null && isValidExtraOptions(p.extraOptions)) ? p.extraOptions : "";
+            target.uiSpec = (p.uiSpec != null && isValidUiSpec(p.uiSpec)) ? p.uiSpec : "";
+            changed = true;
+        } else {
+            target = match;
+            if (target.name.isEmpty() && p.aliasName != null && !p.aliasName.isEmpty()) {
+                target.name = p.aliasName;
+                changed = true;
+            }
+            if (p.jumpHost != null && !p.jumpHost.isEmpty() && isValidJumpHost(p.jumpHost)
+                && !p.jumpHost.equals(target.jumpHost)) {
+                target.jumpHost = p.jumpHost;
+                changed = true;
+            }
+            if (p.extraOptions != null && !p.extraOptions.isEmpty() && isValidExtraOptions(p.extraOptions)
+                && !p.extraOptions.equals(target.extraOptions)) {
+                target.extraOptions = p.extraOptions;
+                changed = true;
+            }
+            if (target.uiSpec.isEmpty() && p.uiSpec != null && !p.uiSpec.isEmpty() && isValidUiSpec(p.uiSpec)) {
+                target.uiSpec = p.uiSpec;
+                changed = true;
+            }
+        }
+
+        Server saved = changed ? saveServer(target) : target;
+
+        // Securely save detected keyPath / sshpass password in encrypted RemoteServerSecurityStore
+        String detKey = (p.keyPath != null && !p.keyPath.isEmpty()) ? normalizeKeyPath(p.keyPath) : "";
+        String detPass = p.password != null ? p.password : "";
+        if (!detKey.isEmpty() || !detPass.isEmpty()) {
+            RemoteServerSecurityStore.ServerCredentials prev =
+                RemoteServerSecurityStore.loadCredentials(mContext, saved.id);
+            String nextKeyPath = (!detKey.isEmpty() && isValidKeyPath(detKey)) ? detKey : prev.keyPath;
+            String nextInline = (!detKey.isEmpty() && isValidKeyPath(detKey)) ? "" : prev.inlineKey;
+            String nextPass = !detPass.isEmpty() ? detPass : prev.password;
+            if (!nextPass.equals(prev.password) || !nextKeyPath.equals(prev.keyPath) || !nextInline.equals(prev.inlineKey)) {
+                RemoteServerSecurityStore.saveCredentials(mContext, saved.id,
+                    new RemoteServerSecurityStore.ServerCredentials(nextPass, nextKeyPath, nextInline));
+            }
+        }
+        return saved;
     }
 
     @NonNull
@@ -384,32 +660,42 @@ public final class RemoteServerManager {
         return false;
     }
 
-    /** Returns a brief connection status tag (e.g. "SFTP-only" or active key) from metadata if available. */
+    /** Returns a brief connection status tag (e.g. "CLI SSH · PID 1234", "SFTP-only", or active key). */
     @Nullable
     public static String getActiveConnectionNote(@NonNull Server server) {
-        File meta = getRemoteMetaFile(server);
-        if (!meta.isFile()) return null;
-        String mode = null;
-        String key = null;
-        try (BufferedReader reader = new BufferedReader(new FileReader(meta))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.startsWith("MODE=")) mode = line.substring(5).trim();
-                else if (line.startsWith("KEY=")) key = line.substring(4).trim();
-            }
-        } catch (Exception ignored) {}
         StringBuilder sb = new StringBuilder();
-        if ("direct-sftp".equals(mode)) sb.append("Direct SFTP");
-        else if ("direct-ssh".equals(mode)) sb.append("Direct SSH");
-        else if ("mux".equals(mode)) sb.append("Multiplexed");
-        if (key != null && !key.isEmpty()) {
-            String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
-            String shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
-            int maskLen = (key.contains(".srv_key_") || key.contains(".vault_srv_key_"))
-                ? 16
-                : Math.min(shortKey.length(), 28);
-            if (sb.length() > 0) sb.append(" \u00b7 ");
-            sb.append("Key: ").append(RemoteServerSecurityStore.maskAsterisks(maskLen));
+        RemoteServerManager inst = sInstance;
+        if (inst != null) {
+            String cliNote = inst.mExternalConnectionNotes.get(server.id);
+            if (cliNote != null && !cliNote.isEmpty()) {
+                sb.append(cliNote);
+            }
+        }
+        File meta = getRemoteMetaFile(server);
+        if (meta.isFile()) {
+            String mode = null;
+            String key = null;
+            try (BufferedReader reader = new BufferedReader(new FileReader(meta))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.startsWith("MODE=")) mode = line.substring(5).trim();
+                    else if (line.startsWith("KEY=")) key = line.substring(4).trim();
+                }
+            } catch (Exception ignored) {}
+            if (sb.length() == 0) {
+                if ("direct-sftp".equals(mode)) sb.append("Direct SFTP");
+                else if ("direct-ssh".equals(mode)) sb.append("Direct SSH");
+                else if ("mux".equals(mode)) sb.append("Multiplexed");
+            }
+            if (key != null && !key.isEmpty()) {
+                String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
+                String shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
+                int maskLen = (key.contains(".srv_key_") || key.contains(".vault_srv_key_"))
+                    ? 16
+                    : Math.min(shortKey.length(), 28);
+                if (sb.length() > 0) sb.append(" \u00b7 ");
+                sb.append("Key: ").append(RemoteServerSecurityStore.maskAsterisks(maskLen));
+            }
         }
         return sb.length() == 0 ? null : sb.toString();
     }
@@ -479,6 +765,7 @@ public final class RemoteServerManager {
         int port = 22;
         String user = "";
         String identity = "";
+        String jumpHost = "";
 
         try (BufferedReader reader = new BufferedReader(new FileReader(config))) {
             String raw;
@@ -494,19 +781,20 @@ public final class RemoteServerManager {
                 if (value.isEmpty()) continue;
 
                 if ("host".equals(keyword)) {
-                    flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity);
+                    flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity, jumpHost);
                     currentAliases.clear();
                     hostName = null;
                     port = 22;
                     user = "";
                     identity = "";
+                    jumpHost = "";
                     for (String token : value.split("\\s+")) {
                         if (!token.isEmpty() && !token.contains("*") && !token.contains("?") && !token.startsWith("!")) {
                             currentAliases.add(token);
                         }
                     }
                 } else if ("match".equals(keyword)) {
-                    flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity);
+                    flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity, jumpHost);
                     currentAliases.clear();
                 } else if (!currentAliases.isEmpty()) {
                     switch (keyword) {
@@ -525,12 +813,15 @@ public final class RemoteServerManager {
                         case "identityfile":
                             if (identity.isEmpty()) identity = normalizeKeyPath(value);
                             break;
+                        case "proxyjump":
+                            if (jumpHost.isEmpty() && isValidJumpHost(value)) jumpHost = value;
+                            break;
                         default:
                             break;
                     }
                 }
             }
-            flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity);
+            flushSshConfigEntries(entries, currentAliases, hostName, port, user, identity, jumpHost);
         } catch (Exception e) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Failed to read ~/.ssh/config", e);
         }
@@ -540,11 +831,12 @@ public final class RemoteServerManager {
     private static void flushSshConfigEntries(@NonNull List<SshConfigEntry> out,
                                               @NonNull List<String> aliases,
                                               @Nullable String hostName, int port,
-                                              @NonNull String user, @NonNull String keyPath) {
+                                              @NonNull String user, @NonNull String keyPath,
+                                              @NonNull String jumpHost) {
         for (String alias : aliases) {
             String resolvedHost = hostName != null && !hostName.isEmpty() ? hostName : alias;
             if (isValidHost(resolvedHost)) {
-                out.add(new SshConfigEntry(alias, resolvedHost, port, user, keyPath));
+                out.add(new SshConfigEntry(alias, resolvedHost, port, user, keyPath, jumpHost));
             }
         }
     }
@@ -560,14 +852,16 @@ public final class RemoteServerManager {
 
 
     /* ---------------------------------------------------------------------------------------- */
-    /* Smart parser for ssh / sftp commands, URIs and user@host:port targets                    */
+    /* Universal parser for ssh / sftp / sshpass / autossh / mosh commands, argv, and URIs      */
     /* ---------------------------------------------------------------------------------------- */
 
     /**
-     * Parses any OpenSSH / SFTP / FTP command or endpoint pasted into the Host field, such as:
+     * Parses any OpenSSH / SFTP / FTP / sshpass / autossh / mosh command or endpoint pasted into the
+     * Host field, such as:
      * <ul>
      *   <li>{@code sftp -i ~/.ssh/id_ed25519 -o Port=22022 jeethnx@192.168.0.15}</li>
-     *   <li>{@code ssh -p 22022 -i ~/.ssh/id_ed25519 -L 8080:127.0.0.1:8080 jeethnx@192.168.0.15}</li>
+     *   <li>{@code ssh -p 22022 -i ~/.ssh/id_ed25519 -J jump@bastion -L 8080:127.0.0.1:8080 jeethnx@192.168.0.15}</li>
+     *   <li>{@code sshpass -p mypass ssh -p 2222 user@host}</li>
      *   <li>{@code sftp://jeethnx@192.168.0.15:22022} / {@code ftp://user@192.168.0.15:21}</li>
      *   <li>{@code jeethnx@192.168.0.15:22022} / {@code 192.168.0.15:22022}</li>
      * </ul>
@@ -593,73 +887,28 @@ public final class RemoteServerManager {
                         String u = uri.getUserInfo();
                         int colon = u.indexOf(':');
                         parsed.user = colon >= 0 ? u.substring(0, colon) : u;
+                        if (colon >= 0 && colon + 1 < u.length()) {
+                            parsed.password = u.substring(colon + 1);
+                        }
                     }
                     return parsed.host != null ? parsed : null;
                 }
             } catch (Exception ignored) {}
         }
 
-        // 2. Full shell command: starts with ssh / sftp / lftp / ftp OR contains flags like -p / -P / -i / -o / -l
+        // 2. Full shell command: starts with ssh / sftp / sshpass / autossh / mosh / lftp / ftp OR multiple tokens
         List<String> tokens = tokenizeShellArgs(input);
         if (tokens.isEmpty()) return null;
 
-        String first = tokens.get(0).toLowerCase(Locale.ROOT);
-        boolean isCommand = first.equals("ssh") || first.equals("sftp") || first.equals("ftp") || first.equals("lftp")
-            || first.endsWith("/ssh") || first.endsWith("/sftp") || tokens.size() > 1;
+        String firstBase = basenameLower(tokens.get(0));
+        boolean isCommand = firstBase.equals("ssh") || firstBase.equals("sftp")
+            || firstBase.equals("sshpass") || firstBase.equals("autossh")
+            || firstBase.equals("mosh") || firstBase.equals("mosh-client")
+            || firstBase.equals("ftp") || firstBase.equals("lftp")
+            || tokens.size() > 1;
 
         if (isCommand) {
-            ParsedConnection parsed = new ParsedConnection();
-            int idx = 0;
-            if (first.equals("sftp") || first.endsWith("/sftp")) {
-                parsed.protocol = PROTOCOL_SFTP;
-                parsed.preferSftpFiles = true;
-                idx = 1;
-            } else if (first.equals("ssh") || first.endsWith("/ssh")) {
-                parsed.protocol = PROTOCOL_SFTP;
-                parsed.preferSftpFiles = false;
-                idx = 1;
-            } else if (first.equals("ftp") || first.equals("lftp")) {
-                parsed.protocol = PROTOCOL_FTP;
-                idx = 1;
-            }
-
-            String targetToken = null;
-            for (int i = idx; i < tokens.size(); i++) {
-                String tok = tokens.get(i);
-                if ((tok.equals("-p") || tok.equals("-P")) && i + 1 < tokens.size()) {
-                    parsed.port = parsePortSafe(tokens.get(++i), parsed.port);
-                } else if ((tok.startsWith("-p") || tok.startsWith("-P")) && tok.length() > 2 && tok.substring(2).matches("\\d+")) {
-                    parsed.port = parsePortSafe(tok.substring(2), parsed.port);
-                } else if (tok.equals("-i") && i + 1 < tokens.size()) {
-                    parsed.keyPath = normalizeKeyPath(tokens.get(++i));
-                } else if (tok.startsWith("-i=") && tok.length() > 3) {
-                    parsed.keyPath = normalizeKeyPath(tok.substring(3));
-                } else if (tok.startsWith("-i") && tok.length() > 2) {
-                    parsed.keyPath = normalizeKeyPath(tok.substring(2));
-                } else if (tok.equals("-l") && i + 1 < tokens.size()) {
-                    parsed.user = tokens.get(++i);
-                } else if (tok.equals("-o") && i + 1 < tokens.size()) {
-                    applySshOption(parsed, tokens.get(++i));
-                } else if (tok.startsWith("-o") && tok.length() > 2) {
-                    applySshOption(parsed, tok.substring(2));
-                } else if (tok.equals("-L") && i + 1 < tokens.size()) {
-                    applyLocalForward(parsed, tokens.get(++i));
-                } else if (tok.equals("-b") || tok.equals("-F") || tok.equals("-J") || tok.equals("-S")
-                    || tok.equals("-c") || tok.equals("-m") || tok.equals("-W") || tok.equals("-R")
-                    || tok.equals("-D") || tok.equals("-B") || tok.equals("-s")) {
-                    i++; // skip option argument
-                } else if (!tok.startsWith("-") && targetToken == null) {
-                    targetToken = tok;
-                }
-            }
-
-            if (targetToken != null) {
-                parseUserHostPort(targetToken, parsed);
-            }
-            if (parsed.host != null || parsed.user != null || parsed.port > 0 || parsed.keyPath != null) {
-                return parsed;
-            }
-            return null;
+            return parseSshArgv(tokens, null);
         }
 
         // 3. Single token with user@host, user@host:port, [ipv6]:port, or host:port
@@ -671,26 +920,262 @@ public final class RemoteServerManager {
         return null;
     }
 
-    private static void applySshOption(@NonNull ParsedConnection parsed, @NonNull String opt) {
+    /**
+     * Parses a tokenized SSH / SFTP / sshpass / autossh / mosh command line (or {@code /proc/<pid>/cmdline})
+     * into a structured {@link ParsedConnection}, optionally resolving {@code ~/.ssh/config} aliases.
+     * Returns {@code null} for non-interactive helper invocations ({@code ssh -G}, {@code ssh -O}, {@code ssh -V},
+     * or managed {@code ~/.termux/remote/c_*} control sockets).
+     */
+    @Nullable
+    public static ParsedConnection parseSshArgv(@NonNull List<String> rawTokens,
+                                                @Nullable List<SshConfigEntry> sshConfigs) {
+        if (rawTokens.isEmpty()) return null;
+        ParsedConnection parsed = new ParsedConnection();
+        int idx = 0;
+
+        String firstBase = basenameLower(rawTokens.get(0));
+        // Unwrap sshpass wrapper (e.g. sshpass -p secret ssh -p 2222 user@host)
+        if ("sshpass".equals(firstBase)) {
+            idx = 1;
+            while (idx < rawTokens.size()) {
+                String t = rawTokens.get(idx);
+                if (t.equals("-p") && idx + 1 < rawTokens.size()) {
+                    parsed.password = rawTokens.get(idx + 1);
+                    idx += 2;
+                } else if (t.startsWith("-p") && t.length() > 2) {
+                    parsed.password = t.substring(2);
+                    idx++;
+                } else if ((t.equals("-f") || t.equals("-d") || t.equals("-P")) && idx + 1 < rawTokens.size()) {
+                    idx += 2;
+                } else if (t.startsWith("-")) {
+                    idx++;
+                } else {
+                    break;
+                }
+            }
+            if (idx >= rawTokens.size()) return null;
+            firstBase = basenameLower(rawTokens.get(idx));
+        }
+
+        // Unwrap autossh wrapper (e.g. autossh -M 0 -p 2222 user@host)
+        if ("autossh".equals(firstBase)) {
+            parsed.protocol = PROTOCOL_SFTP;
+            idx++;
+            if (idx < rawTokens.size() && rawTokens.get(idx).equals("-M") && idx + 1 < rawTokens.size()) {
+                idx += 2;
+            }
+        } else if ("sftp".equals(firstBase)) {
+            parsed.protocol = PROTOCOL_SFTP;
+            parsed.preferSftpFiles = true;
+            idx++;
+        } else if ("ssh".equals(firstBase)) {
+            parsed.protocol = PROTOCOL_SFTP;
+            parsed.preferSftpFiles = false;
+            idx++;
+        } else if ("mosh".equals(firstBase)) {
+            parsed.protocol = PROTOCOL_SFTP;
+            idx++;
+        } else if ("mosh-client".equals(firstBase)) {
+            // mosh-client connects directly via UDP without SSH flags; ignore if no target
+            return null;
+        } else if ("ftp".equals(firstBase) || "lftp".equals(firstBase)) {
+            parsed.protocol = PROTOCOL_FTP;
+            idx++;
+        }
+
+        List<String> extraOpts = new ArrayList<>();
+        String targetToken = null;
+        boolean afterDoubleDash = false;
+
+        for (int i = idx; i < rawTokens.size(); i++) {
+            String tok = rawTokens.get(i);
+            if (tok.isEmpty()) continue;
+
+            if (!afterDoubleDash && tok.equals("--")) {
+                afterDoubleDash = true;
+                continue;
+            }
+
+            if (!afterDoubleDash && tok.startsWith("-") && tok.length() > 1 && targetToken == null) {
+                // Skip non-session OpenSSH helper queries and internal ProxyJump (-W) stdio forwarders
+                if (tok.equals("-G") || tok.equals("-V") || tok.equals("-?") || tok.equals("-h")
+                    || tok.equals("--help") || tok.equals("--version") || tok.equals("-Q")
+                    || tok.equals("-O") || tok.startsWith("-W")) {
+                    return null;
+                }
+
+                // mosh --ssh="ssh -p 2222 -i ~/.ssh/key"
+                if (tok.startsWith("--ssh=")) {
+                    ParsedConnection inner = parseCommandOrTarget(stripQuotes(tok.substring(6)));
+                    if (inner != null) {
+                        if (inner.port > 0) parsed.port = inner.port;
+                        if (inner.keyPath != null) parsed.keyPath = inner.keyPath;
+                        if (inner.user != null) parsed.user = inner.user;
+                        if (inner.jumpHost != null) parsed.jumpHost = inner.jumpHost;
+                    }
+                    continue;
+                }
+                if (tok.startsWith("--")) {
+                    if ((tok.equals("--ssh") || tok.equals("--port")) && i + 1 < rawTokens.size()) i++;
+                    continue;
+                }
+
+                // Exact single-letter options taking a separate or attached argument
+                if ((tok.equals("-p") || tok.equals("-P")) && i + 1 < rawTokens.size()) {
+                    parsed.port = parsePortSafe(rawTokens.get(++i), parsed.port);
+                } else if ((tok.startsWith("-p") || tok.startsWith("-P")) && tok.length() > 2 && tok.substring(2).matches("\\d+")) {
+                    parsed.port = parsePortSafe(tok.substring(2), parsed.port);
+                } else if (tok.equals("-i") && i + 1 < rawTokens.size()) {
+                    parsed.keyPath = normalizeKeyPath(rawTokens.get(++i));
+                } else if (tok.startsWith("-i=") && tok.length() > 3) {
+                    parsed.keyPath = normalizeKeyPath(tok.substring(3));
+                } else if (tok.startsWith("-i") && tok.length() > 2) {
+                    parsed.keyPath = normalizeKeyPath(tok.substring(2));
+                } else if (tok.equals("-l") && i + 1 < rawTokens.size()) {
+                    parsed.user = rawTokens.get(++i);
+                } else if (tok.startsWith("-l") && tok.length() > 2) {
+                    parsed.user = tok.substring(2);
+                } else if (tok.equals("-J") && i + 1 < rawTokens.size()) {
+                    parsed.jumpHost = sanitizeFieldInput(rawTokens.get(++i));
+                } else if (tok.startsWith("-J") && tok.length() > 2) {
+                    parsed.jumpHost = sanitizeFieldInput(tok.substring(2));
+                } else if (tok.equals("-o") && i + 1 < rawTokens.size()) {
+                    String optVal = rawTokens.get(++i);
+                    if (!applySshOption(parsed, optVal)) {
+                        String low = optVal.toLowerCase(Locale.ROOT);
+                        if (!low.startsWith("controlpath=") && !low.startsWith("controlmaster=")
+                            && !low.startsWith("batchmode=") && !low.startsWith("identitiesonly=")
+                            && !low.startsWith("stricthostkeychecking=") && !low.startsWith("connecttimeout=")
+                            && !low.startsWith("serveralive")) {
+                            extraOpts.add("-o");
+                            extraOpts.add(optVal);
+                        }
+                    }
+                } else if (tok.startsWith("-o") && tok.length() > 2) {
+                    String optVal = tok.substring(2);
+                    if (!applySshOption(parsed, optVal)) {
+                        String low = optVal.toLowerCase(Locale.ROOT);
+                        if (!low.startsWith("controlpath=") && !low.startsWith("controlmaster=")
+                            && !low.startsWith("batchmode=")) {
+                            extraOpts.add("-o");
+                            extraOpts.add(optVal);
+                        }
+                    }
+                } else if (tok.equals("-L") && i + 1 < rawTokens.size()) {
+                    String fwd = rawTokens.get(++i);
+                    applyLocalForward(parsed, fwd);
+                } else if (tok.startsWith("-L") && tok.length() > 2) {
+                    applyLocalForward(parsed, tok.substring(2));
+                } else if (tok.equals("-S") && i + 1 < rawTokens.size()) {
+                    String ctlPath = rawTokens.get(++i);
+                    if (ctlPath.contains("/.termux/remote/c_")) {
+                        return null; // Already managed by RemoteServerManager
+                    }
+                } else if (tok.startsWith("-S") && tok.length() > 2) {
+                    if (tok.contains("/.termux/remote/c_")) return null;
+                } else if ((tok.equals("-D") || tok.equals("-R")) && i + 1 < rawTokens.size()) {
+                    extraOpts.add(tok);
+                    extraOpts.add(rawTokens.get(++i));
+                } else if ((tok.startsWith("-D") || tok.startsWith("-R")) && tok.length() > 2) {
+                    extraOpts.add(tok);
+                } else if (tok.equals("-4") || tok.equals("-6") || tok.equals("-A") || tok.equals("-C")
+                    || tok.equals("-X") || tok.equals("-Y")) {
+                    extraOpts.add(tok);
+                } else if (tok.equals("-B") || tok.equals("-b") || tok.equals("-c") || tok.equals("-E")
+                    || tok.equals("-e") || tok.equals("-F") || tok.equals("-I") || tok.equals("-m")
+                    || tok.equals("-w") || (parsed.preferSftpFiles && tok.equals("-s"))) {
+                    if (i + 1 < rawTokens.size()) i++; // consume flag's argument so it's never mistaken for host
+                } else {
+                    // Bundled short flags (e.g. -fN, -4At, -vC, -p2222 already handled)
+                    if (tok.indexOf('G') > 0 || tok.indexOf('V') > 0 || tok.indexOf('O') > 0) {
+                        return null;
+                    }
+                    if (tok.indexOf('4') > 0) extraOpts.add("-4");
+                    if (tok.indexOf('6') > 0) extraOpts.add("-6");
+                    if (tok.indexOf('A') > 0) extraOpts.add("-A");
+                    if (tok.indexOf('C') > 0) extraOpts.add("-C");
+                    if (tok.indexOf('X') > 0) extraOpts.add("-X");
+                    if (tok.indexOf('Y') > 0) extraOpts.add("-Y");
+                }
+            } else if (targetToken == null) {
+                targetToken = tok;
+            }
+        }
+
+        if (targetToken != null) {
+            parseUserHostPort(targetToken, parsed);
+        }
+
+        // Resolve ~/.ssh/config alias if present
+        if (parsed.host != null && sshConfigs != null && !sshConfigs.isEmpty()) {
+            for (SshConfigEntry cfg : sshConfigs) {
+                if (cfg.alias.equalsIgnoreCase(parsed.host)) {
+                    parsed.aliasName = cfg.alias;
+                    parsed.host = cfg.host;
+                    if (parsed.port <= 0) parsed.port = cfg.port;
+                    if ((parsed.user == null || parsed.user.isEmpty()) && !cfg.user.isEmpty()) {
+                        parsed.user = cfg.user;
+                    }
+                    if ((parsed.keyPath == null || parsed.keyPath.isEmpty()) && !cfg.keyPath.isEmpty()) {
+                        parsed.keyPath = cfg.keyPath;
+                    }
+                    if ((parsed.jumpHost == null || parsed.jumpHost.isEmpty()) && !cfg.jumpHost.isEmpty()) {
+                        parsed.jumpHost = cfg.jumpHost;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!extraOpts.isEmpty()) {
+            StringBuilder eo = new StringBuilder();
+            for (String item : extraOpts) {
+                if (eo.length() > 0) eo.append(' ');
+                eo.append(item);
+            }
+            String formatted = eo.toString().trim();
+            if (isValidExtraOptions(formatted)) {
+                parsed.extraOptions = formatted;
+            }
+        }
+
+        if (parsed.host != null || parsed.user != null || parsed.port > 0 || parsed.keyPath != null) {
+            return parsed;
+        }
+        return null;
+    }
+
+    @NonNull
+    private static String basenameLower(@NonNull String path) {
+        int slash = path.lastIndexOf('/');
+        String base = slash >= 0 ? path.substring(slash + 1) : path;
+        return base.toLowerCase(Locale.ROOT);
+    }
+
+    /** Returns {@code true} if the option was consumed into a first-class field. */
+    private static boolean applySshOption(@NonNull ParsedConnection parsed, @NonNull String opt) {
         int eq = opt.indexOf('=');
-        if (eq <= 0) return;
+        if (eq <= 0) return false;
         String k = opt.substring(0, eq).trim().toLowerCase(Locale.ROOT);
         String v = stripQuotes(opt.substring(eq + 1).trim());
         switch (k) {
             case "port":
                 parsed.port = parsePortSafe(v, parsed.port);
-                break;
+                return true;
             case "user":
                 if (!v.isEmpty()) parsed.user = v;
-                break;
+                return true;
             case "identityfile":
                 if (!v.isEmpty()) parsed.keyPath = normalizeKeyPath(v);
-                break;
+                return true;
             case "hostname":
                 if (!v.isEmpty()) parsed.host = stripBrackets(v);
-                break;
+                return true;
+            case "proxyjump":
+                if (!v.isEmpty()) parsed.jumpHost = v;
+                return true;
             default:
-                break;
+                return false;
         }
     }
 
@@ -901,6 +1386,11 @@ public final class RemoteServerManager {
                     migratedPlaintextKey = true;
                 }
                 s.keyPath = ""; // Never keep plaintext saved key path in profile JSON
+                s.authMode = normalizeAuthMode(o.optString("authMode", AUTH_AUTO));
+                String rawJump = sanitizeFieldInput(o.optString("jumpHost", ""));
+                s.jumpHost = isValidJumpHost(rawJump) ? rawJump : "";
+                String rawExtra = sanitizeFieldInput(o.optString("extraOptions", ""));
+                s.extraOptions = isValidExtraOptions(rawExtra) ? rawExtra : "";
                 s.uiSpec = o.optString("ui", "");
                 s.localPort = o.optInt("localPort", 0);
                 boolean userOk = s.isSftp() ? isValidOptionalUser(s.user) : isValidUser(s.user);
@@ -1030,6 +1520,9 @@ public final class RemoteServerManager {
         c.port = s.port;
         c.user = s.user;
         c.keyPath = "";
+        c.authMode = s.getEffectiveAuthMode();
+        c.jumpHost = s.jumpHost == null ? "" : s.jumpHost;
+        c.extraOptions = s.extraOptions == null ? "" : s.extraOptions;
         c.uiSpec = s.uiSpec;
         c.localPort = s.localPort;
         return c;
@@ -1047,6 +1540,9 @@ public final class RemoteServerManager {
                 o.put("port", s.port);
                 o.put("user", s.user);
                 // Key path and password are never stored in plaintext preferences
+                o.put("authMode", s.getEffectiveAuthMode());
+                if (s.jumpHost != null && !s.jumpHost.isEmpty()) o.put("jumpHost", s.jumpHost);
+                if (s.extraOptions != null && !s.extraOptions.isEmpty()) o.put("extraOptions", s.extraOptions);
                 o.put("ui", s.uiSpec);
                 o.put("localPort", s.localPort);
                 array.put(o);
@@ -1092,6 +1588,44 @@ public final class RemoteServerManager {
             char c = path.charAt(i);
             if (c < 0x20 || c == 0x7F || Character.getType(c) == Character.FORMAT) return false;
             if (c == ';' || c == '|' || c == '&' || c == '`' || c == '<' || c == '>') return false;
+        }
+        return true;
+    }
+
+    @NonNull
+    public static String normalizeAuthMode(@Nullable String mode) {
+        if (mode == null) return AUTH_AUTO;
+        String m = mode.trim().toLowerCase(Locale.ROOT);
+        if (AUTH_KEY.equals(m) || AUTH_PASSWORD.equals(m) || AUTH_INTERACTIVE.equals(m)) {
+            return m;
+        }
+        return AUTH_AUTO;
+    }
+
+    /** Validates an OpenSSH {@code -J} / {@code ProxyJump} target list (e.g. {@code user@bastion:2222,hop2}). */
+    public static boolean isValidJumpHost(@Nullable String jump) {
+        if (jump == null || jump.trim().isEmpty()) return true;
+        String s = jump.trim();
+        if (s.length() > 256 || s.startsWith("-")) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x21 || c == 0x7F || Character.getType(c) == Character.FORMAT) return false;
+            if (c == ';' || c == '|' || c == '&' || c == '`' || c == '<' || c == '>'
+                || c == '$' || c == '(' || c == ')' || c == '\'' || c == '"') return false;
+        }
+        return s.matches("[A-Za-z0-9._:@,\\[\\]-]+");
+    }
+
+    /** Validates optional extra SSH flags (blocks shell metacharacters so values stay safe in POSIX sh). */
+    public static boolean isValidExtraOptions(@Nullable String opts) {
+        if (opts == null || opts.trim().isEmpty()) return true;
+        String s = opts.trim();
+        if (s.length() > 512) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F || Character.getType(c) == Character.FORMAT) return false;
+            if (c == ';' || c == '|' || c == '&' || c == '`' || c == '<' || c == '>'
+                || c == '$' || c == '(' || c == ')') return false;
         }
         return true;
     }
@@ -1167,10 +1701,14 @@ public final class RemoteServerManager {
     private boolean connectInternal(@NonNull TermuxActivity activity, @NonNull Server server,
                                     @Nullable String password, boolean preferSftpFiles) {
         server.host = stripBrackets(server.host == null ? "" : server.host.trim());
+        server.authMode = server.getEffectiveAuthMode();
+        server.jumpHost = sanitizeFieldInput(server.jumpHost);
+        server.extraOptions = sanitizeFieldInput(server.extraOptions);
         boolean userValid = server.isSftp() ? isValidOptionalUser(server.user) : isValidUser(server.user);
 
         if (!isValidHost(server.host) || !userValid || !isValidPort(server.port)
-            || !isValidUiSpec(server.uiSpec)) {
+            || !isValidUiSpec(server.uiSpec)
+            || (server.isSftp() && (!isValidJumpHost(server.jumpHost) || !isValidExtraOptions(server.extraOptions)))) {
             Toast.makeText(activity, "Invalid server details", Toast.LENGTH_LONG).show();
             return false;
         }
@@ -1249,11 +1787,22 @@ public final class RemoteServerManager {
     public void disconnect(@NonNull Server server) {
         mPasswords.remove(server.id);
         final TerminalSession active = mActiveSessions.remove(server.id);
+        final Set<Integer> externalPids = mExternalSshPids.remove(server.id);
+        mExternalConnectionNotes.remove(server.id);
         mExecutor.execute(() -> {
             if (server.isSftp()) {
                 exitMuxMaster(server, getControlSocket(server));
                 exitMuxMaster(server, getLegacyControlSocket(server));
                 terminateTrackedPid(getRemotePidFile(server), active);
+                if (externalPids != null) {
+                    for (Integer pid : externalPids) {
+                        if (pid != null && pid > 0) {
+                            try {
+                                android.os.Process.sendSignal(pid, 15);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
                 //noinspection ResultOfMethodCallIgnored
                 getRemoteMetaFile(server).delete();
             } else {
@@ -1374,9 +1923,15 @@ public final class RemoteServerManager {
         }
         String[] args = buildScriptArgs(script, action, server, resolvedKeyArg);
 
+        Map<String, String> env = new HashMap<>();
         if (password != null && !password.isEmpty()) {
-            Map<String, String> env = new HashMap<>();
             env.put("STUDIO_REMOTE_PASS", password);
+        }
+        if (server.isSftp() && server.extraOptions != null && !server.extraOptions.trim().isEmpty()
+            && isValidExtraOptions(server.extraOptions)) {
+            env.put("STUDIO_REMOTE_EXTRA_OPTS", server.extraOptions.trim());
+        }
+        if (!env.isEmpty()) {
             StudioSessionEnvironment.queueNextSessionEnvironment(env);
         }
 
@@ -1532,6 +2087,9 @@ public final class RemoteServerManager {
         String lportArg = String.valueOf(tunnel ? s.localPort : 0);
         String uiHostArg = tunnel ? ui.host : "-";
         String uiPortArg = String.valueOf(tunnel ? ui.port : (ftpUi ? ui.port : 0));
+        String authModeArg = s.isSftp() ? s.getEffectiveAuthMode() : AUTH_AUTO;
+        String jumpArg = (s.isSftp() && s.jumpHost != null && !s.jumpHost.trim().isEmpty())
+            ? s.jumpHost.trim() : "-";
 
         return new String[]{
             script.getAbsolutePath(),
@@ -1543,7 +2101,9 @@ public final class RemoteServerManager {
             keyArg,
             lportArg,
             uiHostArg,
-            uiPortArg
+            uiPortArg,
+            authModeArg,
+            jumpArg
         };
     }
 

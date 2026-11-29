@@ -12,6 +12,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class StudioByteMixerAndUsbTest {
@@ -426,5 +427,104 @@ public class StudioByteMixerAndUsbTest {
         String dump = StudioNfcHardwareEngine.formatMemoryPagesDump(mem, 4);
         assertTrue(dump.contains("P000: 04 11 22 33  | ..\"3"));
         assertTrue(dump.contains("P001: 54 45 53 54  | TEST"));
+    }
+
+    @Test
+    public void universalSshCommandAndCliArgvParserHandlesAllFormatsAndFiltersHelpers() {
+        // 1. Full OpenSSH command with port, key, jump host, local forward, and extra flags
+        RemoteServerManager.ParsedConnection full = RemoteServerManager.parseCommandOrTarget(
+            "ssh -p 22022 -i ~/.ssh/id_ed25519 -J jump@bastion:2222 -L 8080:127.0.0.1:7860 -4 -A -D 1080 user@192.168.0.15");
+        assertNotNull(full);
+        assertEquals(RemoteServerManager.PROTOCOL_SFTP, full.protocol);
+        assertFalse(full.preferSftpFiles);
+        assertEquals("192.168.0.15", full.host);
+        assertEquals(22022, full.port);
+        assertEquals("user", full.user);
+        assertEquals("~/.ssh/id_ed25519", full.keyPath);
+        assertEquals("jump@bastion:2222", full.jumpHost);
+        assertEquals("127.0.0.1:7860", full.uiSpec);
+        assertEquals("-4 -A -D 1080", full.extraOptions);
+
+        // 2. sshpass wrapper + attached -p port
+        RemoteServerManager.ParsedConnection passCmd = RemoteServerManager.parseCommandOrTarget(
+            "sshpass -p MySecret99 ssh -p2222 root@10.0.0.5");
+        assertNotNull(passCmd);
+        assertEquals("MySecret99", passCmd.password);
+        assertEquals("10.0.0.5", passCmd.host);
+        assertEquals(2222, passCmd.port);
+        assertEquals("root", passCmd.user);
+
+        // 3. autossh + -o Port / ProxyJump
+        RemoteServerManager.ParsedConnection autoCmd = RemoteServerManager.parseCommandOrTarget(
+            "autossh -M 0 -o Port=22022 -o ProxyJump=hop@gw dev@srv.local");
+        assertNotNull(autoCmd);
+        assertEquals("srv.local", autoCmd.host);
+        assertEquals(22022, autoCmd.port);
+        assertEquals("dev", autoCmd.user);
+        assertEquals("hop@gw", autoCmd.jumpHost);
+
+        // 4. mosh --ssh="..."
+        RemoteServerManager.ParsedConnection moshCmd = RemoteServerManager.parseCommandOrTarget(
+            "mosh --ssh=\"ssh -p 2222 -i ~/.ssh/mosh_key\" dev@10.0.0.9");
+        assertNotNull(moshCmd);
+        assertEquals("10.0.0.9", moshCmd.host);
+        assertEquals(2222, moshCmd.port);
+        assertEquals("dev", moshCmd.user);
+        assertEquals("~/.ssh/mosh_key", moshCmd.keyPath);
+
+        // 5. SFTP with -P port (must NEVER mistake 22022 for host!)
+        RemoteServerManager.ParsedConnection sftpCmd = RemoteServerManager.parseCommandOrTarget(
+            "sftp -P 22022 -i ~/.ssh/id_rsa jeethnx@192.168.0.15");
+        assertNotNull(sftpCmd);
+        assertTrue(sftpCmd.preferSftpFiles);
+        assertEquals("192.168.0.15", sftpCmd.host);
+        assertEquals(22022, sftpCmd.port);
+        assertEquals("jeethnx", sftpCmd.user);
+        assertEquals("~/.ssh/id_rsa", sftpCmd.keyPath);
+
+        // 6. ~/.ssh/config alias resolution via parseSshArgv
+        java.util.List<RemoteServerManager.SshConfigEntry> cfgs = java.util.Collections.singletonList(
+            new RemoteServerManager.SshConfigEntry(
+                "prod-box", "203.0.113.10", 2200, "ops", "~/.ssh/prod_ed25519", "bastion@198.51.100.1"));
+        RemoteServerManager.ParsedConnection aliased = RemoteServerManager.parseSshArgv(
+            java.util.Arrays.asList("/data/data/com.termux/files/usr/bin/ssh", "prod-box"), cfgs);
+        assertNotNull(aliased);
+        assertEquals("prod-box", aliased.aliasName);
+        assertEquals("203.0.113.10", aliased.host);
+        assertEquals(2200, aliased.port);
+        assertEquals("ops", aliased.user);
+        assertEquals("~/.ssh/prod_ed25519", aliased.keyPath);
+        assertEquals("bastion@198.51.100.1", aliased.jumpHost);
+
+        // 7. Non-session helper queries, ProxyJump -W stdio children, and managed control sockets MUST return null
+        assertNull(RemoteServerManager.parseSshArgv(java.util.Arrays.asList("ssh", "-G", "prod-box"), cfgs));
+        assertNull(RemoteServerManager.parseSshArgv(java.util.Arrays.asList("ssh", "-V"), cfgs));
+        assertNull(RemoteServerManager.parseSshArgv(java.util.Arrays.asList("ssh", "-O", "check", "host"), cfgs));
+        assertNull(RemoteServerManager.parseSshArgv(
+            java.util.Arrays.asList("ssh", "-l", "hop", "-W", "[192.0.2.1]:22022", "192.0.2.2"), cfgs));
+        assertNull(RemoteServerManager.parseSshArgv(
+            java.util.Arrays.asList("ssh", "-S", "/data/data/com.termux/files/home/.termux/remote/c_abc1", "u@h"), cfgs));
+    }
+
+    @Test
+    public void universalSshValidationBlocksShellInjectionAndNormalizesAuthModes() {
+        assertEquals(RemoteServerManager.AUTH_AUTO, RemoteServerManager.normalizeAuthMode(null));
+        assertEquals(RemoteServerManager.AUTH_AUTO, RemoteServerManager.normalizeAuthMode("unknown"));
+        assertEquals(RemoteServerManager.AUTH_KEY, RemoteServerManager.normalizeAuthMode("KEY"));
+        assertEquals(RemoteServerManager.AUTH_PASSWORD, RemoteServerManager.normalizeAuthMode("password"));
+        assertEquals(RemoteServerManager.AUTH_INTERACTIVE, RemoteServerManager.normalizeAuthMode("interactive"));
+
+        assertTrue(RemoteServerManager.isValidJumpHost(""));
+        assertTrue(RemoteServerManager.isValidJumpHost("bastion.example.com"));
+        assertTrue(RemoteServerManager.isValidJumpHost("user@bastion:2222,hop2@10.0.0.1"));
+        assertFalse(RemoteServerManager.isValidJumpHost("bastion;rm -rf /"));
+        assertFalse(RemoteServerManager.isValidJumpHost("-oProxyCommand=bad"));
+
+        assertTrue(RemoteServerManager.isValidExtraOptions(""));
+        assertTrue(RemoteServerManager.isValidExtraOptions("-4 -A -C -D 1080"));
+        assertTrue(RemoteServerManager.isValidExtraOptions("-o ForwardAgent=yes -o ServerAliveInterval=30"));
+        assertFalse(RemoteServerManager.isValidExtraOptions("-4; id"));
+        assertFalse(RemoteServerManager.isValidExtraOptions("-o ProxyCommand=$(whoami)"));
+        assertFalse(RemoteServerManager.isValidExtraOptions("-4 | cat /etc/passwd"));
     }
 }

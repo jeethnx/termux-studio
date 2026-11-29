@@ -1,11 +1,20 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Termux Studio: Silent Universal OpenSSH / SFTP / FTP server connector (POSIX sh).
-# Usage: sh studio-remote-connect.sh <action> <id> <host> <port> <user|-> <key|-> <localPort|0> <uiHost|-> <uiPort|0>
+# Termux Studio: Universal Multi-Strategy OpenSSH / SFTP / FTP server connector (POSIX sh).
+# Usage: sh studio-remote-connect.sh <action> <id> <host> <port> <user|-> <key|-> <localPort|0> <uiHost|-> <uiPort|0> [authMode] [jumpHost|-]
+# Optional env:
+#   STUDIO_REMOTE_PASS        - One-shot in-memory password / key passphrase (never written to disk)
+#   STUDIO_REMOTE_EXTRA_OPTS  - Optional extra SSH flags (e.g. "-4 -A -C -D 1080 -o ProxyCommand=...")
 # Actions: connect-sftp | connect-sftp-files | shell-sftp | files-sftp | connect-ftp | files-ftp
 # - Zero inner dialogue or error dumps are written to the terminal.
 # - Connection progress is reported via ~/.termux/remote/<id>.status (drives the Loading... overlay).
 # - Issues/errors are recorded to ~/.termux/studio_error_events.log and surfaced via Toast notifications.
-# - SFTP sessions present a custom "<user>@<host> > " prompt instead of "sftp>".
+# - Universal fallback cascade tries all viable auth & transport methods before giving up:
+#     1. Server's bound key (batch & passphrase via SSH_ASKPASS)
+#     2. Saved password / keyboard-interactive (SSH_ASKPASS + sshpass fallback)
+#     3. ~/.ssh/config IdentityFile & active ssh-agent
+#     4. Individual local ~/.ssh private keys (auto mode, when server demands publickey)
+#     5. Automatic transport recovery: IPv4 (-4) fallback, legacy crypto algorithms, host-key
+#        refresh prompt, port-forward skip, no-ControlMaster direct SSH/SFTP, and interactive PTY.
 # Auto-generated from res/raw/remote_connect.sh and overwritten on every launch.
 
 ACTION="$1"
@@ -17,6 +26,8 @@ KEY="$6"
 LPORT="$7"
 UIHOST="$8"
 UIPORT="$9"
+AUTH_MODE="${10:-auto}"
+JUMP_HOST="${11:--}"
 
 TAG="remote"
 SCRIPT_DIR=$(dirname "$0")
@@ -91,6 +102,19 @@ case "$LPORT" in ""|*[!0-9]*) LPORT=0 ;; esac
 case "$UIPORT" in ""|*[!0-9]*) UIPORT=0 ;; esac
 case "$UIHOST" in *[!A-Za-z0-9.:_-]*) UIHOST="127.0.0.1" ;; esac
 [ -n "$UIHOST" ] && [ "$UIHOST" != "-" ] || UIHOST="127.0.0.1"
+case "$AUTH_MODE" in
+  auto|key|password|interactive) ;;
+  *) AUTH_MODE="auto" ;;
+esac
+case "$JUMP_HOST" in
+  ""|"-") JUMP_HOST="" ;;
+  *[!A-Za-z0-9._@:,/-]*) JUMP_HOST="" ;;
+esac
+
+EXTRA_OPTS_RAW="${STUDIO_REMOTE_EXTRA_OPTS:-}"
+case "$EXTRA_OPTS_RAW" in
+  *';'*|*'|'*|*'&'*|*'`'*|*'<'*|*'>'*|*'$'*|*'('*|*')'*) EXTRA_OPTS_RAW="" ;;
+esac
 
 set_status "CONNECTING"
 
@@ -149,8 +173,16 @@ ensure_openssh() {
     || fail_quiet "OpenSSH (ssh / sftp) is not available."
 }
 
+# Detect best StrictHostKeyChecking option supported by installed OpenSSH.
+HOSTKEY_CHECK_OPT="accept-new"
+detect_ssh_capabilities() {
+  if ! ssh -G -o StrictHostKeyChecking=accept-new localhost >/dev/null 2>&1; then
+    HOSTKEY_CHECK_OPT="no"
+  fi
+}
+
 # ---------------------------------------------------------------------------------------------
-# Smart SSH key resolution, permission auto-fix, and ~/.ssh + ~/.ssh/config discovery.
+# Smart SSH key resolution, permission auto-fix, and ordered fallback discovery.
 # ---------------------------------------------------------------------------------------------
 resolve_key_path() {
   _raw="$1"
@@ -165,6 +197,8 @@ resolve_key_path() {
         _out="$_raw"
       elif [ -f "$SSH_DIR/$_raw" ]; then
         _out="$SSH_DIR/$_raw"
+      elif [ -f "$HOME/$_raw" ]; then
+        _out="$HOME/$_raw"
       else
         _out="$_raw"
       fi
@@ -205,7 +239,6 @@ add_candidate_key() {
   _k="$1"
   [ -n "$_k" ] || return 0
   is_private_key_file "$_k" || return 0
-  # OpenSSH rejects private keys readable by group/other.
   chmod 600 "$_k" 2>/dev/null || true
   if [ -f "$KEYS_FILE" ] && grep -Fxq "$_k" "$KEYS_FILE" 2>/dev/null; then
     return 0
@@ -214,19 +247,40 @@ add_candidate_key() {
 }
 
 EXPLICIT_KEY=$(resolve_key_path "$KEY")
-
-# Per-server strict key selection: ONLY use the single key explicitly bound to this server.
-# Never spray ~/.ssh/*, ssh-agent, or ~/.ssh/config default keys across unrelated servers.
-discover_keys() {
-  : > "$KEYS_FILE"
-
-  if [ -n "$EXPLICIT_KEY" ]; then
-    if is_private_key_file "$EXPLICIT_KEY"; then
-      add_candidate_key "$EXPLICIT_KEY"
-    else
-      fail_quiet "Bound SSH key not found or invalid: $EXPLICIT_KEY"
-    fi
+BOUND_KEY_VALID=""
+if [ -n "$EXPLICIT_KEY" ]; then
+  if is_private_key_file "$EXPLICIT_KEY"; then
+    chmod 600 "$EXPLICIT_KEY" 2>/dev/null || true
+    BOUND_KEY_VALID="$EXPLICIT_KEY"
+  else
+    # Never hard-abort: log notice and allow password / config / agent / interactive fallback!
+    emit_log "MINOR" "$TAG" "Bound SSH key not found or invalid ($EXPLICIT_KEY); trying remaining SSH auth methods"
   fi
+fi
+
+# Collects host-specific keys from ~/.ssh/config (via ssh -G) into KEYS_FILE.
+discover_config_keys() {
+  : > "$KEYS_FILE"
+  ssh -G -p "$PORT" "$SSH_TARGET" 2>/dev/null | awk '$1 == "identityfile" { $1=""; sub(/^[ \t]+/, ""); print }' | while IFS= read -r _cfgk; do
+    _rk=$(resolve_key_path "$_cfgk")
+    [ -n "$_rk" ] && add_candidate_key "$_rk"
+  done
+}
+
+# Collects local ~/.ssh private keys (ordered modern-first) as last-resort pubkey fallback
+# when AUTH_MODE=auto and the server specifically requires publickey authentication.
+discover_local_fallback_keys() {
+  : > "$KEYS_FILE"
+  for _std in id_ed25519 id_ed25519_sk id_ecdsa id_ecdsa_sk id_rsa id_dsa; do
+    add_candidate_key "$SSH_DIR/$_std"
+  done
+  for _f in "$SSH_DIR"/*; do
+    [ -f "$_f" ] && add_candidate_key "$_f"
+  done
+}
+
+has_ssh_agent() {
+  [ -n "$SSH_AUTH_SOCK" ] && [ -S "$SSH_AUTH_SOCK" ] && command -v ssh-add >/dev/null 2>&1 && ssh-add -l >/dev/null 2>&1
 }
 
 resolve_prompt_label() {
@@ -239,7 +293,7 @@ resolve_prompt_label() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# SSH_ASKPASS helper: uses Termux's real $PREFIX/bin/sh (NOT /bin/sh, which doesn't exist on Android).
+# SSH_ASKPASS & sshpass helpers:
 # Password stays in memory only (STUDIO_REMOTE_PASS) and is never written to disk.
 # ---------------------------------------------------------------------------------------------
 prepare_askpass() {
@@ -263,6 +317,10 @@ clear_askpass() {
   fi
 }
 
+has_sshpass() {
+  [ -n "$STUDIO_REMOTE_PASS" ] && command -v sshpass >/dev/null 2>&1
+}
+
 # ---------------------------------------------------------------------------------------------
 # Connection state & error classification helpers.
 # ---------------------------------------------------------------------------------------------
@@ -273,7 +331,7 @@ mux_alive() {
 
 wait_mux_alive() {
   _w=0
-  while [ "$_w" -lt 12 ]; do
+  while [ "$_w" -lt 15 ]; do
     mux_alive && return 0
     sleep 0.1 2>/dev/null || sleep 1
     _w=$((_w + 1))
@@ -289,6 +347,7 @@ save_meta() {
     printf 'MODE=%s\n' "$_mode"
     printf 'KEY=%s\n' "$_key"
     printf 'LEGACY=%s\n' "$_legacy"
+    printf 'IPV4=%s\n' "$FORCE_IPV4"
   } > "$META_FILE"
   chmod 600 "$META_FILE" 2>/dev/null || true
 }
@@ -303,27 +362,55 @@ USE_LEGACY=0
 LEGACY_HOSTKEY=""
 LEGACY_PUBKEY=""
 LEGACY_KEX=""
+LEGACY_CIPHERS=""
+FORCE_IPV4=0
 SKIP_FORWARD=0
 HOSTKEY_HANDLED=0
 
 enable_legacy_opts() {
   [ "$USE_LEGACY" = "1" ] && return 1
   USE_LEGACY=1
-  if ssh -G -o HostKeyAlgorithms=+ssh-rsa localhost >/dev/null 2>&1; then
+  if ssh -G -o HostKeyAlgorithms=+ssh-rsa,ssh-dss localhost >/dev/null 2>&1; then
+    LEGACY_HOSTKEY="+ssh-rsa,ssh-dss"
+  elif ssh -G -o HostKeyAlgorithms=+ssh-rsa localhost >/dev/null 2>&1; then
     LEGACY_HOSTKEY="+ssh-rsa"
   fi
   if ssh -G -o PubkeyAcceptedAlgorithms=+ssh-rsa localhost >/dev/null 2>&1; then
     LEGACY_PUBKEY="+ssh-rsa"
+  elif ssh -G -o PubkeyAcceptedKeyTypes=+ssh-rsa localhost >/dev/null 2>&1; then
+    LEGACY_PUBKEY="+ssh-rsa"
   fi
-  if ssh -G -o KexAlgorithms=+diffie-hellman-group14-sha1 localhost >/dev/null 2>&1; then
+  if ssh -G -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1 localhost >/dev/null 2>&1; then
+    LEGACY_KEX="+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1"
+  elif ssh -G -o KexAlgorithms=+diffie-hellman-group14-sha1 localhost >/dev/null 2>&1; then
     LEGACY_KEX="+diffie-hellman-group14-sha1"
+  fi
+  if ssh -G -o Ciphers=+aes128-cbc,3des-cbc localhost >/dev/null 2>&1; then
+    LEGACY_CIPHERS="+aes128-cbc,3des-cbc"
   fi
   emit_log "MINOR" "$TAG" "Enabled legacy SSH algorithm compatibility for $HOST:$PORT"
   return 0
 }
 
+can_try_ipv4_fallback() {
+  [ "$FORCE_IPV4" = "1" ] && return 1
+  # Don't force -4 if host is already a literal IPv4 or IPv6 address, or user forced -4/-6.
+  case "$HOST" in
+    *:*) return 1 ;;
+    [0-9]*.[0-9]*.[0-9]*.[0-9]*) return 1 ;;
+  esac
+  case " $EXTRA_OPTS_RAW " in
+    *" -4 "*|*" -6 "*) return 1 ;;
+  esac
+  return 0
+}
+
 is_network_error() {
   grep -qiE "Could not resolve hostname|Temporary failure in name resolution|Name or service not known|Connection refused|No route to host|Network is unreachable|Connection timed out|Operation timed out" "$ERR_LOG" 2>/dev/null
+}
+
+is_ipv4_recoverable_error() {
+  grep -qiE "No route to host|Network is unreachable|Connection timed out|Operation timed out" "$ERR_LOG" 2>/dev/null
 }
 
 is_hostkey_changed_error() {
@@ -342,8 +429,16 @@ is_permission_denied() {
   grep -qiE "Permission denied|Too many authentication failures" "$ERR_LOG" 2>/dev/null
 }
 
+server_accepts_pubkey() {
+  grep -qiE "Permission denied \([^)]*publickey" "$ERR_LOG" 2>/dev/null
+}
+
+is_mux_or_shell_refused() {
+  grep -qiE "allows sftp|sftp[- ]only|shell request failed|PTY allocation request failed|Cannot execute|not allowed|subsystem|ControlMaster|mux_client|muxserver|disabled|Connection closed by|Connection reset by peer|banner exchange" "$ERR_LOG" 2>/dev/null
+}
+
 is_sftp_only_error() {
-  grep -qiE "allows sftp|sftp[- ]only|shell request failed|PTY allocation request failed|Cannot execute|not allowed|subsystem|ControlMaster|mux_client|disabled" "$ERR_LOG" 2>/dev/null
+  grep -qiE "allows sftp|sftp[- ]only|shell request failed|PTY allocation request failed|Cannot execute|subsystem" "$ERR_LOG" 2>/dev/null
 }
 
 friendly_network_reason() {
@@ -384,6 +479,11 @@ handle_hostkey_changed() {
 
 # Returns: 0 = should retry after adapting, 1 = keep trying next auth method, 2 = fatal network error
 inspect_error() {
+  if is_ipv4_recoverable_error && can_try_ipv4_fallback; then
+    FORCE_IPV4=1
+    emit_log "MINOR" "$TAG" "Retrying $HOST:$PORT over IPv4 (-4)"
+    return 0
+  fi
   if is_network_error; then
     return 2
   fi
@@ -405,6 +505,13 @@ inspect_error() {
 
 # ---------------------------------------------------------------------------------------------
 # Low-level OpenSSH probes (multiplexed SSH master and direct SFTP subsystem).
+# Modes:
+#   batch          - BatchMode=yes with explicit key (-i key -o IdentitiesOnly=yes)
+#   batch-agent    - BatchMode=yes allowing ssh-agent / ~/.ssh/config keys
+#   askpass        - SSH_ASKPASS with explicit key (key passphrase or pubkey+password MFA)
+#   askpass-pwonly - SSH_ASKPASS with password + keyboard-interactive
+#   sshpass-pwonly - sshpass -e with password + keyboard-interactive
+#   interactive    - Full interactive PTY (allows bound key OR default/agent/password/2FA)
 # ---------------------------------------------------------------------------------------------
 try_ssh_mux() {
   _mode="$1"
@@ -416,12 +523,25 @@ try_ssh_mux() {
     -o ConnectTimeout=10 \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
-    -o StrictHostKeyChecking=accept-new
+    -o "StrictHostKeyChecking=$HOSTKEY_CHECK_OPT"
+
+  [ "$FORCE_IPV4" = "1" ] && set -- "$@" -4
+  [ -n "$JUMP_HOST" ] && set -- "$@" -o "ProxyJump=$JUMP_HOST"
+
+  # Append user-configured extra SSH options (already validated against shell metacharacters).
+  if [ -n "$EXTRA_OPTS_RAW" ]; then
+    # shellcheck disable=SC2086
+    set -- "$@" $EXTRA_OPTS_RAW
+  fi
 
   case "$_mode" in
     batch)
       clear_askpass
       set -- "$@" -o BatchMode=yes
+      ;;
+    batch-agent)
+      clear_askpass
+      set -- "$@" -o BatchMode=yes -o PubkeyAuthentication=yes
       ;;
     askpass)
       prepare_askpass || return 1
@@ -429,17 +549,25 @@ try_ssh_mux() {
       ;;
     askpass-pwonly)
       prepare_askpass || return 1
-      set -- "$@" -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1
+      set -- "$@" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1
+      ;;
+    sshpass-pwonly)
+      clear_askpass
+      has_sshpass || return 1
+      set -- "$@" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1
       ;;
     interactive)
       clear_askpass
       set -- "$@" -o NumberOfPasswordPrompts=3
+      if [ "$AUTH_MODE" = "password" ]; then
+        set -- "$@" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive
+      fi
       ;;
   esac
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
-  else
+  elif [ "$_mode" = "askpass-pwonly" ] || [ "$_mode" = "sshpass-pwonly" ]; then
     set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
@@ -447,6 +575,7 @@ try_ssh_mux() {
     [ -n "$LEGACY_HOSTKEY" ] && set -- "$@" -o "HostKeyAlgorithms=$LEGACY_HOSTKEY"
     [ -n "$LEGACY_PUBKEY" ] && set -- "$@" -o "PubkeyAcceptedAlgorithms=$LEGACY_PUBKEY"
     [ -n "$LEGACY_KEX" ] && set -- "$@" -o "KexAlgorithms=$LEGACY_KEX"
+    [ -n "$LEGACY_CIPHERS" ] && set -- "$@" -o "Ciphers=$LEGACY_CIPHERS"
   fi
 
   if [ "$LPORT" -gt 0 ] && [ "$UIPORT" -gt 0 ] && [ "$SKIP_FORWARD" != "1" ]; then
@@ -457,6 +586,12 @@ try_ssh_mux() {
 
   if [ "$_mode" = "interactive" ]; then
     if ssh "$@" 2>"$ERR_LOG"; then
+      if wait_mux_alive; then
+        return 0
+      fi
+    fi
+  elif [ "$_mode" = "sshpass-pwonly" ]; then
+    if SSHPASS="$STUDIO_REMOTE_PASS" sshpass -e ssh -n "$@" </dev/null 2>"$ERR_LOG"; then
       if wait_mux_alive; then
         return 0
       fi
@@ -480,12 +615,19 @@ try_sftp_probe() {
   set -- -b /dev/null \
     -o "Port=$PORT" \
     -o ConnectTimeout=10 \
-    -o StrictHostKeyChecking=accept-new
+    -o "StrictHostKeyChecking=$HOSTKEY_CHECK_OPT"
+
+  [ "$FORCE_IPV4" = "1" ] && set -- "$@" -4
+  [ -n "$JUMP_HOST" ] && set -- "$@" -o "ProxyJump=$JUMP_HOST"
 
   case "$_mode" in
     batch)
       clear_askpass
       set -- "$@" -o BatchMode=yes
+      ;;
+    batch-agent)
+      clear_askpass
+      set -- "$@" -o BatchMode=yes -o PubkeyAuthentication=yes
       ;;
     askpass)
       prepare_askpass || return 1
@@ -493,13 +635,18 @@ try_sftp_probe() {
       ;;
     askpass-pwonly)
       prepare_askpass || return 1
-      set -- "$@" -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1
+      set -- "$@" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1
+      ;;
+    sshpass-pwonly)
+      clear_askpass
+      has_sshpass || return 1
+      set -- "$@" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o NumberOfPasswordPrompts=1
       ;;
   esac
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
-  else
+  elif [ "$_mode" = "askpass-pwonly" ] || [ "$_mode" = "sshpass-pwonly" ]; then
     set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
@@ -507,10 +654,15 @@ try_sftp_probe() {
     [ -n "$LEGACY_HOSTKEY" ] && set -- "$@" -o "HostKeyAlgorithms=$LEGACY_HOSTKEY"
     [ -n "$LEGACY_PUBKEY" ] && set -- "$@" -o "PubkeyAcceptedAlgorithms=$LEGACY_PUBKEY"
     [ -n "$LEGACY_KEX" ] && set -- "$@" -o "KexAlgorithms=$LEGACY_KEX"
+    [ -n "$LEGACY_CIPHERS" ] && set -- "$@" -o "Ciphers=$LEGACY_CIPHERS"
   fi
 
   set -- "$@" "$SFTP_TARGET"
-  sftp "$@" </dev/null >/dev/null 2>"$ERR_LOG"
+  if [ "$_mode" = "sshpass-pwonly" ]; then
+    SSHPASS="$STUDIO_REMOTE_PASS" sshpass -e sftp "$@" </dev/null >/dev/null 2>"$ERR_LOG"
+  else
+    sftp "$@" </dev/null >/dev/null 2>"$ERR_LOG"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -669,11 +821,14 @@ run_direct_sftp() {
   set -- -o "Port=$PORT" \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
-    -o StrictHostKeyChecking=accept-new
+    -o "StrictHostKeyChecking=$HOSTKEY_CHECK_OPT"
+
+  [ "$FORCE_IPV4" = "1" ] && set -- "$@" -4
+  [ -n "$JUMP_HOST" ] && set -- "$@" -o "ProxyJump=$JUMP_HOST"
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
-  else
+  elif [ "$AUTH_MODE" = "password" ]; then
     set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
   fi
 
@@ -681,6 +836,7 @@ run_direct_sftp() {
     [ -n "$LEGACY_HOSTKEY" ] && set -- "$@" -o "HostKeyAlgorithms=$LEGACY_HOSTKEY"
     [ -n "$LEGACY_PUBKEY" ] && set -- "$@" -o "PubkeyAcceptedAlgorithms=$LEGACY_PUBKEY"
     [ -n "$LEGACY_KEX" ] && set -- "$@" -o "KexAlgorithms=$LEGACY_KEX"
+    [ -n "$LEGACY_CIPHERS" ] && set -- "$@" -o "Ciphers=$LEGACY_CIPHERS"
   fi
 
   set -- "$@" "$SFTP_TARGET"
@@ -696,25 +852,40 @@ run_direct_sftp() {
 
 run_direct_ssh() {
   _key="$1"
+  _use_askpass="$2"
   start_pid_tracking
-  clear_askpass
-  unset STUDIO_REMOTE_PASS
+  if [ "$_use_askpass" = "1" ] && [ -n "$STUDIO_REMOTE_PASS" ]; then
+    prepare_askpass || true
+  else
+    clear_askpass
+    unset STUDIO_REMOTE_PASS
+  fi
 
   set -- -p "$PORT" \
+    -o ConnectTimeout=12 \
     -o ServerAliveInterval=30 \
     -o ServerAliveCountMax=3 \
-    -o StrictHostKeyChecking=accept-new
+    -o "StrictHostKeyChecking=$HOSTKEY_CHECK_OPT"
+
+  [ "$FORCE_IPV4" = "1" ] && set -- "$@" -4
+  [ -n "$JUMP_HOST" ] && set -- "$@" -o "ProxyJump=$JUMP_HOST"
+
+  if [ -n "$EXTRA_OPTS_RAW" ]; then
+    # shellcheck disable=SC2086
+    set -- "$@" $EXTRA_OPTS_RAW
+  fi
 
   if [ -n "$_key" ] && [ "$_key" != "-" ]; then
     set -- "$@" -i "$_key" -o IdentitiesOnly=yes
-  else
-    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no
+  elif [ "$AUTH_MODE" = "password" ]; then
+    set -- "$@" -o IdentitiesOnly=yes -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive
   fi
 
   if [ "$USE_LEGACY" = "1" ]; then
     [ -n "$LEGACY_HOSTKEY" ] && set -- "$@" -o "HostKeyAlgorithms=$LEGACY_HOSTKEY"
     [ -n "$LEGACY_PUBKEY" ] && set -- "$@" -o "PubkeyAcceptedAlgorithms=$LEGACY_PUBKEY"
     [ -n "$LEGACY_KEX" ] && set -- "$@" -o "KexAlgorithms=$LEGACY_KEX"
+    [ -n "$LEGACY_CIPHERS" ] && set -- "$@" -o "Ciphers=$LEGACY_CIPHERS"
   fi
 
   if [ "$LPORT" -gt 0 ] && [ "$UIPORT" -gt 0 ] && [ "$SKIP_FORWARD" != "1" ]; then
@@ -724,8 +895,15 @@ run_direct_ssh() {
   set -- "$@" -t "$SSH_TARGET"
   set_status "READY"
   printf '\033[2J\033[H'
-  ssh "$@"
-  _rc=$?
+  if [ "$_use_askpass" = "2" ] && has_sshpass; then
+    SSHPASS="$STUDIO_REMOTE_PASS" sshpass -e ssh "$@"
+    _rc=$?
+  else
+    ssh "$@"
+    _rc=$?
+  fi
+  clear_askpass
+  unset STUDIO_REMOTE_PASS
   if [ "$_rc" -ne 0 ] && [ "$_rc" -ne 130 ]; then
     emit_log "MAJOR" "ssh" "SSH session to $SSH_TARGET:$PORT ended (exit $_rc)"
     emit_toast "SSH connection to $HOST:$PORT closed (code $_rc)"
@@ -734,7 +912,7 @@ run_direct_ssh() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Smart Universal OpenSSH Connection Cascade.
+# Universal OpenSSH Connection Cascade (tries ALL viable methods before giving up).
 # Sets: CONN_MODE (mux | direct-sftp | direct-ssh), WINNING_KEY, DIRECT_USE_ASKPASS
 # ---------------------------------------------------------------------------------------------
 CONN_MODE=""
@@ -743,77 +921,72 @@ DIRECT_USE_ASKPASS=0
 
 establish_openssh() {
   _prefer_files="$1"
-  discover_keys
+  detect_ssh_capabilities
 
-  # Load previously detected legacy flag if any.
-  if [ -f "$META_FILE" ] && grep -q '^LEGACY=1$' "$META_FILE" 2>/dev/null; then
-    enable_legacy_opts >/dev/null 2>&1 || true
+  # Load previously detected compatibility flags if any.
+  if [ -f "$META_FILE" ]; then
+    grep -q '^LEGACY=1$' "$META_FILE" 2>/dev/null && enable_legacy_opts >/dev/null 2>&1 || true
+    grep -q '^IPV4=1$' "$META_FILE" 2>/dev/null && FORCE_IPV4=1
   fi
 
-  # Outer retry loop allows automatic adaptation (host key refresh / legacy algorithms / no forward).
+  # Explicit interactive mode skips non-interactive probes so 2FA / TOTP / FIDO2 prompts immediately.
+  if [ "$AUTH_MODE" = "interactive" ]; then
+    CONN_MODE="direct-ssh"
+    [ "$_prefer_files" = "1" ] && CONN_MODE="direct-sftp"
+    WINNING_KEY="$BOUND_KEY_VALID"
+    DIRECT_USE_ASKPASS=0
+    return 0
+  fi
+
+  # Outer retry loop allows automatic adaptation (IPv4 / host key refresh / legacy algorithms / no forward).
   _pass=0
-  while [ "$_pass" -lt 3 ]; do
+  while [ "$_pass" -lt 4 ]; do
     _pass=$((_pass + 1))
     _adapt_retry=0
+    _saw_pubkey_required=0
+    _saw_mux_refused=0
 
-    # --- Phase 1A: Fast non-interactive auth ONLY with this server's explicitly bound key ---
-    if [ -s "$KEYS_FILE" ]; then
-      while IFS= read -r _cand; do
-        [ -n "$_cand" ] || continue
-        if try_ssh_mux batch "$_cand"; then
+    # --- Phase 1: Bound per-server key ONLY first (never sprays unrelated keys) ---
+    if [ -n "$BOUND_KEY_VALID" ] && [ "$AUTH_MODE" != "password" ]; then
+      if try_ssh_mux batch "$BOUND_KEY_VALID"; then
+        CONN_MODE="mux"
+        WINNING_KEY="$BOUND_KEY_VALID"
+        return 0
+      fi
+      inspect_error
+      _ir=$?
+      [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+      [ "$_ir" = "0" ] && continue
+      is_mux_or_shell_refused && _saw_mux_refused=1
+
+      if [ -n "$STUDIO_REMOTE_PASS" ]; then
+        if try_ssh_mux askpass "$BOUND_KEY_VALID"; then
           CONN_MODE="mux"
-          WINNING_KEY="$_cand"
+          WINNING_KEY="$BOUND_KEY_VALID"
           return 0
         fi
         inspect_error
         _ir=$?
         [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-        if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
-      done < "$KEYS_FILE"
-      [ "$_adapt_retry" = "1" ] && continue
+        [ "$_ir" = "0" ] && continue
+        is_mux_or_shell_refused && _saw_mux_refused=1
+      fi
 
-      # --- Phase 1B: Direct SFTP subsystem probe ONLY with this server's bound key ---
-      while IFS= read -r _cand; do
-        [ -n "$_cand" ] || continue
-        if try_sftp_probe batch "$_cand"; then
-          CONN_MODE="direct-sftp"
-          WINNING_KEY="$_cand"
-          return 0
-        fi
-        inspect_error
-        _ir=$?
-        [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-        if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
-      done < "$KEYS_FILE"
-      [ "$_adapt_retry" = "1" ] && continue
+      if try_sftp_probe batch "$BOUND_KEY_VALID"; then
+        CONN_MODE="direct-sftp"
+        WINNING_KEY="$BOUND_KEY_VALID"
+        return 0
+      fi
+      if [ -n "$STUDIO_REMOTE_PASS" ] && try_sftp_probe askpass "$BOUND_KEY_VALID"; then
+        CONN_MODE="direct-sftp"
+        WINNING_KEY="$BOUND_KEY_VALID"
+        DIRECT_USE_ASKPASS=1
+        return 0
+      fi
     fi
 
-    # --- Phase 2: Password / key passphrase provided in the sheet (via fixed SSH_ASKPASS) ---
-    if [ -n "$STUDIO_REMOTE_PASS" ]; then
-      _bound_key=""
-      if [ -n "$EXPLICIT_KEY" ] && [ -f "$EXPLICIT_KEY" ]; then
-        _bound_key="$EXPLICIT_KEY"
-      fi
-
-      if [ -n "$_bound_key" ]; then
-        if try_ssh_mux askpass "$_bound_key"; then
-          CONN_MODE="mux"
-          WINNING_KEY="$_bound_key"
-          return 0
-        fi
-        inspect_error
-        _ir=$?
-        [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-        if [ "$_ir" = "0" ]; then continue; fi
-
-        if try_sftp_probe askpass "$_bound_key"; then
-          CONN_MODE="direct-sftp"
-          WINNING_KEY="$_bound_key"
-          DIRECT_USE_ASKPASS=1
-          return 0
-        fi
-      fi
-
+    # --- Phase 2: Saved password / keyboard-interactive (SSH_ASKPASS + sshpass fallback) ---
+    if [ -n "$STUDIO_REMOTE_PASS" ] && [ "$AUTH_MODE" != "key" ]; then
       if try_ssh_mux askpass-pwonly -; then
         CONN_MODE="mux"
         WINNING_KEY=""
@@ -822,9 +995,31 @@ establish_openssh() {
       inspect_error
       _ir=$?
       [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
-      if [ "$_ir" = "0" ]; then continue; fi
+      [ "$_ir" = "0" ] && continue
+      server_accepts_pubkey && _saw_pubkey_required=1
+      is_mux_or_shell_refused && _saw_mux_refused=1
+
+      if has_sshpass; then
+        if try_ssh_mux sshpass-pwonly -; then
+          CONN_MODE="mux"
+          WINNING_KEY=""
+          return 0
+        fi
+        inspect_error
+        _ir=$?
+        [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+        [ "$_ir" = "0" ] && continue
+        server_accepts_pubkey && _saw_pubkey_required=1
+        is_mux_or_shell_refused && _saw_mux_refused=1
+      fi
 
       if try_sftp_probe askpass-pwonly -; then
+        CONN_MODE="direct-sftp"
+        WINNING_KEY=""
+        DIRECT_USE_ASKPASS=1
+        return 0
+      fi
+      if has_sshpass && try_sftp_probe sshpass-pwonly -; then
         CONN_MODE="direct-sftp"
         WINNING_KEY=""
         DIRECT_USE_ASKPASS=1
@@ -833,13 +1028,116 @@ establish_openssh() {
       clear_askpass
     fi
 
-    # --- Phase 3: Interactive OpenSSH authentication (passphrase, password, 2FA, FIDO2) ---
-    clear_askpass
-    _int_key="-"
-    if [ -n "$EXPLICIT_KEY" ] && [ -f "$EXPLICIT_KEY" ]; then
-      _int_key="$EXPLICIT_KEY"
+    # --- Phase 3: ~/.ssh/config IdentityFile & active ssh-agent (auto or key mode) ---
+    if [ "$AUTH_MODE" != "password" ]; then
+      if has_ssh_agent; then
+        if try_ssh_mux batch-agent -; then
+          CONN_MODE="mux"
+          WINNING_KEY=""
+          return 0
+        fi
+        inspect_error
+        _ir=$?
+        [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+        [ "$_ir" = "0" ] && continue
+        server_accepts_pubkey && _saw_pubkey_required=1
+        is_mux_or_shell_refused && _saw_mux_refused=1
+      fi
+
+      discover_config_keys
+      if [ -s "$KEYS_FILE" ]; then
+        while IFS= read -r _cand; do
+          [ -n "$_cand" ] || continue
+          [ "$_cand" = "$BOUND_KEY_VALID" ] && continue
+          if try_ssh_mux batch "$_cand"; then
+            CONN_MODE="mux"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+          inspect_error
+          _ir=$?
+          [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+          if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
+          server_accepts_pubkey && _saw_pubkey_required=1
+          is_mux_or_shell_refused && _saw_mux_refused=1
+
+          if [ -n "$STUDIO_REMOTE_PASS" ] && try_ssh_mux askpass "$_cand"; then
+            CONN_MODE="mux"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+          if try_sftp_probe batch "$_cand"; then
+            CONN_MODE="direct-sftp"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+        done < "$KEYS_FILE"
+        [ "$_adapt_retry" = "1" ] && continue
+      fi
     fi
 
+    # --- Phase 4: Local ~/.ssh key fallback (ONLY in auto mode when no explicit key worked
+    #     and the server requires publickey authentication) ---
+    if [ "$AUTH_MODE" = "auto" ] && [ -z "$BOUND_KEY_VALID" ] && { [ "$_saw_pubkey_required" = "1" ] || [ -z "$STUDIO_REMOTE_PASS" ]; }; then
+      discover_local_fallback_keys
+      if [ -s "$KEYS_FILE" ]; then
+        while IFS= read -r _cand; do
+          [ -n "$_cand" ] || continue
+          if try_ssh_mux batch "$_cand"; then
+            CONN_MODE="mux"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+          inspect_error
+          _ir=$?
+          [ "$_ir" = "2" ] && fail_quiet "$(friendly_network_reason)"
+          if [ "$_ir" = "0" ]; then _adapt_retry=1; break; fi
+          is_mux_or_shell_refused && _saw_mux_refused=1
+
+          if [ -n "$STUDIO_REMOTE_PASS" ] && try_ssh_mux askpass "$_cand"; then
+            CONN_MODE="mux"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+          if try_sftp_probe batch "$_cand"; then
+            CONN_MODE="direct-sftp"
+            WINNING_KEY="$_cand"
+            return 0
+          fi
+        done < "$KEYS_FILE"
+        [ "$_adapt_retry" = "1" ] && continue
+      fi
+    fi
+
+    # --- Phase 5: No-ControlMaster direct fallback + interactive PTY auth ---
+    clear_askpass
+    _int_key="-"
+    [ -n "$BOUND_KEY_VALID" ] && _int_key="$BOUND_KEY_VALID"
+
+    # If ControlMaster (-M -fN) was refused (e.g. Windows OpenSSH, Tailscale SSH, Dropbear,
+    # restricted bastion), go straight to direct SSH/SFTP preserving saved password/key!
+    if [ "$_saw_mux_refused" = "1" ]; then
+      if [ "$_prefer_files" = "1" ] || is_sftp_only_error; then
+        emit_log "MINOR" "$TAG" "Multiplexing refused on $HOST:$PORT; using direct SFTP"
+        CONN_MODE="direct-sftp"
+        [ "$_int_key" != "-" ] && WINNING_KEY="$_int_key"
+        [ -n "$STUDIO_REMOTE_PASS" ] && DIRECT_USE_ASKPASS=1
+        return 0
+      fi
+      emit_log "MINOR" "$TAG" "Multiplexing refused on $HOST:$PORT; using direct SSH"
+      CONN_MODE="direct-ssh"
+      [ "$_int_key" != "-" ] && WINNING_KEY="$_int_key"
+      if [ -n "$STUDIO_REMOTE_PASS" ]; then
+        if has_sshpass; then
+          DIRECT_USE_ASKPASS=2
+        else
+          DIRECT_USE_ASKPASS=1
+        fi
+      fi
+      return 0
+    fi
+
+    # Final interactive attempt (handles passphrase, manual password, 2FA/TOTP, FIDO2, keyboard-interactive).
     set_status "INTERACTIVE"
     printf '\033[2J\033[H'
     if try_ssh_mux interactive "$_int_key"; then
@@ -854,23 +1152,23 @@ establish_openssh() {
     if [ "$_ir" = "0" ]; then continue; fi
 
     if is_permission_denied; then
-      fail_quiet "Authentication failed for $SSH_TARGET:$PORT. Check username, key or password."
+      fail_quiet "Authentication failed for $SSH_TARGET:$PORT after trying all methods. Check username, key or password."
     fi
 
     if [ "$_prefer_files" = "1" ] || is_sftp_only_error; then
-      emit_log "MINOR" "$TAG" "Using direct SFTP mode for $HOST:$PORT"
+      emit_log "MINOR" "$TAG" "Falling back to direct SFTP for $HOST:$PORT"
       CONN_MODE="direct-sftp"
       [ "$_int_key" != "-" ] && WINNING_KEY="$_int_key"
       return 0
     fi
 
-    emit_log "MINOR" "$TAG" "Using direct OpenSSH mode for $HOST:$PORT"
+    emit_log "MINOR" "$TAG" "Falling back to direct OpenSSH for $HOST:$PORT"
     CONN_MODE="direct-ssh"
     [ "$_int_key" != "-" ] && WINNING_KEY="$_int_key"
     return 0
   done
 
-  fail_quiet "Could not connect to $SSH_TARGET:$PORT."
+  fail_quiet "Could not connect to $SSH_TARGET:$PORT after trying all SSH methods."
 }
 
 # Check whether an already-open multiplexed master permits a shell or is SFTP-only.
@@ -935,7 +1233,7 @@ launch_openssh() {
       ;;
 
     direct-ssh)
-      run_direct_ssh "$WINNING_KEY"
+      run_direct_ssh "$WINNING_KEY" "$DIRECT_USE_ASKPASS"
       exit 0
       ;;
 
