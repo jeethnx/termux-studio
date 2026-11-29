@@ -162,6 +162,10 @@ public final class NativeSecretSafeMonitor implements TerminalSession.InputObser
 
     /** Called whenever terminal screen output updates on the active session. */
     public void onTerminalOutput(@NonNull TerminalSession session) {
+        // Server module manages its own encrypted credentials & fingerprint lock natively —
+        // never intercept or save Server module credentials into the Secret Vault.
+        if (RemoteServerManager.isManagedServerSession(session)) return;
+
         Activity activity = mActivityRef.get();
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
 

@@ -211,6 +211,13 @@ public final class RemoteServerManager {
         return instance;
     }
 
+    private static final Set<String> sManagedSessionHandles = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    /** Returns true if {@code session} was launched by the Remote Server module (excluded from Secret Vault monitor). */
+    public static boolean isManagedServerSession(@Nullable TerminalSession session) {
+        return session != null && session.mHandle != null && sManagedSessionHandles.contains(session.mHandle);
+    }
+
     private final Context mContext;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> mListeners = new CopyOnWriteArrayList<>();
@@ -278,6 +285,7 @@ public final class RemoteServerManager {
                 TerminalSession s = entry.getValue();
                 if (s == null || !s.isRunning()) {
                     mActiveSessions.remove(entry.getKey(), s);
+                    if (s != null && s.mHandle != null) sManagedSessionHandles.remove(s.mHandle);
                 }
             }
             List<Server> connected = new ArrayList<>();
@@ -395,15 +403,13 @@ public final class RemoteServerManager {
         else if ("direct-ssh".equals(mode)) sb.append("Direct SSH");
         else if ("mux".equals(mode)) sb.append("Multiplexed");
         if (key != null && !key.isEmpty()) {
-            String shortKey;
-            if (key.contains(".vault_srv_key_")) {
-                shortKey = "Vault key";
-            } else {
-                String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
-                shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
-            }
+            String home = TermuxConstants.TERMUX_HOME_DIR_PATH + "/";
+            String shortKey = key.startsWith(home) ? "~/" + key.substring(home.length()) : key;
+            int maskLen = (key.contains(".srv_key_") || key.contains(".vault_srv_key_"))
+                ? 16
+                : Math.min(shortKey.length(), 28);
             if (sb.length() > 0) sb.append(" \u00b7 ");
-            sb.append(shortKey);
+            sb.append("Key: ").append(RemoteServerSecurityStore.maskAsterisks(maskLen));
         }
         return sb.length() == 0 ? null : sb.toString();
     }
@@ -837,9 +843,6 @@ public final class RemoteServerManager {
     public static String normalizeKeyPath(@Nullable String path) {
         String p = stripQuotes(sanitizeFieldInput(path));
         if (p.isEmpty()) return "";
-        if (NativeSecretSafeStore.isVaultKeyRef(p)) {
-            return p;
-        }
         if (p.startsWith("-i ") || p.startsWith("-i=")) {
             p = stripQuotes(p.substring(3).trim());
         }
@@ -860,7 +863,7 @@ public final class RemoteServerManager {
 
 
     /* ---------------------------------------------------------------------------------------- */
-    /* Persistence (profiles only, never passwords)                                             */
+    /* Persistence (profiles in prefs; passwords & encryption key paths encrypted natively)     */
     /* ---------------------------------------------------------------------------------------- */
 
     private SharedPreferences prefs() {
@@ -872,6 +875,7 @@ public final class RemoteServerManager {
         List<Server> result = new ArrayList<>();
         String json = prefs().getString(KEY_SERVERS, null);
         if (json == null) return result;
+        boolean migratedPlaintextKey = false;
         try {
             JSONArray array = new JSONArray(json);
             for (int i = 0; i < array.length(); i++) {
@@ -882,11 +886,28 @@ public final class RemoteServerManager {
                 s.host = o.optString("host", "");
                 s.port = o.optInt("port", 22);
                 s.user = o.optString("user", "");
-                s.keyPath = o.optString("keyPath", "");
+                String legacyPlainKey = o.optString("keyPath", "");
+                // Migrate any legacy plaintext keyPath into encrypted native Server store & scrub prefs.
+                if (!legacyPlainKey.isEmpty()) {
+                    if (!legacyPlainKey.startsWith("vault:")) {
+                        RemoteServerSecurityStore.ServerCredentials existingCreds =
+                            RemoteServerSecurityStore.loadCredentials(mContext, s.id);
+                        if (!existingCreds.hasAnyKey()) {
+                            RemoteServerSecurityStore.saveCredentials(mContext, s.id,
+                                new RemoteServerSecurityStore.ServerCredentials(
+                                    existingCreds.password, normalizeKeyPath(legacyPlainKey), ""));
+                        }
+                    }
+                    migratedPlaintextKey = true;
+                }
+                s.keyPath = ""; // Never keep plaintext saved key path in profile JSON
                 s.uiSpec = o.optString("ui", "");
                 s.localPort = o.optInt("localPort", 0);
                 boolean userOk = s.isSftp() ? isValidOptionalUser(s.user) : isValidUser(s.user);
                 if (isValidHost(s.host) && userOk && isValidPort(s.port)) result.add(s);
+            }
+            if (migratedPlaintextKey) {
+                writeServers(result);
             }
         } catch (JSONException e) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Corrupt server list", e);
@@ -900,12 +921,11 @@ public final class RemoteServerManager {
         return null;
     }
 
-    /** Insert or update (matching by id, or by protocol + host + port + user). */
+    /** Insert or update server profile (matching by id, or by protocol + host + port + user). */
     @NonNull
     public synchronized Server saveServer(@NonNull Server server) {
         List<Server> servers = getServers();
         boolean replaced = false;
-        boolean keyChanged = false;
         Server saved = server;
         for (int i = 0; i < servers.size(); i++) {
             Server existing = servers.get(i);
@@ -913,9 +933,7 @@ public final class RemoteServerManager {
                 && existing.host.equalsIgnoreCase(server.host) && existing.port == server.port
                 && existing.user.equals(server.user))) {
                 Server merged = existing.id.equals(server.id) ? server : copyWithId(server, existing.id);
-                String oldKey = existing.keyPath == null ? "" : existing.keyPath;
-                String newKey = merged.keyPath == null ? "" : merged.keyPath;
-                keyChanged = !oldKey.equals(newKey);
+                merged.keyPath = "";
                 servers.set(i, merged);
                 saved = merged;
                 replaced = true;
@@ -923,26 +941,64 @@ public final class RemoteServerManager {
             }
         }
         if (!replaced) {
-            if (saved.isSftp() && (saved.keyPath == null || saved.keyPath.isEmpty())) {
-                String serverKey = NativeSecretSafeStore.buildServerConnectionKey(saved.user, saved.host, saved.port);
-                String vaultBound = NativeSecretSafeStore.getServerKeyBinding(mContext, serverKey);
-                if (vaultBound != null && !vaultBound.isEmpty()) {
-                    saved.keyPath = vaultBound;
-                }
-            }
+            saved.keyPath = "";
             servers.add(saved);
         }
         writeServers(servers);
+        return saved;
+    }
 
-        // Keep Vault per-server key binding synchronized with this server's configured key.
-        // Editing a saved server to blank keyPath removes the binding; setting keyPath binds ONLY that key.
+    /**
+     * Saves a server profile and encrypts its password and encryption key (path or raw key)
+     * natively in {@link RemoteServerSecurityStore} (never in the Secret Vault or plaintext prefs).
+     * When {@code keepSavedPassword} or {@code keepSavedKey} is {@code true}, existing encrypted
+     * values are preserved automatically without ever being revealed to the UI.
+     */
+    @NonNull
+    public synchronized Server saveServerWithNativeSecurity(@NonNull Server server,
+                                                            @Nullable String newPassword,
+                                                            boolean keepSavedPassword,
+                                                            @Nullable String newKeyInput,
+                                                            boolean keepSavedKey) {
+        Server saved = saveServer(server);
+        RemoteServerSecurityStore.ServerCredentials prev =
+            RemoteServerSecurityStore.loadCredentials(mContext, saved.id);
+
+        String finalPassword = keepSavedPassword
+            ? prev.password
+            : (newPassword == null ? "" : newPassword);
+
+        String finalKeyPath = "";
+        String finalInlineKey = "";
         if (saved.isSftp()) {
-            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(saved.user, saved.host, saved.port);
-            NativeSecretSafeStore.saveServerKeyBinding(mContext, serverKey, saved.keyPath);
-            if (keyChanged) {
-                //noinspection ResultOfMethodCallIgnored
-                getRemoteMetaFile(saved).delete();
+            if (keepSavedKey) {
+                finalKeyPath = prev.keyPath;
+                finalInlineKey = prev.inlineKey;
+            } else if (newKeyInput != null && !newKeyInput.trim().isEmpty()) {
+                String trimmed = newKeyInput.trim();
+                if (RemoteServerSecurityStore.isKeyPathInput(trimmed)) {
+                    finalKeyPath = normalizeKeyPath(trimmed);
+                } else {
+                    finalInlineKey = trimmed;
+                }
             }
+        }
+
+        boolean keyChanged = !prev.keyPath.equals(finalKeyPath) || !prev.inlineKey.equals(finalInlineKey);
+        RemoteServerSecurityStore.saveCredentials(
+            mContext,
+            saved.id,
+            new RemoteServerSecurityStore.ServerCredentials(finalPassword, finalKeyPath, finalInlineKey)
+        );
+
+        if (finalPassword.isEmpty()) {
+            mPasswords.remove(saved.id);
+        } else {
+            mPasswords.put(saved.id, finalPassword);
+        }
+        if (keyChanged) {
+            //noinspection ResultOfMethodCallIgnored
+            getRemoteMetaFile(saved).delete();
         }
         return saved;
     }
@@ -957,11 +1013,10 @@ public final class RemoteServerManager {
             }
         }
         if (removed != null && removed.isSftp()) {
-            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(removed.user, removed.host, removed.port);
-            NativeSecretSafeStore.removeServerKeyBinding(mContext, serverKey);
             //noinspection ResultOfMethodCallIgnored
             getRemoteMetaFile(removed).delete();
         }
+        RemoteServerSecurityStore.deleteCredentials(mContext, id);
         mPasswords.remove(id);
         writeServers(servers);
         refreshNow();
@@ -974,7 +1029,7 @@ public final class RemoteServerManager {
         c.host = s.host;
         c.port = s.port;
         c.user = s.user;
-        c.keyPath = s.keyPath;
+        c.keyPath = "";
         c.uiSpec = s.uiSpec;
         c.localPort = s.localPort;
         return c;
@@ -991,7 +1046,7 @@ public final class RemoteServerManager {
                 o.put("host", s.host);
                 o.put("port", s.port);
                 o.put("user", s.user);
-                o.put("keyPath", s.keyPath);
+                // Key path and password are never stored in plaintext preferences
                 o.put("ui", s.uiSpec);
                 o.put("localPort", s.localPort);
                 array.put(o);
@@ -1032,9 +1087,6 @@ public final class RemoteServerManager {
 
     public static boolean isValidKeyPath(@Nullable String path) {
         if (path == null || path.isEmpty()) return true;
-        if (NativeSecretSafeStore.isVaultKeyRef(path)) {
-            return path.matches("vault:[A-Za-z0-9_-]{4,80}");
-        }
         if (path.length() > 512 || path.startsWith("-")) return false;
         for (int i = 0; i < path.length(); i++) {
             char c = path.charAt(i);
@@ -1099,14 +1151,26 @@ public final class RemoteServerManager {
         return connectInternal(activity, server, password, true);
     }
 
+    /**
+     * Connects to a saved server using its natively encrypted credentials from
+     * {@link RemoteServerSecurityStore} (invoked immediately after Fingerprint authentication).
+     */
+    public boolean connectSavedWithNativeCredentials(@NonNull TermuxActivity activity,
+                                                     @NonNull Server server,
+                                                     boolean preferSftpFiles) {
+        RemoteServerSecurityStore.ServerCredentials creds =
+            RemoteServerSecurityStore.loadCredentials(mContext, server.id);
+        String password = creds.hasPassword() ? creds.password : null;
+        return connectInternal(activity, server, password, preferSftpFiles);
+    }
+
     private boolean connectInternal(@NonNull TermuxActivity activity, @NonNull Server server,
                                     @Nullable String password, boolean preferSftpFiles) {
         server.host = stripBrackets(server.host == null ? "" : server.host.trim());
-        server.keyPath = server.isSftp() ? normalizeKeyPath(server.keyPath) : "";
         boolean userValid = server.isSftp() ? isValidOptionalUser(server.user) : isValidUser(server.user);
 
         if (!isValidHost(server.host) || !userValid || !isValidPort(server.port)
-            || !isValidKeyPath(server.keyPath) || !isValidUiSpec(server.uiSpec)) {
+            || !isValidUiSpec(server.uiSpec)) {
             Toast.makeText(activity, "Invalid server details", Toast.LENGTH_LONG).show();
             return false;
         }
@@ -1125,8 +1189,14 @@ public final class RemoteServerManager {
         Server saved = saveServer(server);
         if (!saved.id.equals(server.id)) server.localPort = saved.localPort;
 
-        boolean hasPassword = password != null && !password.isEmpty();
-        if (hasPassword) mPasswords.put(saved.id, password);
+        RemoteServerSecurityStore.ServerCredentials stored =
+            RemoteServerSecurityStore.loadCredentials(mContext, saved.id);
+        String effectivePassword = (password != null && !password.isEmpty())
+            ? password
+            : (stored.hasPassword() ? stored.password : null);
+        if (effectivePassword != null && !effectivePassword.isEmpty()) {
+            mPasswords.put(saved.id, effectivePassword);
+        }
 
         String action;
         String labelPrefix;
@@ -1139,7 +1209,7 @@ public final class RemoteServerManager {
         }
 
         TerminalSession session = runScriptInNewSession(activity, saved, action,
-            labelPrefix + saved.getDisplayName(), hasPassword ? password : null);
+            labelPrefix + saved.getDisplayName(), effectivePassword);
         if (session == null) return false;
         mActiveSessions.put(saved.id, session);
         refreshSoon();
@@ -1150,6 +1220,11 @@ public final class RemoteServerManager {
     public void openShell(@NonNull TermuxActivity activity, @NonNull Server server) {
         if (!server.isSftp()) return;
         String password = mPasswords.get(server.id);
+        if (password == null || password.isEmpty()) {
+            RemoteServerSecurityStore.ServerCredentials creds =
+                RemoteServerSecurityStore.loadCredentials(mContext, server.id);
+            if (creds.hasPassword()) password = creds.password;
+        }
         TerminalSession session = runScriptInNewSession(activity, server, "shell-sftp",
             "SSH " + server.getDisplayName(), password);
         if (session != null) mActiveSessions.put(server.id, session);
@@ -1159,6 +1234,11 @@ public final class RemoteServerManager {
     /** A new file session: {@code sftp} over the master (or smart direct SFTP), or an {@code lftp} session. */
     public void openFiles(@NonNull TermuxActivity activity, @NonNull Server server) {
         String password = mPasswords.get(server.id);
+        if (password == null || password.isEmpty()) {
+            RemoteServerSecurityStore.ServerCredentials creds =
+                RemoteServerSecurityStore.loadCredentials(mContext, server.id);
+            if (creds.hasPassword()) password = creds.password;
+        }
         TerminalSession session = runScriptInNewSession(activity, server,
             server.isSftp() ? "files-sftp" : "files-ftp",
             (server.isSftp() ? "SFTP " : "FTP ") + server.getDisplayName(), password);
@@ -1314,6 +1394,9 @@ public final class RemoteServerManager {
         }
 
         TerminalSession session = termuxSession.getTerminalSession();
+        if (session != null && session.mHandle != null) {
+            sManagedSessionHandles.add(session.mHandle);
+        }
         client.setCurrentSession(session);
         NativeUpgradeController upgrades = activity.getNativeUpgradeController();
         if (upgrades != null) {
@@ -1399,57 +1482,42 @@ public final class RemoteServerManager {
     }
 
     /**
-     * Resolves the SSH key argument for {@code remote_connect.sh}:
+     * Resolves the SSH key argument for {@code remote_connect.sh} exclusively from the
+     * Server module's native encrypted store ({@link RemoteServerSecurityStore}):
      * <ul>
-     *   <li>Returns {@code "-"} when no key is bound to this server (script uses password/interactive auth
-     *       with {@code IdentitiesOnly=yes PubkeyAuthentication=no}, never spraying other keys).</li>
-     *   <li>When {@code server.keyPath} is a Vault key reference ({@code vault:<entryId>}), materializes
-     *       that single key to a {@code 0600} ephemeral file in {@code $TMPDIR/.vault_srv_key_*} which
-     *       {@code remote_connect.sh} deletes immediately after establishing the connection or on exit.</li>
-     *   <li>Returns {@code null} (aborting launch with a Toast) if a bound Vault key no longer exists.</li>
+     *   <li>Returns {@code "-"} when no key is saved for this server (password auth only,
+     *       never spraying unrelated SSH keys).</li>
+     *   <li>Returns the decrypted key file path if a path was saved for this server.</li>
+     *   <li>Materializes a saved raw/pasted private key to a {@code 0600} ephemeral file
+     *       {@code $TMPDIR/.srv_key_*} that {@code remote_connect.sh} deletes immediately.</li>
      * </ul>
      */
     @Nullable
     private String resolveExecutableKeyArg(@NonNull TermuxActivity activity, @NonNull Server server) {
         if (!server.isSftp()) return "-";
-        String keyRef = server.keyPath == null ? "" : server.keyPath.trim();
-        if (keyRef.isEmpty()) {
-            // Reuse a Vault per-server binding if one was recorded (e.g. via terminal monitor)
-            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
-            String bound = NativeSecretSafeStore.getServerKeyBinding(mContext, serverKey);
-            if (bound != null && !bound.trim().isEmpty()) {
-                keyRef = bound.trim();
-                server.keyPath = keyRef;
-                saveServer(server);
-            } else {
-                return "-";
-            }
+        RemoteServerSecurityStore.ServerCredentials creds =
+            RemoteServerSecurityStore.loadCredentials(mContext, server.id);
+        if (creds.hasKeyPath()) {
+            return creds.keyPath;
         }
-        if (!NativeSecretSafeStore.isVaultKeyRef(keyRef)) {
-            return keyRef;
-        }
-        NativeSecretSafeStore.SafeEntry entry = NativeSecretSafeStore.findVaultKeyEntryByRef(mContext, keyRef);
-        if (entry == null || entry.secretValue.trim().isEmpty()) {
-            Toast.makeText(activity,
-                "Bound Vault key was deleted. Edit this server to pick a key or clear it.",
-                Toast.LENGTH_LONG).show();
-            return null;
-        }
-        try {
-            File tmp = StudioBridgeSupport.tmpDir();
-            if (!tmp.isDirectory() && !tmp.mkdirs()) {
-                Toast.makeText(activity, "Failed to prepare temporary directory for Vault key", Toast.LENGTH_LONG).show();
+        if (creds.hasInlineKey()) {
+            try {
+                File tmp = StudioBridgeSupport.tmpDir();
+                if (!tmp.isDirectory() && !tmp.mkdirs()) {
+                    Toast.makeText(activity, "Failed to prepare temporary directory for server key", Toast.LENGTH_LONG).show();
+                    return null;
+                }
+                File tmpKey = new File(tmp, ".srv_key_" + server.id + "_" + System.currentTimeMillis());
+                String content = creds.inlineKey.endsWith("\n") ? creds.inlineKey : (creds.inlineKey + "\n");
+                StudioBridgeSupport.writeFile(tmpKey, content.getBytes(StandardCharsets.UTF_8), 0600);
+                return tmpKey.getAbsolutePath();
+            } catch (Throwable t) {
+                Logger.logStackTraceWithMessage(LOG_TAG, "Failed materializing server inline key", t);
+                Toast.makeText(activity, "Failed loading saved server key: " + t.getMessage(), Toast.LENGTH_LONG).show();
                 return null;
             }
-            File tmpKey = new File(tmp, ".vault_srv_key_" + server.id + "_" + System.currentTimeMillis());
-            String content = entry.secretValue.endsWith("\n") ? entry.secretValue : (entry.secretValue + "\n");
-            StudioBridgeSupport.writeFile(tmpKey, content.getBytes(StandardCharsets.UTF_8), 0600);
-            return tmpKey.getAbsolutePath();
-        } catch (Throwable t) {
-            Logger.logStackTraceWithMessage(LOG_TAG, "Failed materializing bound Vault key", t);
-            Toast.makeText(activity, "Failed loading bound Vault key: " + t.getMessage(), Toast.LENGTH_LONG).show();
-            return null;
         }
+        return "-";
     }
 
     @NonNull

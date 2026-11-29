@@ -3,7 +3,9 @@ package com.termux.app.custom;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -38,18 +40,21 @@ import java.util.concurrent.Executors;
 
 /**
  * The universal OpenSSH / SFTP / FTP server hub: a 32dp Material 3 bottom sheet (palette tinted,
- * studio font) with:
+ * studio font) with its own self-contained native security (completely independent of the Secret Vault):
  * <ol>
  *   <li>Active connections, each with Terminal / SFTP Files / Interface / Disconnect.</li>
- *   <li>Saved servers with 1-tap Connect, SFTP, Edit, and Forget (passwords are never saved).</li>
- *   <li>Optional quick-import from {@code ~/.ssh/config} when entries exist.</li>
- *   <li>Smart Add / Connect form supporting plain host details, {@code user@host:port}, URIs, or
- *   pasted {@code ssh} / {@code sftp} commands, plus 1-tap {@code ~/.ssh/} key chips and automatic
- *   OpenSSH/SFTP connection negotiation.</li>
+ *   <li>Saved servers with Fingerprint-authenticated 1-tap Reconnect, SFTP Files, Secure Edit, and Forget.</li>
+ *   <li>Every password and raw key input is hidden immediately with literal asterisks ({@code *}),
+ *       including pasted text; encryption key paths remain visible while entering and are hidden as
+ *       asterisks immediately after saving.</li>
+ *   <li>Editing a saved server never reveals previous passwords or saved key paths — it displays an
+ *       asterisk-per-character placeholder, preserves them automatically if untouched, and requires
+ *       Fingerprint authentication to secure any changes.</li>
  * </ol>
- * In quick-switch mode (several servers connected, floating pill tapped) only the active list is shown.
  */
 public final class RemoteServerSheet {
+
+    private static final int MAX_INLINE_KEY_CHARS = 32768;
 
     private static final ExecutorService sDiscoveryExecutor = Executors.newSingleThreadExecutor();
     @Nullable private static WeakReference<BottomSheetDialog> sActiveDialog = null;
@@ -74,11 +79,11 @@ public final class RemoteServerSheet {
     private TextView mSavedLabel;
     private LinearLayout mSshConfigContainer;
     private TextView mSshConfigLabel;
+    private TextView mFormSectionLabel;
     private ScrollView mScroll;
 
-    // Async-cached discovery state so Vault decryption & disk scans never block the UI thread.
-    private volatile List<NativeSecretSafeStore.SafeEntry> mCachedVaultKeys = Collections.emptyList();
-    private volatile Map<String, String> mCachedVaultKeyNames = Collections.emptyMap();
+    // Async-cached discovery & non-sensitive credential length metadata (never touches Secret Vault).
+    private volatile Map<String, RemoteServerSecurityStore.CredentialMeta> mCachedCredMeta = Collections.emptyMap();
     private volatile List<String> mCachedLocalKeys = Collections.emptyList();
     private volatile List<RemoteServerManager.SshConfigEntry> mCachedSshConfigEntries = Collections.emptyList();
     private volatile Map<String, String> mCachedActiveNotes = Collections.emptyMap();
@@ -87,6 +92,10 @@ public final class RemoteServerSheet {
     private String mProtocol = RemoteServerManager.PROTOCOL_SFTP;
     private String mEditingId = null;
     private int mEditingLocalPort = 0;
+    private boolean mPasswordKeepingSaved = false;
+    private boolean mKeyKeepingSaved = false;
+    private boolean mSuppressWatcher = false;
+
     private MaterialButton mSftpButton;
     private MaterialButton mFtpButton;
     private EditText mNameInput;
@@ -98,6 +107,7 @@ public final class RemoteServerSheet {
     private View mKeyChipsSection;
     private LinearLayout mKeyChipsRow;
     private EditText mUiInput;
+    private LinearLayout mEditActionsRow;
     private MaterialButton mConnectButton;
     private MaterialButton mConnectSftpButton;
 
@@ -140,7 +150,7 @@ public final class RemoteServerSheet {
         root.addView(text(mQuickSwitchOnly ? "Connected servers" : "Servers", 22f, true, color(R.color.text_primary_charcoal)));
         TextView subtitle = text(mQuickSwitchOnly
             ? "Pick a server to jump into."
-            : "Universal OpenSSH, SFTP & FTP connections, remote terminals and web tunnels.", 13f, false, color(R.color.text_secondary_charcoal));
+            : "OpenSSH, SFTP & FTP with native fingerprint security and masked credentials.", 13f, false, color(R.color.text_secondary_charcoal));
         subtitle.setPadding(0, dp(2), 0, dp(14));
         root.addView(subtitle);
 
@@ -163,7 +173,8 @@ public final class RemoteServerSheet {
             mSshConfigContainer.setOrientation(LinearLayout.VERTICAL);
             root.addView(mSshConfigContainer);
 
-            root.addView(sectionLabel("ADD / CONNECT SERVER"));
+            mFormSectionLabel = sectionLabel("ADD / CONNECT SERVER");
+            root.addView(mFormSectionLabel);
             buildForm(root);
         }
 
@@ -193,18 +204,14 @@ public final class RemoteServerSheet {
         refreshDiscoveryAsync();
     }
 
-    /** Loads Vault keys, local ~/.ssh keys, ~/.ssh/config hosts, and active meta notes off the UI thread. */
+    /** Loads native server credential length metadata, local ~/.ssh keys, and ~/.ssh/config off the UI thread. */
     private void refreshDiscoveryAsync() {
         final android.content.Context appCtx = mActivity.getApplicationContext();
         final List<RemoteServerManager.Server> connectedSnapshot = mManager.getConnected();
         sDiscoveryExecutor.execute(() -> {
-            List<NativeSecretSafeStore.SafeEntry> vaultKeys = mQuickSwitchOnly
-                ? Collections.emptyList()
-                : NativeSecretSafeStore.listByType(appCtx, NativeSecretSafeStore.EntryType.KEY);
-            Map<String, String> vaultNames = new HashMap<>();
-            for (NativeSecretSafeStore.SafeEntry e : vaultKeys) {
-                vaultNames.put(e.id, e.name);
-            }
+            Map<String, RemoteServerSecurityStore.CredentialMeta> credMeta = mQuickSwitchOnly
+                ? Collections.emptyMap()
+                : RemoteServerSecurityStore.loadAllMeta(appCtx);
             List<String> localKeys = mQuickSwitchOnly
                 ? Collections.emptyList()
                 : RemoteServerManager.discoverLocalSshKeys();
@@ -218,8 +225,7 @@ public final class RemoteServerSheet {
                     if (note != null) activeNotes.put(s.id, note);
                 }
             }
-            mCachedVaultKeys = vaultKeys;
-            mCachedVaultKeyNames = vaultNames;
+            mCachedCredMeta = credMeta;
             mCachedLocalKeys = localKeys;
             mCachedSshConfigEntries = sshConfigs;
             mCachedActiveNotes = activeNotes;
@@ -232,16 +238,30 @@ public final class RemoteServerSheet {
     }
 
     @NonNull
-    private String formatKeyLabelFast(@Nullable String keyRef) {
-        if (keyRef == null || keyRef.trim().isEmpty()) return "Password auth (no key)";
-        String trimmed = keyRef.trim();
-        if (NativeSecretSafeStore.isVaultKeyRef(trimmed)) {
-            String id = trimmed.substring(NativeSecretSafeStore.VAULT_KEY_PREFIX.length());
-            String name = mCachedVaultKeyNames.get(id);
-            return name != null ? ("Vault key: " + name) : "Vault key";
+    private RemoteServerSecurityStore.CredentialMeta resolveMetaForServer(@NonNull String serverId) {
+        RemoteServerSecurityStore.CredentialMeta cached = mCachedCredMeta.get(serverId);
+        if (cached != null) return cached;
+        return RemoteServerSecurityStore.getCredentialMeta(mActivity, serverId);
+    }
+
+    @NonNull
+    private String formatSavedCredentialSummary(@NonNull RemoteServerManager.Server server) {
+        RemoteServerSecurityStore.CredentialMeta meta = mCachedCredMeta.get(server.id);
+        if (meta == null) {
+            meta = RemoteServerSecurityStore.getCredentialMeta(mActivity, server.id);
         }
-        String shortName = trimmed.startsWith("~/.ssh/") ? trimmed.substring(7) : trimmed;
-        return "Key: " + shortName;
+        StringBuilder sb = new StringBuilder();
+        if (server.isSftp() && meta.hasKey()) {
+            sb.append("Key: ").append(RemoteServerSecurityStore.maskAsterisks(Math.min(meta.keyLength, 24)));
+        }
+        if (meta.hasPassword()) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
+            sb.append("Password: ").append(RemoteServerSecurityStore.maskAsterisks(Math.min(meta.passwordLength, 16)));
+        }
+        if (sb.length() == 0) {
+            return "Interactive auth";
+        }
+        return sb.toString();
     }
 
     /** 32dp top corners on the #1B1E23 surface; expanded straight away. */
@@ -328,16 +348,15 @@ public final class RemoteServerSheet {
             String label = entry.alias + " (" + (entry.user.isEmpty() ? entry.host : entry.user + "@" + entry.host)
                 + (entry.port != 22 ? ":" + entry.port : "") + ")";
             row.addView(chipButton(label, false, () -> {
-                mEditingId = null;
-                mEditingLocalPort = 0;
+                resetFormToNewMode();
                 mProtocol = RemoteServerManager.PROTOCOL_SFTP;
                 updateProtocolUi(false);
                 mNameInput.setText(entry.alias);
                 mHostInput.setText(entry.host);
                 mPortInput.setText(String.valueOf(entry.port));
                 mUserInput.setText(entry.user);
-                mPasswordInput.setText("");
-                mKeyInput.setText(entry.keyPath);
+                setPasswordInputProgrammatically("", false);
+                setKeyInputProgrammatically(entry.keyPath, false);
                 mUiInput.setText("");
                 refreshKeyChips();
                 mScroll.post(() -> mScroll.fullScroll(View.FOCUS_DOWN));
@@ -399,35 +418,50 @@ public final class RemoteServerSheet {
     private View savedCard(@NonNull RemoteServerManager.Server server) {
         LinearLayout card = card();
         card.addView(text(server.getDisplayName(), 16f, true, color(R.color.text_primary_charcoal)));
-        StringBuilder info = new StringBuilder((server.isSftp() ? "SSH / SFTP" : "FTP") + " \u00b7 " + server.getEndpoint());
-        if (server.isSftp()) {
-            String effectiveKey = server.keyPath;
-            if (effectiveKey == null || effectiveKey.isEmpty()) {
-                String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
-                effectiveKey = NativeSecretSafeStore.getServerKeyBinding(mActivity, serverKey);
-            }
-            info.append(" \u00b7 ").append(formatKeyLabelFast(effectiveKey));
-        }
-        TextView details = text(info.toString(), 12f, false, color(R.color.text_secondary_charcoal));
+
+        String info = (server.isSftp() ? "SSH / SFTP" : "FTP")
+            + " \u00b7 " + server.getEndpoint()
+            + " \u00b7 " + formatSavedCredentialSummary(server);
+        TextView details = text(info, 12f, false, color(R.color.text_secondary_charcoal));
         details.setPadding(0, dp(2), 0, 0);
         card.addView(details);
 
         List<MaterialButton> buttons = new ArrayList<>();
-        buttons.add(actionButton("Connect", true, () -> launchServerWithSafeGate(server, null, false)));
+        buttons.add(actionButton("Connect", true, () -> reconnectSavedWithFingerprint(server, false)));
         if (server.isSftp()) {
-            buttons.add(actionButton("SFTP Files", true, () -> launchServerWithSafeGate(server, null, true)));
+            buttons.add(actionButton("SFTP Files", true, () -> reconnectSavedWithFingerprint(server, true)));
         }
         buttons.add(actionButton("Edit", false, () -> {
             prefill(server);
             mScroll.post(() -> mScroll.fullScroll(View.FOCUS_DOWN));
-            if (mPasswordInput != null) mPasswordInput.requestFocus();
         }));
         buttons.add(actionButton("Forget", false, () -> {
+            if (server.id.equals(mEditingId)) {
+                resetFormToNewMode();
+            }
             mManager.forgetServer(server.id);
+            refreshDiscoveryAsync();
             rebuildLists();
         }));
         addButtonRows(card, buttons);
         return card;
+    }
+
+    private void reconnectSavedWithFingerprint(@NonNull RemoteServerManager.Server server, boolean sftpFiles) {
+        String title = sftpFiles ? "Fingerprint to Open SFTP" : "Fingerprint to Reconnect";
+        String subtitle = "Authenticate with fingerprint to reconnect to " + server.getDisplayName();
+        RemoteServerSecurityStore.authenticateFingerprint(
+            mActivity,
+            title,
+            subtitle,
+            () -> {
+                boolean started = mManager.connectSavedWithNativeCredentials(mActivity, server, sftpFiles);
+                if (started && mDialog != null && mDialog.isShowing()) {
+                    mDialog.dismiss();
+                }
+            },
+            null
+        );
     }
 
     private void addButtonRows(@NonNull LinearLayout card, @NonNull List<MaterialButton> buttons) {
@@ -446,7 +480,7 @@ public final class RemoteServerSheet {
 
 
     /* ---------------------------------------------------------------------------------------- */
-    /* Form                                                                                     */
+    /* Form + Native Asterisk Masking                                                           */
     /* ---------------------------------------------------------------------------------------- */
 
     private void buildForm(@NonNull LinearLayout root) {
@@ -461,10 +495,19 @@ public final class RemoteServerSheet {
         mPortInput = input("Port", InputType.TYPE_CLASS_NUMBER);
         mUserInput = input("Username (optional if in ~/.ssh/config)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        mPasswordInput = input("Password or key passphrase (optional, memory only)",
-            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        mKeyInput = input("SSH key (optional \u00b7 saved per server, blank = password)",
+
+        // Password: ALWAYS masked immediately as literal '*' (including pasted text).
+        mPasswordInput = input("Password or key passphrase (always hidden as *)",
+            InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        RemoteServerSecurityStore.setAsteriskMasking(mPasswordInput, true);
+        installPasswordMaskWatcher();
+
+        // Key / Key Path: path visible while typing, raw pasted keys hidden immediately as '*',
+        // and saved key paths hidden as '*' once saved.
+        mKeyInput = input("SSH / Encryption key or path (path hidden as * after saving)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        installKeyMaskWatcher();
+
         mUiInput = input("Remote AI / Web Interface Port or URL (e.g. 8080, 11434, 7860, http://127.0.0.1:8080)",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         mPortInput.setText("22");
@@ -481,7 +524,7 @@ public final class RemoteServerSheet {
         root.addView(mPasswordInput);
         root.addView(mKeyInput);
 
-        // Quick-pick chips for locally discovered ~/.ssh private keys.
+        // Quick-pick chips for locally discovered ~/.ssh private keys ONLY (no Secret Vault chips).
         LinearLayout chipsWrapper = new LinearLayout(mActivity);
         chipsWrapper.setOrientation(LinearLayout.VERTICAL);
         HorizontalScrollView chipsScroll = new HorizontalScrollView(mActivity);
@@ -498,10 +541,23 @@ public final class RemoteServerSheet {
 
         root.addView(mUiInput);
 
+        // Edit-mode action row: Save Changes (requires Fingerprint auth) + Cancel Edit.
+        mEditActionsRow = new LinearLayout(mActivity);
+        mEditActionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams editRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        editRowLp.topMargin = dp(14);
+        MaterialButton saveChangesButton = actionButton("Save Changes", true, this::onSaveChangesClicked);
+        MaterialButton cancelEditButton = actionButton("Cancel Edit", false, this::resetFormToNewMode);
+        mEditActionsRow.addView(saveChangesButton);
+        mEditActionsRow.addView(cancelEditButton);
+        mEditActionsRow.setVisibility(View.GONE);
+        root.addView(mEditActionsRow, editRowLp);
+
         mConnectButton = StudioDialogs.pillButton(mActivity, "Connect (Auto SSH / SFTP)", 0);
         mConnectButton.setOnClickListener(v -> onConnectClicked(false));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) mConnectButton.getLayoutParams();
-        lp.topMargin = dp(14);
+        lp.topMargin = dp(12);
         root.addView(mConnectButton);
 
         mConnectSftpButton = actionButton("Connect Directly to SFTP Files", false, () -> onConnectClicked(true));
@@ -515,30 +571,144 @@ public final class RemoteServerSheet {
         updateProtocolUi(false);
     }
 
+    /**
+     * Watches the password box so that:
+     * <ul>
+     *   <li>Every typed or pasted character stays immediately masked as literal {@code *}.</li>
+     *   <li>When editing a saved server, touching the asterisk placeholder replaces the placeholder
+     *       cleanly with only the newly typed/pasted characters (or clears it on Backspace) without
+     *       ever exposing the previously saved password.</li>
+     * </ul>
+     */
+    private void installPasswordMaskWatcher() {
+        mPasswordInput.addTextChangedListener(new TextWatcher() {
+            @Nullable private String pendingReplacement = null;
+
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (mSuppressWatcher) return;
+                if (mPasswordKeepingSaved) {
+                    pendingReplacement = count > 0
+                        ? s.subSequence(start, start + count).toString()
+                        : "";
+                }
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (mSuppressWatcher) return;
+                if (mPasswordKeepingSaved && pendingReplacement != null) {
+                    String replacement = pendingReplacement;
+                    pendingReplacement = null;
+                    mPasswordKeepingSaved = false;
+                    mSuppressWatcher = true;
+                    try {
+                        s.replace(0, s.length(), replacement);
+                        mPasswordInput.setSelection(s.length());
+                    } finally {
+                        mSuppressWatcher = false;
+                    }
+                }
+                RemoteServerSecurityStore.setAsteriskMasking(mPasswordInput, true);
+            }
+        });
+    }
+
+    /**
+     * Watches the key input box so that:
+     * <ul>
+     *   <li>Saved encryption key paths shown during Edit remain masked as asterisk-per-character.</li>
+     *   <li>When typing or pasting into the box: filesystem key paths (e.g. {@code ~/.ssh/id_ed25519})
+     *       remain visible until saved; raw pasted/typed key strings are immediately hidden as {@code *}.</li>
+     * </ul>
+     */
+    private void installKeyMaskWatcher() {
+        mKeyInput.addTextChangedListener(new TextWatcher() {
+            @Nullable private String pendingReplacement = null;
+
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (mSuppressWatcher) return;
+                if (mKeyKeepingSaved) {
+                    pendingReplacement = count > 0
+                        ? s.subSequence(start, start + count).toString()
+                        : "";
+                }
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (mSuppressWatcher) return;
+                if (mKeyKeepingSaved && pendingReplacement != null) {
+                    String replacement = pendingReplacement;
+                    pendingReplacement = null;
+                    mKeyKeepingSaved = false;
+                    mSuppressWatcher = true;
+                    try {
+                        s.replace(0, s.length(), replacement);
+                        mKeyInput.setSelection(s.length());
+                    } finally {
+                        mSuppressWatcher = false;
+                    }
+                }
+                if (mKeyKeepingSaved) {
+                    RemoteServerSecurityStore.setAsteriskMasking(mKeyInput, true);
+                } else {
+                    String current = s.toString();
+                    boolean visiblePath = RemoteServerSecurityStore.isKeyPathInput(current);
+                    RemoteServerSecurityStore.setAsteriskMasking(mKeyInput, !visiblePath);
+                }
+            }
+        });
+    }
+
+    private void setPasswordInputProgrammatically(@NonNull String text, boolean keepingSaved) {
+        mSuppressWatcher = true;
+        try {
+            mPasswordKeepingSaved = keepingSaved;
+            RemoteServerSecurityStore.setAsteriskMasking(mPasswordInput, true);
+            mPasswordInput.setText(text);
+            mPasswordInput.setSelection(text.length());
+        } finally {
+            mSuppressWatcher = false;
+        }
+    }
+
+    private void setKeyInputProgrammatically(@NonNull String text, boolean keepingSaved) {
+        mSuppressWatcher = true;
+        try {
+            mKeyKeepingSaved = keepingSaved;
+            boolean mask = keepingSaved || !RemoteServerSecurityStore.isKeyPathInput(text);
+            RemoteServerSecurityStore.setAsteriskMasking(mKeyInput, mask);
+            mKeyInput.setText(text);
+            mKeyInput.setSelection(text.length());
+        } finally {
+            mSuppressWatcher = false;
+        }
+    }
+
     private void refreshKeyChips() {
         if (mKeyChipsRow == null || mKeyChipsSection == null) return;
         mKeyChipsRow.removeAllViews();
-        List<NativeSecretSafeStore.SafeEntry> vaultKeys = mCachedVaultKeys;
         List<String> localKeys = mCachedLocalKeys;
 
         String current = mKeyInput == null ? "" : mKeyInput.getText().toString().trim();
-        mKeyChipsRow.addView(chipButton("No Key (Password)", current.isEmpty(), () -> {
-            mKeyInput.setText("");
+        boolean noKeySelected = !mKeyKeepingSaved && current.isEmpty();
+        mKeyChipsRow.addView(chipButton("No Key (Password)", noKeySelected, () -> {
+            setKeyInputProgrammatically("", false);
             refreshKeyChips();
         }));
-        for (NativeSecretSafeStore.SafeEntry vk : vaultKeys) {
-            String ref = NativeSecretSafeStore.VAULT_KEY_PREFIX + vk.id;
-            boolean selected = ref.equals(current);
-            mKeyChipsRow.addView(chipButton("Vault: " + vk.name, selected, () -> {
-                mKeyInput.setText(ref);
-                refreshKeyChips();
-            }));
-        }
         for (String keyPath : localKeys) {
             String shortName = keyPath.startsWith("~/.ssh/") ? keyPath.substring(7) : keyPath;
-            boolean selected = keyPath.equals(current);
+            boolean selected = !mKeyKeepingSaved && keyPath.equals(current);
             mKeyChipsRow.addView(chipButton(shortName, selected, () -> {
-                mKeyInput.setText(keyPath);
+                setKeyInputProgrammatically(keyPath, false);
                 refreshKeyChips();
             }));
         }
@@ -572,7 +742,7 @@ public final class RemoteServerSheet {
             mUserInput.setText(parsed.user);
         }
         if (parsed.keyPath != null && !parsed.keyPath.isEmpty()) {
-            mKeyInput.setText(parsed.keyPath);
+            setKeyInputProgrammatically(parsed.keyPath, false);
             refreshKeyChips();
         }
         if (parsed.uiSpec != null && !parsed.uiSpec.isEmpty()) {
@@ -586,28 +756,74 @@ public final class RemoteServerSheet {
         mEditingLocalPort = server.localPort;
         mProtocol = server.protocol;
         updateProtocolUi(false);
+
+        RemoteServerSecurityStore.CredentialMeta meta = resolveMetaForServer(server.id);
+
         mNameInput.setText(server.name);
         mHostInput.setText(server.host);
         mPortInput.setText(String.valueOf(server.port));
         mUserInput.setText(server.user);
-        mPasswordInput.setText("");
-        mKeyInput.setText(server.keyPath);
+
+        // NEVER reveal previous password: show exact asterisk-per-character mask and preserve if untouched.
+        if (meta.hasPassword()) {
+            setPasswordInputProgrammatically(
+                RemoteServerSecurityStore.maskAsterisks(meta.passwordLength), true);
+        } else {
+            setPasswordInputProgrammatically("", false);
+        }
+
+        // NEVER reveal saved encryption key path: show exact asterisk-per-character mask and preserve if untouched.
+        if (server.isSftp() && meta.hasKey()) {
+            setKeyInputProgrammatically(
+                RemoteServerSecurityStore.maskAsterisks(meta.keyLength), true);
+        } else {
+            setKeyInputProgrammatically("", false);
+        }
+
         mUiInput.setText(server.uiSpec);
+        updateEditingUi();
         refreshKeyChips();
     }
 
-    private void onConnectClicked(boolean explicitSftpFiles) {
+    private void resetFormToNewMode() {
+        mEditingId = null;
+        mEditingLocalPort = 0;
+        mProtocol = RemoteServerManager.PROTOCOL_SFTP;
+        if (mNameInput != null) mNameInput.setText("");
+        if (mHostInput != null) mHostInput.setText("");
+        if (mPortInput != null) mPortInput.setText("22");
+        if (mUserInput != null) mUserInput.setText("");
+        if (mPasswordInput != null) setPasswordInputProgrammatically("", false);
+        if (mKeyInput != null) setKeyInputProgrammatically("", false);
+        if (mUiInput != null) mUiInput.setText("");
+        updateEditingUi();
+        updateProtocolUi(false);
+        refreshKeyChips();
+    }
+
+    private void updateEditingUi() {
+        boolean editing = mEditingId != null;
+        if (mFormSectionLabel != null) {
+            mFormSectionLabel.setText(editing ? "EDIT SERVER (FINGERPRINT TO SAVE)" : "ADD / CONNECT SERVER");
+        }
+        if (mEditActionsRow != null) {
+            mEditActionsRow.setVisibility(editing ? View.VISIBLE : View.GONE);
+        }
+        updateProtocolUi(false);
+    }
+
+    @Nullable
+    private ValidatedForm validateAndBuildForm(boolean explicitSftpFiles) {
         boolean parsedPreferSftp = tryApplyParsedHostInput();
         boolean preferSftpFiles = explicitSftpFiles || parsedPreferSftp;
 
         String host = RemoteServerManager.stripBrackets(
             RemoteServerManager.sanitizeFieldInput(mHostInput.getText().toString()));
         String user = RemoteServerManager.sanitizeFieldInput(mUserInput.getText().toString());
-        String key = RemoteServerManager.normalizeKeyPath(mKeyInput.getText().toString());
         String ui = RemoteServerManager.sanitizeFieldInput(mUiInput.getText().toString());
-        String password = mPasswordInput.getText().toString();
         String portRaw = RemoteServerManager.sanitizeFieldInput(mPortInput.getText().toString());
         boolean sftp = RemoteServerManager.PROTOCOL_SFTP.equals(mProtocol);
+
         int port;
         if (portRaw.isEmpty()) {
             port = sftp ? 22 : 21;
@@ -621,23 +837,36 @@ public final class RemoteServerSheet {
 
         if (!RemoteServerManager.isValidHost(host)) {
             toast("Enter a valid host name, IP address, or ssh/sftp command");
-            return;
+            return null;
         }
         if (!RemoteServerManager.isValidPort(port)) {
             toast("Enter a port between 1 and 65535");
-            return;
+            return null;
         }
         if (sftp ? !RemoteServerManager.isValidOptionalUser(user) : !RemoteServerManager.isValidUser(user)) {
             toast("Enter a valid username");
-            return;
+            return null;
         }
-        if (sftp && !RemoteServerManager.isValidKeyPath(key)) {
-            toast("The SSH key path contains unsupported characters");
-            return;
+
+        String rawKeyInput = mKeyKeepingSaved ? "" : mKeyInput.getText().toString();
+        String trimmedKey = rawKeyInput.trim();
+        if (sftp && !mKeyKeepingSaved && !trimmedKey.isEmpty()) {
+            if (RemoteServerSecurityStore.isKeyPathInput(trimmedKey)) {
+                String normalizedPath = RemoteServerManager.normalizeKeyPath(trimmedKey);
+                if (!RemoteServerManager.isValidKeyPath(normalizedPath)) {
+                    toast("The SSH key path contains unsupported characters");
+                    return null;
+                }
+                rawKeyInput = normalizedPath;
+            } else if (trimmedKey.length() > MAX_INLINE_KEY_CHARS) {
+                toast("Encryption key exceeds maximum supported size");
+                return null;
+            }
         }
+
         if (!RemoteServerManager.isValidUiSpec(ui)) {
             toast("Interface: enter a port (8080) or a URL (http://127.0.0.1:8080)");
-            return;
+            return null;
         }
 
         RemoteServerManager.Server server = mEditingId != null
@@ -648,44 +877,111 @@ public final class RemoteServerSheet {
         server.host = host;
         server.port = port;
         server.user = user;
-        server.keyPath = sftp ? key : "";
+        server.keyPath = ""; // Encrypted natively in RemoteServerSecurityStore, never in plaintext prefs
         server.uiSpec = ui;
 
-        launchServerWithSafeGate(server, password, sftp && preferSftpFiles);
+        String newPassword = mPasswordKeepingSaved ? null : mPasswordInput.getText().toString();
+        String newKey = (sftp && !mKeyKeepingSaved) ? rawKeyInput : null;
+
+        return new ValidatedForm(
+            server,
+            newPassword,
+            mPasswordKeepingSaved,
+            newKey,
+            sftp && mKeyKeepingSaved,
+            sftp && preferSftpFiles,
+            mEditingId != null
+        );
     }
 
-    private void launchServerWithSafeGate(@NonNull RemoteServerManager.Server server,
-                                          @Nullable String password,
-                                          boolean sftpFiles) {
-        Runnable execute = () -> {
-            boolean started = sftpFiles
-                ? mManager.connectSftpFiles(mActivity, server, password)
-                : mManager.connect(mActivity, server, password);
+    private void onSaveChangesClicked() {
+        ValidatedForm form = validateAndBuildForm(false);
+        if (form == null) return;
+
+        RemoteServerSecurityStore.authenticateFingerprint(
+            mActivity,
+            "Authenticate to Save Changes",
+            "Verify fingerprint to secure changes for " + form.server.getDisplayName(),
+            () -> {
+                mManager.saveServerWithNativeSecurity(
+                    form.server,
+                    form.newPassword,
+                    form.keepSavedPassword,
+                    form.newKeyInput,
+                    form.keepSavedKey
+                );
+                resetFormToNewMode();
+                refreshDiscoveryAsync();
+                rebuildLists();
+                toast("Server changes secured");
+            },
+            null
+        );
+    }
+
+    private void onConnectClicked(boolean explicitSftpFiles) {
+        ValidatedForm form = validateAndBuildForm(explicitSftpFiles);
+        if (form == null) return;
+
+        boolean hasNewSecret = (form.newPassword != null && !form.newPassword.isEmpty())
+            || (form.newKeyInput != null && !form.newKeyInput.trim().isEmpty());
+        boolean requiresAuth = form.isEdit || hasNewSecret || form.keepSavedPassword || form.keepSavedKey;
+
+        Runnable saveAndConnect = () -> {
+            RemoteServerManager.Server saved = mManager.saveServerWithNativeSecurity(
+                form.server,
+                form.newPassword,
+                form.keepSavedPassword,
+                form.newKeyInput,
+                form.keepSavedKey
+            );
+            boolean started = mManager.connectSavedWithNativeCredentials(mActivity, saved, form.preferSftpFiles);
             if (started) {
-                if (mPasswordInput != null) mPasswordInput.setText("");
+                resetFormToNewMode();
                 if (mDialog != null && mDialog.isShowing()) mDialog.dismiss();
             }
         };
 
-        String effectiveKey = server.keyPath;
-        if ((effectiveKey == null || effectiveKey.isEmpty()) && server.isSftp()) {
-            String serverKey = NativeSecretSafeStore.buildServerConnectionKey(server.user, server.host, server.port);
-            effectiveKey = NativeSecretSafeStore.getServerKeyBinding(mActivity, serverKey);
-        }
-        boolean usesBoundKey = server.isSftp()
-            && effectiveKey != null && !effectiveKey.isEmpty();
-        if (usesBoundKey && NativeSecretSafeStore.isAuthLockRequired(mActivity)) {
-            NativeSecretSafeDialog.authenticateForSafe(
+        if (requiresAuth) {
+            String title = form.isEdit ? "Authenticate to Save & Connect" : "Secure Server Credentials";
+            String subtitle = form.isEdit
+                ? "Verify fingerprint to secure changes and connect to " + form.server.getDisplayName()
+                : "Verify fingerprint to encrypt and save credentials for " + form.server.getDisplayName();
+            RemoteServerSecurityStore.authenticateFingerprint(
                 mActivity,
-                "Unlock Bound SSH Key",
-                "Authenticate with Biometrics or Vault PIN to use "
-                    + NativeSecretSafeStore.formatKeyDisplayLabel(mActivity, effectiveKey)
-                    + " for " + server.getDisplayName(),
-                execute,
+                title,
+                subtitle,
+                saveAndConnect,
                 null
             );
         } else {
-            execute.run();
+            saveAndConnect.run();
+        }
+    }
+
+    private static final class ValidatedForm {
+        @NonNull final RemoteServerManager.Server server;
+        @Nullable final String newPassword;
+        final boolean keepSavedPassword;
+        @Nullable final String newKeyInput;
+        final boolean keepSavedKey;
+        final boolean preferSftpFiles;
+        final boolean isEdit;
+
+        ValidatedForm(@NonNull RemoteServerManager.Server server,
+                      @Nullable String newPassword,
+                      boolean keepSavedPassword,
+                      @Nullable String newKeyInput,
+                      boolean keepSavedKey,
+                      boolean preferSftpFiles,
+                      boolean isEdit) {
+            this.server = server;
+            this.newPassword = newPassword;
+            this.keepSavedPassword = keepSavedPassword;
+            this.newKeyInput = newKeyInput;
+            this.keepSavedKey = keepSavedKey;
+            this.preferSftpFiles = preferSftpFiles;
+            this.isEdit = isEdit;
         }
     }
 
@@ -695,6 +991,7 @@ public final class RemoteServerSheet {
 
     private void updateProtocolUi(boolean adjustPort) {
         boolean sftp = RemoteServerManager.PROTOCOL_SFTP.equals(mProtocol);
+        boolean editing = mEditingId != null;
         styleProtocolButton(mSftpButton, sftp);
         styleProtocolButton(mFtpButton, !sftp);
         if (mKeyInput != null) mKeyInput.setVisibility(sftp ? View.VISIBLE : View.GONE);
@@ -703,7 +1000,11 @@ public final class RemoteServerSheet {
             mKeyChipsSection.setVisibility(sftp && hasChips ? View.VISIBLE : View.GONE);
         }
         if (mConnectButton != null) {
-            mConnectButton.setText(sftp ? "Connect (Auto SSH / SFTP)" : "Connect FTP");
+            if (editing) {
+                mConnectButton.setText(sftp ? "Save & Connect (SSH / SFTP)" : "Save & Connect FTP");
+            } else {
+                mConnectButton.setText(sftp ? "Connect (Auto SSH / SFTP)" : "Connect FTP");
+            }
         }
         if (mConnectSftpButton != null) {
             mConnectSftpButton.setVisibility(sftp ? View.VISIBLE : View.GONE);

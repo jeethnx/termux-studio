@@ -96,7 +96,7 @@ set_status "CONNECTING"
 
 cleanup_ephemeral_key() {
   case "$EXPLICIT_KEY" in
-    */.vault_srv_key_*)
+    */.vault_srv_key_*|*/.srv_key_*)
       rm -f "$EXPLICIT_KEY" 2>/dev/null || true
       ;;
   esac

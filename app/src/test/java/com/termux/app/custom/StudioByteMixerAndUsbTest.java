@@ -278,11 +278,76 @@ public class StudioByteMixerAndUsbTest {
         assertFalse(NativeSecretSafeStore.isVaultKeyRef("~/.ssh/id_ed25519"));
         assertFalse(NativeSecretSafeStore.isVaultKeyRef(null));
 
-        assertTrue(RemoteServerManager.isValidKeyPath("vault:a1b2c3d4-e5f6"));
-        assertFalse(RemoteServerManager.isValidKeyPath("vault:bad;rm -rf /"));
         assertTrue(RemoteServerManager.isValidKeyPath("~/.ssh/prod_key"));
+        assertFalse(RemoteServerManager.isValidKeyPath("~/.ssh/bad;rm -rf /"));
         assertTrue(RemoteServerManager.isValidKeyPath(""));
-        assertEquals("vault:MyKey_01", RemoteServerManager.normalizeKeyPath("vault:MyKey_01"));
+        assertEquals("~/.ssh/id_ed25519", RemoteServerManager.normalizeKeyPath("$HOME/.ssh/id_ed25519"));
+    }
+
+    @Test
+    public void wirelessAdbBeaconMatchingAndMdnsParsersWorkAcrossAndroidOems() {
+        // Android 11-17 / Samsung One UI often prepend a leading dot or append .local.
+        assertTrue(WirelessAdbEngine.matchesNsdServiceType("._adb-tls-connect._tcp", WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+        assertTrue(WirelessAdbEngine.matchesNsdServiceType("_adb-tls-connect._tcp.", WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+        assertTrue(WirelessAdbEngine.matchesNsdServiceType("_adb-tls-connect._tcp.local.", WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+        assertTrue(WirelessAdbEngine.matchesNsdServiceType("._adb-tls-pairing._tcp", WirelessAdbEngine.SERVICE_TYPE_PAIRING_BASE));
+        assertFalse(WirelessAdbEngine.matchesNsdServiceType("._adb-tls-pairing._tcp", WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+        assertFalse(WirelessAdbEngine.matchesNsdServiceType("", WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+        assertFalse(WirelessAdbEngine.matchesNsdServiceType(null, WirelessAdbEngine.SERVICE_TYPE_CONNECT_BASE));
+
+        String mdnsOut = "List of discovered mdns services\n"
+            + "adb-OTHER-123\t_adb-tls-connect._tcp\t192.168.1.99:41111\n"
+            + "adb-MINE-456\t_adb-tls-connect._tcp\t[fe80::1]:42222\n"
+            + "adb-MINE-456\t_adb-tls-connect._tcp\t192.168.1.42:37891\n"
+            + "studio-pair\t_adb-tls-pairing._tcp\t192.168.1.42:40123\n";
+        java.util.List<WirelessAdbEngine.DiscoveredEndpoint> endpoints =
+            WirelessAdbEngine.parseMdnsServicesOutput(mdnsOut, "192.168.1.42");
+        // Local device IPv4 endpoints prioritized ahead of other LAN devices; IPv6 skipped
+        assertEquals(3, endpoints.size());
+        assertEquals("192.168.1.42", endpoints.get(0).host);
+        assertEquals(37891, endpoints.get(0).port);
+        assertFalse(endpoints.get(0).isPairing);
+        assertEquals("192.168.1.42", endpoints.get(1).host);
+        assertEquals(40123, endpoints.get(1).port);
+        assertTrue(endpoints.get(1).isPairing);
+        assertEquals("192.168.1.99", endpoints.get(2).host);
+
+        String devicesOut = "List of devices attached\n"
+            + "192.168.1.99:37000\toffline\n"
+            + "192.168.1.42:38123\tdevice\n"
+            + "R3GL303WWNE\tdevice\n";
+        assertEquals("192.168.1.42:38123",
+            WirelessAdbEngine.parseAlreadyConnectedTarget(devicesOut, "192.168.1.42"));
+    }
+
+    @Test
+    public void serverNativeSecurityMasksPasswordsAndRawKeysImmediatelyAndKeyPathsAfterSave() {
+        // Exact asterisk-per-character masking
+        assertEquals("", RemoteServerSecurityStore.maskAsterisks(0));
+        assertEquals("**********", RemoteServerSecurityStore.maskAsterisks(10));
+
+        // Key path vs raw key classification
+        assertTrue(RemoteServerSecurityStore.isKeyPathInput("~/.ssh/id_ed25519"));
+        assertTrue(RemoteServerSecurityStore.isKeyPathInput("/data/data/com.termux/files/home/.ssh/id_rsa"));
+        assertTrue(RemoteServerSecurityStore.isKeyPathInput("$HOME/.ssh/prod.pem"));
+        assertTrue(RemoteServerSecurityStore.isKeyPathInput("./keys/server.key"));
+        assertTrue(RemoteServerSecurityStore.isKeyPathInput(""));
+        assertFalse(RemoteServerSecurityStore.isKeyPathInput("-----BEGIN OPENSSH PRIVATE KEY-----\nabc123"));
+        assertFalse(RemoteServerSecurityStore.isKeyPathInput("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."));
+        assertFalse(RemoteServerSecurityStore.isKeyPathInput("superSecretRawKeyToken9876"));
+
+        // AsteriskPasswordTransformationMethod instantaneously hides every char (typed or pasted)
+        RemoteServerSecurityStore.AsteriskPasswordTransformationMethod tm =
+            RemoteServerSecurityStore.AsteriskPasswordTransformationMethod.getInstance();
+        CharSequence masked = tm.getTransformation("PastedSecret!42", null);
+        assertEquals(15, masked.length());
+        assertEquals("***************", masked.toString());
+        for (int i = 0; i < masked.length(); i++) {
+            assertEquals('*', masked.charAt(i));
+        }
+        char[] buf = new char[5];
+        ((android.text.GetChars) masked).getChars(2, 7, buf, 0);
+        assertArrayEquals(new char[]{'*', '*', '*', '*', '*'}, buf);
     }
 
     @Test
