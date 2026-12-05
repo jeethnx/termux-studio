@@ -83,8 +83,6 @@ public class StudioByteMixerAndUsbTest {
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("bytemixer demo.html"));
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("usb-bridge status"));
         assertTrue(StudioCodePreviewEngine.isDisallowedCommand("adb-bridge devices"));
-        assertTrue(StudioCodePreviewEngine.isDisallowedCommand("nfc-bridge status"));
-        assertTrue(StudioCodePreviewEngine.isDisallowedCommand("hw-bridge sensors"));
         assertFalse(StudioCodePreviewEngine.isDisallowedCommand("play song.mp3"));
     }
 
@@ -194,52 +192,6 @@ public class StudioByteMixerAndUsbTest {
         assertEquals((byte) 0xAA, vbr[511]);
         String fsType = new String(vbr, 82, 8, StandardCharsets.US_ASCII);
         assertEquals("FAT32   ", fsType);
-    }
-
-    @Test
-    public void nfcHardwareEngineUidNdefAndTaskPayloadsRoundTripCleanly() {
-        byte[] uid = new byte[]{0x04, (byte) 0xA1, (byte) 0xB2, 0x7F};
-        assertEquals("04:A1:B2:7F", StudioNfcHardwareEngine.formatUidHex(uid));
-        assertEquals("04:A1:B2:7F", StudioNfcHardwareEngine.normalizeUidHex("04a1b27f"));
-        assertEquals("*", StudioNfcHardwareEngine.normalizeUidHex("*"));
-
-        byte[] wellKnownText = StudioNfcHardwareEngine.buildWellKnownTextPayload("en", "Hello Termux NFC!");
-        assertEquals("Hello Termux NFC!", StudioNfcHardwareEngine.decodeWellKnownTextPayload(wellKnownText));
-
-        byte[] wellKnownUri = new byte[]{(byte) 0x04, 'g', 'i', 't', 'h', 'u', 'b', '.', 'c', 'o', 'm'};
-        assertEquals("https://github.com", StudioNfcHardwareEngine.decodeWellKnownUriPayload(wellKnownUri));
-
-        String taskJson = StudioNfcHardwareEngine.encodeTaskPayloadJson("Deploy", "echo \"nfc-ok\"");
-        assertTrue(taskJson.contains("\"label\":\"Deploy\""));
-        assertTrue(taskJson.contains("\"command\":\"echo \\\"nfc-ok\\\"\""));
-
-        StudioNfcHardwareEngine.NfcTaskRule rule =
-            new StudioNfcHardwareEngine.NfcTaskRule("04a1b27f", "Backup", "tar -czf ~/b.tgz ~/src", true);
-        assertEquals("04:A1:B2:7F", rule.uidHex);
-        assertEquals("Backup", rule.label);
-        assertEquals("tar -czf ~/b.tgz ~/src", rule.command);
-        assertTrue(rule.autoExecute);
-
-        // Wi-Fi WSC TLV builder (WPA2-Personal & Open)
-        byte[] wscWpa = StudioNfcHardwareEngine.buildWifiWscPayload("StudioNet", "Secret1234", false);
-        assertTrue(wscWpa.length > 20);
-        // Credential TLV header = 0x10 0x0E
-        assertEquals(0x10, wscWpa[0] & 0xFF);
-        assertEquals(0x0E, wscWpa[1] & 0xFF);
-        String wscText = new String(wscWpa, StandardCharsets.UTF_8);
-        assertTrue(wscText.contains("StudioNet"));
-        assertTrue(wscText.contains("Secret1234"));
-
-        byte[] wscOpen = StudioNfcHardwareEngine.buildWifiWscPayload("GuestWiFi", "", true);
-        assertTrue(new String(wscOpen, StandardCharsets.UTF_8).contains("GuestWiFi"));
-
-        // vCard 3.0 payload builder
-        String vc = StudioNfcHardwareEngine.buildVcardPayload("TJ Studio", "+15551234", "tj@termux.dev");
-        assertTrue(vc.contains("BEGIN:VCARD"));
-        assertTrue(vc.contains("FN:TJ Studio"));
-        assertTrue(vc.contains("TEL:+15551234"));
-        assertTrue(vc.contains("EMAIL:tj@termux.dev"));
-        assertTrue(vc.contains("END:VCARD"));
     }
 
     @Test
@@ -414,19 +366,6 @@ public class StudioByteMixerAndUsbTest {
         assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(1, 0, false, false, false, null, null));
         assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 1, false, false, false, null, null));
         assertTrue(StudioUsbOtgBridge.isWiredConnectionActive(0, 0, false, false, false, null, "host [device]"));
-    }
-
-    @Test
-    public void nfcDirectRfAndMemoryPageFormattersRenderHexAndAsciiCleanly() {
-        byte[] apduResp = new byte[]{'O', 'K', (byte) 0x90, 0x00};
-        String formatted = StudioNfcHardwareEngine.formatBytesWithAscii(apduResp);
-        assertTrue(formatted.contains("4F:4B:90:00"));
-        assertTrue(formatted.contains("ASCII: OK.."));
-
-        byte[] mem = new byte[]{0x04, 0x11, 0x22, 0x33, 'T', 'E', 'S', 'T'};
-        String dump = StudioNfcHardwareEngine.formatMemoryPagesDump(mem, 4);
-        assertTrue(dump.contains("P000: 04 11 22 33  | ..\"3"));
-        assertTrue(dump.contains("P001: 54 45 53 54  | TEST"));
     }
 
     @Test
@@ -605,121 +544,62 @@ public class StudioByteMixerAndUsbTest {
     }
 
     @Test
-    public void nfcHceType4NdefFullReadAndUpdateCycle() {
-        StudioNfcHardwareEngine.HceSessionState state = new StudioNfcHardwareEngine.HceSessionState();
-        byte[] initialNdef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Hello HCE!");
-        byte[] defResp = new byte[]{0x6A, (byte) 0x82};
+    public void aiCloudAutoFetchParsesEnvFilesAndInfersProvidersAccurately() {
+        String sampleDotEnv =
+            "# Termux shell exports\n"
+            + "export OPENAI_API_KEY=\"sk-proj-abc1234567890XYZ\"\n"
+            + "OPENROUTER_API_KEY='sk-or-v1-998877665544332211'\n"
+            + "GEMINI_API_KEY=AIzaSyDummyKeyValue123456789 # inline comment\n"
+            + "set -gx GROQ_API_KEY \"gsk_fasttoken1234567890\"\n"
+            + "DEEPSEEK_API_KEY=your_api_key_here\n";
+        java.util.Map<String, String> parsed = StudioAiConfig.parseEnvKeyValues(sampleDotEnv);
+        assertEquals("sk-proj-abc1234567890XYZ", parsed.get("OPENAI_API_KEY"));
+        assertEquals("sk-or-v1-998877665544332211", parsed.get("OPENROUTER_API_KEY"));
+        assertEquals("AIzaSyDummyKeyValue123456789", parsed.get("GEMINI_API_KEY"));
+        assertEquals("gsk_fasttoken1234567890", parsed.get("GROQ_API_KEY"));
+        assertEquals("your_api_key_here", parsed.get("DEEPSEEK_API_KEY"));
 
-        // 1. SELECT Type-4 NDEF Application AID D2760000850101
-        StudioNfcHardwareEngine.HceProcessOutcome selAid = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00A4040007D276000085010100"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals("9000", StudioNfcHardwareEngine.compactHex(selAid.response, 32));
-        assertTrue(state.ndefAppSelected);
+        // Placeholder rejection
+        assertTrue(StudioAiConfig.isLikelyPlaceholderKey(""));
+        assertTrue(StudioAiConfig.isLikelyPlaceholderKey("short"));
+        assertTrue(StudioAiConfig.isLikelyPlaceholderKey("your_api_key_here"));
+        assertTrue(StudioAiConfig.isLikelyPlaceholderKey("•••••••• (saved)"));
+        assertFalse(StudioAiConfig.isLikelyPlaceholderKey("sk-proj-abc1234567890XYZ"));
 
-        // 2. SELECT CC File (E103) and READ BINARY (15 bytes)
-        StudioNfcHardwareEngine.HceProcessOutcome selCc = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00A4000C02E103"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals("9000", StudioNfcHardwareEngine.compactHex(selCc.response, 32));
-
-        StudioNfcHardwareEngine.HceProcessOutcome readCc = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00B000000F"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals(17, readCc.response.length); // 15 CC bytes + 90 00
-        assertEquals(0x00, readCc.response[14] & 0xFF); // writable flag = 0x00
-        assertEquals((byte) 0x90, readCc.response[15]);
-
-        // 3. SELECT NDEF File (E104) and READ BINARY -> verifies 2-byte NLEN + exact NDEF payload
-        StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00A4000C02E104"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-
-        StudioNfcHardwareEngine.HceProcessOutcome readNdef = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00B0000040"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        int reportedLen = ((readNdef.response[0] & 0xFF) << 8) | (readNdef.response[1] & 0xFF);
-        assertEquals(initialNdef.length, reportedLen);
-        // Verify exact NFC Forum Well-Known Text record header (D1 01 <len> 54 02 'e' 'n' ...)
-        assertEquals((byte) 0xD1, readNdef.response[2]);
-        assertEquals((byte) 0x54, readNdef.response[5]); // 'T'
-        assertEquals(0x02, readNdef.response[6] & 0xFF); // langLen = 2 ("en")
-        byte[] textPayload = java.util.Arrays.copyOfRange(readNdef.response, 6, 2 + reportedLen);
-        assertEquals("Hello HCE!", StudioNfcHardwareEngine.decodeWellKnownTextPayload(textPayload));
-
-        // 4. UPDATE BINARY when writable=false MUST fail with 6985
-        StudioNfcHardwareEngine.HceProcessOutcome rejected = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00D60000020000"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, false,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals("6985", StudioNfcHardwareEngine.compactHex(rejected.response, 16));
-
-        // 5. UPDATE BINARY full NFC Forum write sequence when writable=true commits new NDEF bytes!
-        byte[] newNdef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Updated via RF");
-        // Step A: NLEN = 00 00
-        StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00D60000020000"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        // Step B: write payload @ offset 2
-        byte[] writePayloadApdu = new byte[5 + newNdef.length];
-        writePayloadApdu[0] = 0x00; writePayloadApdu[1] = (byte) 0xD6;
-        writePayloadApdu[2] = 0x00; writePayloadApdu[3] = 0x02;
-        writePayloadApdu[4] = (byte) newNdef.length;
-        System.arraycopy(newNdef, 0, writePayloadApdu, 5, newNdef.length);
-        StudioNfcHardwareEngine.HceProcessOutcome mid = StudioNfcHardwareEngine.processHceApduCore(
-            writePayloadApdu, state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals("9000", StudioNfcHardwareEngine.compactHex(mid.response, 16));
-        assertNull(mid.updatedNdefPayload);
-        // Step C: commit final NLEN @ offset 0
-        byte[] commitApdu = new byte[]{0x00, (byte) 0xD6, 0x00, 0x00, 0x02,
-            (byte) ((newNdef.length >> 8) & 0xFF), (byte) (newNdef.length & 0xFF)};
-        StudioNfcHardwareEngine.HceProcessOutcome committed = StudioNfcHardwareEngine.processHceApduCore(
-            commitApdu, state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            initialNdef, java.util.Collections.emptyList(), defResp);
-        assertEquals("9000", StudioNfcHardwareEngine.compactHex(committed.response, 16));
-        assertNotNull(committed.updatedNdefPayload);
-        assertArrayEquals(newNdef, committed.updatedNdefPayload);
+        // Provider auto-inference by prefix & variable name
+        assertEquals("openrouter_claude", StudioAiConfig.inferCloudPreset("sk-or-v1-998877665544332211", "").id);
+        assertEquals("gemini", StudioAiConfig.inferCloudPreset("AIzaSyDummyKeyValue123456789", "").id);
+        assertEquals("groq", StudioAiConfig.inferCloudPreset("gsk_fasttoken1234567890", "").id);
+        assertEquals("xai", StudioAiConfig.inferCloudPreset("xai-1234567890abcdef", "").id);
+        assertEquals("cerebras", StudioAiConfig.inferCloudPreset("csk-1234567890abcdef", "").id);
+        assertEquals("openai", StudioAiConfig.inferCloudPreset("sk-proj-abc1234567890XYZ", "").id);
+        assertEquals("deepseek", StudioAiConfig.inferCloudPreset("ds-token-1234567890123", "DEEPSEEK_API_KEY").id);
+        assertEquals("mistral", StudioAiConfig.inferCloudPreset("ms-token-1234567890123", "CODESTRAL_API_KEY").id);
     }
 
     @Test
-    public void nfcHceCustomApduSignalMimicryRulesAndStudioAid() {
-        StudioNfcHardwareEngine.HceSessionState state = new StudioNfcHardwareEngine.HceSessionState();
-        byte[] ndef = StudioNfcHardwareEngine.buildDefaultNdefTextBytes("Test");
-        byte[] defResp = new byte[]{0x6A, (byte) 0x82};
+    public void localAiServerUrlNormalizationAndModelParsingSupportOllamaAndOpenAi() {
+        assertEquals("http://127.0.0.1:11434/v1", StudioAiConfig.normalizeOpenAiBaseUrl("127.0.0.1:11434"));
+        assertEquals("http://192.168.1.42:1234/v1", StudioAiConfig.normalizeOpenAiBaseUrl("http://192.168.1.42:1234/"));
+        assertEquals("http://127.0.0.1:8080/v1", StudioAiConfig.normalizeOpenAiBaseUrl("http://127.0.0.1:8080/v1/chat/completions"));
 
-        // Built-in Studio Custom AID handshake replies "TERMUX" + 90 00
-        StudioNfcHardwareEngine.HceProcessOutcome studioSel = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("00A4040007F05445524D5558"),
-            state, StudioNfcHardwareEngine.HCE_MODE_HYBRID, true,
-            ndef, java.util.Collections.emptyList(), defResp);
-        assertEquals("5445524D55589000", StudioNfcHardwareEngine.compactHex(studioSel.response, 32));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://127.0.0.1:11434/v1"));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://localhost:1234/v1"));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://192.168.1.50:11434/v1"));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://10.0.0.12:8000/v1"));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://172.16.4.9:5001/v1"));
+        assertTrue(StudioAiConfig.isPrivateOrLocalUrl("http://mac-studio.local:11434/v1"));
+        assertFalse(StudioAiConfig.isPrivateOrLocalUrl("https://api.openai.com/v1"));
+        assertFalse(StudioAiConfig.isPrivateOrLocalUrl("https://openrouter.ai/api/v1"));
 
-        // Custom rules: exact > longest prefix > wildcard '*'
-        java.util.List<StudioNfcHardwareEngine.HceRule> rules = java.util.Arrays.asList(
-            new StudioNfcHardwareEngine.HceRule("r1", "Wildcard", "*", "BEEF9000"),
-            new StudioNfcHardwareEngine.HceRule("r2", "Prefix", "80CA", "CAFE9000"),
-            new StudioNfcHardwareEngine.HceRule("r3", "Exact", "80CA000100", "112233449000")
-        );
-        StudioNfcHardwareEngine.HceProcessOutcome exact = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("80CA000100"),
-            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
-        assertEquals("112233449000", StudioNfcHardwareEngine.compactHex(exact.response, 32));
+        // OpenAI /v1/models response
+        java.util.List<String> openAiModels = StudioLlamaBackend.parseModelIdsFromJson(
+            "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4.1\"},{\"id\":\"o4-mini\"}]}");
+        assertEquals(java.util.Arrays.asList("gpt-4.1", "o4-mini"), openAiModels);
 
-        StudioNfcHardwareEngine.HceProcessOutcome prefix = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("80CA9999"),
-            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
-        assertEquals("CAFE9000", StudioNfcHardwareEngine.compactHex(prefix.response, 32));
-
-        StudioNfcHardwareEngine.HceProcessOutcome wild = StudioNfcHardwareEngine.processHceApduCore(
-            StudioUsbOtgBridge.parseHexBytes("FF0102"),
-            state, StudioNfcHardwareEngine.HCE_MODE_APDU, true, ndef, rules, defResp);
-        assertEquals("BEEF9000", StudioNfcHardwareEngine.compactHex(wild.response, 32));
+        // Ollama /api/tags response
+        java.util.List<String> ollamaModels = StudioLlamaBackend.parseModelIdsFromJson(
+            "{\"models\":[{\"name\":\"qwen2.5-coder:7b\"},{\"name\":\"llama3.2:3b\"}]}");
+        assertEquals(java.util.Arrays.asList("llama3.2:3b", "qwen2.5-coder:7b"), ollamaModels);
     }
 }

@@ -505,7 +505,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this).handleNfcIntent(this, intent);
         checkTestDistroIntent(intent);
     }
 
@@ -602,13 +601,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // notification with the crash details if it did
         TermuxCrashUtils.notifyAppCrashFromCrashLogFile(this, LOG_TAG);
 
-        com.termux.app.custom.StudioNfcHardwareEngine nfcEngine =
-            com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this);
-        nfcEngine.enableForegroundReader(this);
-        if (mIsOnResumeAfterOnCreate) {
-            nfcEngine.handleNfcIntent(this, getIntent());
-        }
-
         mIsOnResumeAfterOnCreate = false;
     }
 
@@ -627,8 +619,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = false;
-
-        com.termux.app.custom.StudioNfcHardwareEngine.getInstance(this).disableForegroundReader(this);
 
         if (mNativeUpgradeController != null)
             mNativeUpgradeController.onStop();

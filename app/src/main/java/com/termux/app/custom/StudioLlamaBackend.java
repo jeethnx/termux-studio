@@ -75,6 +75,29 @@ public final class StudioLlamaBackend {
         void onResult(@Nullable String responseText, @Nullable String error);
     }
 
+    public static final class DetectedLocalServer {
+        @NonNull public final String presetId;
+        @NonNull public final String label;
+        @NonNull public final String baseUrl;
+        @NonNull public final List<String> models;
+
+        public DetectedLocalServer(@NonNull String presetId, @NonNull String label,
+                                   @NonNull String baseUrl, @NonNull List<String> models) {
+            this.presetId = presetId;
+            this.label = label;
+            this.baseUrl = baseUrl;
+            this.models = models;
+        }
+    }
+
+    public interface LocalServersCallback {
+        void onServersDetected(@NonNull List<DetectedLocalServer> servers);
+    }
+
+    public interface ModelsListCallback {
+        void onModelsFetched(@NonNull List<String> models, @Nullable String error);
+    }
+
     private static volatile StudioLlamaBackend sInstance;
     private final ExecutorService mExecutor = Executors.newCachedThreadPool();
     @Nullable private final Handler mMain = initMainHandlerSafe();
@@ -385,6 +408,158 @@ public final class StudioLlamaBackend {
         });
     }
 
+    /** Downloads any direct `.gguf` URL (Hugging Face, LAN mirror, etc.) straight into `~/models/`. */
+    public void downloadCustomGgufUrl(@NonNull Context context, @NonNull String rawUrl,
+                                      @NonNull ProgressCallback cb) {
+        String url = rawUrl.trim();
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            mMain.post(() -> cb.onFinished(false, "URL must start with http:// or https://"));
+            return;
+        }
+        String fileName = "custom_model_" + (System.currentTimeMillis() / 1000L) + ".gguf";
+        try {
+            String path = new URL(url).getPath();
+            if (path != null) {
+                int slash = path.lastIndexOf('/');
+                String tail = slash >= 0 ? path.substring(slash + 1) : path;
+                tail = tail.replaceAll("[^A-Za-z0-9._-]", "_");
+                if (!tail.isEmpty()) {
+                    if (!tail.toLowerCase(Locale.ROOT).endsWith(".gguf")) tail += ".gguf";
+                    fileName = tail;
+                }
+            }
+        } catch (Throwable ignored) {}
+        StudioAiConfig.CatalogModel synthetic = new StudioAiConfig.CatalogModel(
+            fileName, fileName, "", url, "Direct GGUF download"
+        );
+        downloadCatalogModel(context, synthetic, cb);
+    }
+
+    /**
+     * Probes common local AI server ports (Ollama :11434, LM Studio :1234, external llama-server :8080,
+     * KoboldCpp :5001, vLLM/LocalAI :8000, Jan :1337) and returns any live endpoints + their models.
+     */
+    public void detectLocalAiServers(@NonNull Context context, @NonNull LocalServersCallback cb) {
+        mExecutor.execute(() -> {
+            List<DetectedLocalServer> found = new ArrayList<>();
+            for (StudioAiConfig.LocalServerPreset preset : StudioAiConfig.LOCAL_SERVER_PRESETS) {
+                if (preset.defaultPort <= 0) continue;
+                List<String> models = probeEndpointModelsSync(context, preset.baseUrl, "", true, 700);
+                if (models != null) {
+                    found.add(new DetectedLocalServer(preset.id, preset.label, preset.baseUrl, models));
+                }
+            }
+            mMain.post(() -> cb.onServersDetected(found));
+        });
+    }
+
+    /** Fetches live model IDs from any OpenAI-compatible (`/v1/models`) or Ollama (`/api/tags`) endpoint. */
+    public void fetchAvailableModels(@NonNull Context context, @NonNull String rawBaseUrl,
+                                     @Nullable String apiKey, boolean isLocal,
+                                     @NonNull ModelsListCallback cb) {
+        mExecutor.execute(() -> {
+            String baseUrl = StudioAiConfig.normalizeOpenAiBaseUrl(rawBaseUrl);
+            String key = apiKey != null ? apiKey.trim() : "";
+            List<String> models = probeEndpointModelsSync(context, baseUrl, key, isLocal || StudioAiConfig.isPrivateOrLocalUrl(baseUrl), 6_000);
+            if (models == null) {
+                mMain.post(() -> cb.onModelsFetched(Collections.emptyList(), "Could not reach model list endpoint at " + baseUrl));
+            } else {
+                mMain.post(() -> cb.onModelsFetched(models, null));
+            }
+        });
+    }
+
+    /**
+     * Pure JSON parser supporting both OpenAI {@code {"data":[{"id":"..."}]}} and Ollama
+     * {@code {"models":[{"name":"..."}]}} responses.
+     */
+    @NonNull
+    public static List<String> parseModelIdsFromJson(@Nullable String jsonBody) {
+        List<String> ids = new ArrayList<>();
+        if (jsonBody == null || jsonBody.trim().isEmpty()) return ids;
+        try {
+            JSONObject root = new JSONObject(jsonBody);
+            JSONArray data = root.optJSONArray("data");
+            if (data != null) {
+                for (int i = 0; i < data.length(); i++) {
+                    JSONObject item = data.optJSONObject(i);
+                    if (item == null) continue;
+                    String id = item.optString("id", "").trim();
+                    if (!id.isEmpty() && !ids.contains(id)) ids.add(id);
+                }
+            }
+            JSONArray models = root.optJSONArray("models");
+            if (models != null) {
+                for (int i = 0; i < models.length(); i++) {
+                    JSONObject item = models.optJSONObject(i);
+                    if (item == null) continue;
+                    String id = item.optString("name", item.optString("model", "")).trim();
+                    if (!id.isEmpty() && !ids.contains(id)) ids.add(id);
+                }
+            }
+        } catch (Throwable ignored) {}
+        // Lightweight fallback when org.json is stubbed (local JVM unit tests) or slightly non-standard
+        if (ids.isEmpty()) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"(?:id|name)\"\\s*:\\s*\"([^\"]+)\"")
+                .matcher(jsonBody);
+            while (m.find()) {
+                String candidate = m.group(1);
+                if (candidate != null) {
+                    candidate = candidate.trim();
+                    if (!candidate.isEmpty() && !"list".equalsIgnoreCase(candidate) && !ids.contains(candidate)) {
+                        ids.add(candidate);
+                    }
+                }
+            }
+        }
+        Collections.sort(ids, String::compareToIgnoreCase);
+        return ids;
+    }
+
+    @Nullable
+    private List<String> probeEndpointModelsSync(@NonNull Context context, @NonNull String baseUrl,
+                                                 @NonNull String apiKey, boolean bypassProxy,
+                                                 int timeoutMs) {
+        String cleanBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        List<String> candidates = new ArrayList<>();
+        candidates.add(cleanBase + "/models");
+        if (cleanBase.endsWith("/v1")) {
+            String rootOrigin = cleanBase.substring(0, cleanBase.length() - 3);
+            candidates.add(rootOrigin + "/api/tags");
+            candidates.add(rootOrigin + "/health");
+        }
+        for (String url : candidates) {
+            HttpURLConnection conn = null;
+            try {
+                conn = bypassProxy
+                    ? (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY)
+                    : openConnectionRespectingProxy(context, url, timeoutMs, timeoutMs);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setRequestProperty("Accept", "application/json");
+                if (!apiKey.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    String body = readStreamAllLarge(conn.getInputStream());
+                    List<String> parsed = parseModelIdsFromJson(body);
+                    if (!parsed.isEmpty() || url.endsWith("/models") || url.endsWith("/api/tags")) {
+                        return parsed;
+                    }
+                    // /health returned 200 (server alive even if model list empty)
+                    return Collections.emptyList();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
     /* ------------------------------------------------------------------------------------ */
     /* Native llama.cpp Plugin Installer & Server Manager                                   */
     /* ------------------------------------------------------------------------------------ */
@@ -606,15 +781,20 @@ public final class StudioLlamaBackend {
             try {
                 int ctx = StudioAiConfig.getLlamaContextSize(context);
                 int threads = StudioAiConfig.getLlamaThreads(context);
+                int gpuLayers = StudioAiConfig.getLlamaGpuLayers(context);
                 // Omit deprecated `--no-ui` (renamed to `--no-webui` in newer llama.cpp builds)
-                List<String> cmd = Arrays.asList(
+                List<String> cmd = new ArrayList<>(Arrays.asList(
                     serverBin.getAbsolutePath(),
                     "-m", modelFile.getAbsolutePath(),
                     "--host", "127.0.0.1",
                     "--port", String.valueOf(StudioAiConfig.LLAMA_SERVER_PORT),
                     "-c", String.valueOf(ctx),
                     "-t", String.valueOf(threads)
-                );
+                ));
+                if (gpuLayers > 0) {
+                    cmd.add("-ngl");
+                    cmd.add(String.valueOf(gpuLayers));
+                }
                 ProcessBuilder pb = buildTermuxProcess(context, cmd);
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
@@ -699,13 +879,28 @@ public final class StudioLlamaBackend {
                 String backend = StudioAiConfig.getBackendMode(context);
                 if (StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(backend)) {
                     ensureLocalServerAndStream(context, reqSeq, history, userPrompt, extraSystemContext, cb);
-                } else {
+                } else if (StudioAiConfig.BACKEND_LOCAL_SERVER.equals(backend)) {
+                    String localUrl = StudioAiConfig.getLocalServerUrl(context);
                     streamOpenAiCompatible(
                         context,
                         reqSeq,
-                        StudioAiConfig.getCloudBaseUrl(context),
-                        StudioAiConfig.getCloudModel(context),
-                        StudioAiConfig.getCloudApiKey(context),
+                        localUrl,
+                        StudioAiConfig.getLocalServerModel(context),
+                        StudioAiConfig.getLocalServerApiKey(context),
+                        true,
+                        history,
+                        userPrompt,
+                        extraSystemContext,
+                        cb
+                    );
+                } else {
+                    StudioAiConfig.EffectiveCloudConfig cloud = StudioAiConfig.resolveEffectiveCloudConfig(context);
+                    streamOpenAiCompatible(
+                        context,
+                        reqSeq,
+                        cloud.baseUrl,
+                        cloud.model,
+                        cloud.apiKey,
                         false,
                         history,
                         userPrompt,
@@ -722,8 +917,10 @@ public final class StudioLlamaBackend {
 
     /**
      * Fast, lightweight non-streaming completion for AI Copilot (error diagnosis, contextual tips,
-     * and smart suggestions). Uses Cloud API directly if in Cloud mode, or local `llama-server`
-     * when it is already warm and healthy (never cold-starts a heavy GGUF in the background).
+     * and smart suggestions). Supports Cloud AI (with automatic API key auto-fetch), Local AI
+     * Servers (Ollama, LM Studio, external llama-server, KoboldCpp, vLLM), and warm local
+     * {@code llama-server} (never cold-starts a heavy GGUF in the background; if local LLama is
+     * cold and auto-fetch Cloud API key is available, seamlessly uses Cloud for Copilot).
      */
     public void sendQuickCompletion(@NonNull Context context,
                                     @NonNull String systemPrompt,
@@ -733,28 +930,50 @@ public final class StudioLlamaBackend {
         mExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                boolean isLocal = StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(StudioAiConfig.getBackendMode(context));
+                String mode = StudioAiConfig.getBackendMode(context);
+                boolean bypassProxy;
                 String baseUrl;
                 String model;
                 String apiKey;
-                if (isLocal) {
-                    if (!isLocalServerHealthy()) {
+
+                if (StudioAiConfig.BACKEND_LOCAL_SERVER.equals(mode)) {
+                    baseUrl = StudioAiConfig.getLocalServerUrl(context);
+                    model = StudioAiConfig.getLocalServerModel(context);
+                    apiKey = StudioAiConfig.getLocalServerApiKey(context);
+                    bypassProxy = StudioAiConfig.isPrivateOrLocalUrl(baseUrl);
+                } else if (StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(mode)) {
+                    if (isLocalServerHealthy()) {
+                        syncRunningServerIfNeeded(context);
+                        baseUrl = StudioAiConfig.LLAMA_LOCAL_BASE_URL + "/v1";
+                        String p = mLoadedModelPath != null ? mLoadedModelPath : StudioAiConfig.getActiveGgufPath(context);
+                        model = p.isEmpty() ? "local-model" : new File(p).getName();
+                        apiKey = "";
+                        bypassProxy = true;
+                    } else if (StudioAiConfig.isAutoFetchCloudKeyEnabled(context)) {
+                        // Seamless Cloud fallback for Copilot when local LLama isn't warm
+                        StudioAiConfig.EffectiveCloudConfig cloud = StudioAiConfig.resolveEffectiveCloudConfig(context);
+                        if (cloud.apiKey.isEmpty()) {
+                            mMain.post(() -> cb.onResult(null, "Local LLama server not running"));
+                            return;
+                        }
+                        baseUrl = cloud.baseUrl;
+                        model = cloud.model;
+                        apiKey = cloud.apiKey;
+                        bypassProxy = StudioAiConfig.isPrivateOrLocalUrl(baseUrl);
+                    } else {
                         mMain.post(() -> cb.onResult(null, "Local LLama server not running"));
                         return;
                     }
-                    syncRunningServerIfNeeded(context);
-                    baseUrl = StudioAiConfig.LLAMA_LOCAL_BASE_URL + "/v1";
-                    String p = mLoadedModelPath != null ? mLoadedModelPath : StudioAiConfig.getActiveGgufPath(context);
-                    model = p.isEmpty() ? "local-model" : new File(p).getName();
-                    apiKey = "";
                 } else {
-                    apiKey = StudioAiConfig.getCloudApiKey(context);
-                    if (apiKey.isEmpty()) {
+                    StudioAiConfig.EffectiveCloudConfig cloud = StudioAiConfig.resolveEffectiveCloudConfig(context);
+                    if (cloud.apiKey.isEmpty()) {
                         mMain.post(() -> cb.onResult(null, "Cloud API key not set"));
                         return;
                     }
-                    baseUrl = StudioAiConfig.getCloudBaseUrl(context);
-                    model = StudioAiConfig.getCloudModel(context);
+                    baseUrl = cloud.baseUrl;
+                    model = cloud.model;
+                    apiKey = cloud.apiKey;
+                    bypassProxy = StudioAiConfig.isPrivateOrLocalUrl(baseUrl);
                 }
 
                 String endpoint = baseUrl.endsWith("/") ? baseUrl + "chat/completions" : baseUrl + "/chat/completions";
@@ -775,7 +994,7 @@ public final class StudioLlamaBackend {
                 msgs.put(usr);
                 body.put("messages", msgs);
 
-                conn = isLocal
+                conn = bypassProxy
                     ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
                     : openConnectionRespectingProxy(context, endpoint, 8_000, 18_000);
                 conn.setRequestMethod("POST");
@@ -899,14 +1118,14 @@ public final class StudioLlamaBackend {
             if (isRequestCancelled(reqSeq)) return;
             String endpoint = baseUrl.endsWith("/") ? baseUrl + "chat/completions" : baseUrl + "/chat/completions";
             if (!isLocal && apiKey.isEmpty()) {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' to enter your API key."); });
+                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' → 'Auto-Fetch Key' or enter your API key."); });
                 return;
             }
 
             JSONObject body = new JSONObject();
             body.put("model", model);
             body.put("stream", true);
-            body.put("temperature", 0.7);
+            body.put("temperature", StudioAiConfig.getTemperature(context));
             body.put("max_tokens", 1024);
 
             JSONArray msgs = new JSONArray();
@@ -934,7 +1153,8 @@ public final class StudioLlamaBackend {
             body.put("messages", msgs);
 
             if (isRequestCancelled(reqSeq)) return;
-            conn = isLocal
+            boolean bypassProxy = isLocal || StudioAiConfig.isPrivateOrLocalUrl(endpoint);
+            conn = bypassProxy
                 ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
                 : openConnectionRespectingProxy(context, endpoint, 15_000, 90_000);
             mActiveChatConn = conn;

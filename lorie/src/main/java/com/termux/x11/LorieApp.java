@@ -9,6 +9,7 @@ import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -34,6 +35,8 @@ import java.util.Map;
 
 public class LorieApp extends Application {
     public static final int NOTIFICATION_ID = 7892;
+    public static final String CHANNEL_SESSION_ID = "termux_x11_session_v2";
+    public static final String ACTION_NOTIFICATION_DISMISSED = "com.termux.x11.ACTION_NOTIFICATION_DISMISSED";
 
     public final Prefs builtInPrefs = new Prefs();
     public final Prefs secondaryPrefs = new Prefs();
@@ -41,6 +44,8 @@ public class LorieApp extends Application {
     public final Map<String, IBinder> pendingConnections = new HashMap<>();
 
     private Notification baseNotification;
+    private volatile boolean mSessionNotificationPosted = false;
+    private volatile boolean mSessionNotificationDismissed = false;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener preferencesChangedListener = (__, key) -> {
         for (MainActivity activity : MainActivity.getInstances())
@@ -70,23 +75,31 @@ public class LorieApp extends Application {
         builtInPrefs.get().registerOnSharedPreferenceChangeListener(preferencesChangedListener);
         secondaryPrefs.get().registerOnSharedPreferenceChangeListener(preferencesChangedListener);
 
-        String channelId = getResources().getString(R.string.lorie_app_name);
-        if (SDK_INT >= VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(channelId, channelId, NotificationManager.IMPORTANCE_HIGH);
-            channel.setImportance(NotificationManager.IMPORTANCE_HIGH);
+        String legacyChannelId = getResources().getString(R.string.lorie_app_name);
+        if (SDK_INT >= VERSION_CODES.O && notificationManager != null) {
+            try {
+                notificationManager.deleteNotificationChannel(legacyChannelId);
+            } catch (Throwable ignored) {}
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_SESSION_ID, legacyChannelId, NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("Termux:X11 active display session controls");
+            channel.setSound(null, null);
+            channel.enableVibration(false);
             channel.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
             if (SDK_INT >= VERSION_CODES.Q)
                 channel.setAllowBubbles(false);
             notificationManager.createNotificationChannel(channel);
         }
 
-        // The parts of the notification that don't depend on preferences, built once and reused as a template.
-        baseNotification = new NotificationCompat.Builder(this, channelId)
+        // Built once and reused as a template: alerts at most once when X11 starts,
+        // stays quietly in the notification drawer, and respects explicit user dismissal.
+        baseNotification = new NotificationCompat.Builder(this, CHANNEL_SESSION_ID)
                 .setContentTitle("Termux:X11")
                 .setSmallIcon(R.drawable.ic_x11_icon)
                 .setContentText(getResources().getText(R.string.lorie_notification_content_text))
                 .setOngoing(true)
-                .setPriority(Notification.PRIORITY_MAX)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setSilent(true)
                 .setShowWhen(false)
                 .setColor(0xFF607D8B)
@@ -104,7 +117,7 @@ public class LorieApp extends Application {
     /** True only when at least one X11 server session is actively connected or alive. */
     public boolean hasActiveX11Session() {
         for (MainActivity a : MainActivity.getInstances()) {
-            if (a != null) {
+            if (a != null && !a.isFinishing() && !a.isDestroyed()) {
                 boolean binderAlive = a.service != null && a.service.asBinder().isBinderAlive();
                 LorieView lv = a.getLorieView();
                 boolean viewConnected = lv != null && lv.connected();
@@ -121,26 +134,67 @@ public class LorieApp extends Application {
         return false;
     }
 
+    private boolean isNotificationCurrentlyActive() {
+        if (notificationManager == null) return false;
+        try {
+            for (StatusBarNotification notification : notificationManager.getActiveNotifications()) {
+                if (notification.getId() == NOTIFICATION_ID) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private PendingIntent buildDismissPendingIntent() {
+        Intent dismissIntent = new Intent(ACTION_NOTIFICATION_DISMISSED);
+        dismissIntent.setPackage(getPackageName());
+        return PendingIntent.getBroadcast(
+                this,
+                NOTIFICATION_ID,
+                dismissIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+    }
+
     /**
-     * Shows the Termux:X11 notification ONLY while an X11 session is genuinely active (whether
-     * foreground, pushed to background, or while the user is using Termux), and cancels it
-     * immediately when no X11 session is active (such as on the idle "Not connected" screen).
+     * Posts the Termux:X11 notification ONCE per active X11 session so it can appear once on
+     * screen and then remain silently in the notification drawer until X11 closes.
+     * If the user dismisses it (Android 14+), dismissal is remembered for the remainder of the
+     * session so it never keeps popping back up.
      */
     public void updateSessionNotification() {
         if (notificationManager == null) return;
         if (!hasActiveX11Session()) {
             notificationManager.cancel(NOTIFICATION_ID);
+            mSessionNotificationPosted = false;
+            mSessionNotificationDismissed = false;
+            return;
+        }
+        if (mSessionNotificationDismissed) {
+            return;
+        }
+        if (mSessionNotificationPosted) {
+            // Already posted for this X11 session. If it is no longer present in the shade,
+            // the user dismissed it — honour that dismissal instead of re-posting!
+            if (!isNotificationCurrentlyActive()) {
+                mSessionNotificationDismissed = true;
+            }
             return;
         }
         MainActivity activity = MainActivity.getFocusedOrAnyInstance();
         if (activity != null) {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(activity));
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(activity, false));
         } else {
             NotificationCompat.Builder builder = new NotificationCompat.Builder(this, baseNotification)
-                    .setSilent(true)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true)
+                    .setSilent(false)
+                    .setDeleteIntent(buildDismissPendingIntent())
                     .setColor(LorieStudioTheme.getActivePalette(this).primary);
             notificationManager.notify(NOTIFICATION_ID, builder.build());
         }
+        mSessionNotificationPosted = true;
     }
 
     public void onActivityResumed(MainActivity activity) {
@@ -148,35 +202,47 @@ public class LorieApp extends Application {
     }
 
     public void onActivityPaused() {
-        // Keep notification alive while an X11 session is active in background or while using Termux;
-        // cancel it if no session is active.
+        // Keep notification quietly in the drawer while X11 is active; cancel if no session active.
         updateSessionNotification();
     }
 
     void refreshNotificationIfShown() {
         if (!hasActiveX11Session()) {
             if (notificationManager != null) notificationManager.cancel(NOTIFICATION_ID);
+            mSessionNotificationPosted = false;
+            mSessionNotificationDismissed = false;
+            return;
+        }
+        if (mSessionNotificationDismissed || !mSessionNotificationPosted) {
             return;
         }
         MainActivity activity = MainActivity.getFocusedOrAnyInstance();
         if (activity == null)
             return;
-        for (StatusBarNotification notification : notificationManager.getActiveNotifications())
-            if (notification.getId() == NOTIFICATION_ID) {
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(activity));
-                return;
-            }
+        if (isNotificationCurrentlyActive()) {
+            // Silent in-place update in the notification drawer without alerting on screen again.
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(activity, true));
+        } else {
+            mSessionNotificationDismissed = true;
+        }
     }
 
-    private Notification buildNotification(MainActivity activity) {
+    private Notification buildNotification(MainActivity activity, boolean silentUpdate) {
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, baseNotification)
-                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setSilent(silentUpdate)
+                .setDeleteIntent(buildDismissPendingIntent())
                 .setColor(LorieStudioTheme.getActivePalette(this).primary);
         return TouchInputHandler.setupNotification(activity, activity.prefs, builder).build();
     }
 
     public void onBroadcastReceive(Intent intent) {
         String action = intent.getAction();
+        if (ACTION_NOTIFICATION_DISMISSED.equals(action)) {
+            mSessionNotificationDismissed = true;
+            return;
+        }
         String extraTag = ACTION_START.equals(action) || MainActivity.ACTION_STOP.equals(action) || MainActivity.ACTION_CUSTOM.equals(action)
                 ? intent.getStringExtra(CmdEntryPoint.EXTRA_DOCUMENT_TAG) : null;
         String tag = extraTag == null ? "" : extraTag;

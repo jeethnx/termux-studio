@@ -440,8 +440,12 @@ public class MainActivity extends AppCompatActivity {
         if (mInputHandler != null)
             mInputHandler.onDestroy();
         instances.values().removeIf(ref -> ref.get() == this);
-        if (app != null)
+        if (app != null) {
+            if (isFinishing()) {
+                app.pendingConnections.remove(getTag());
+            }
             app.updateSessionNotification();
+        }
         super.onDestroy();
     }
 

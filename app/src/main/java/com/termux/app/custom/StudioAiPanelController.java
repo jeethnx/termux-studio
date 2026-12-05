@@ -1981,55 +1981,177 @@ public final class StudioAiPanelController {
         FrameLayout tabHost = new FrameLayout(activity);
         scroll.addView(tabHost);
         LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, (int) (340 * density));
+            ViewGroup.LayoutParams.MATCH_PARENT, (int) (380 * density));
         root.addView(scroll, scrollLp);
-
-        LinearLayout.LayoutParams gapLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        gapLp.leftMargin = (int) (8 * density);
 
         // ==================== TAB 0: ENGINE ====================
         LinearLayout tabEngine = new LinearLayout(activity);
         tabEngine.setOrientation(LinearLayout.VERTICAL);
 
-        tabEngine.addView(makeSectionHeader(activity, "BACKEND", palette.primaryLight, density));
+        tabEngine.addView(makeSectionHeader(activity, "BACKEND MODE", palette.primaryLight, density));
         LinearLayout modeRow = new LinearLayout(activity);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
         Button btnLocalMode = makeDialogButton(activity, "Local LLama", palette.primary, density);
+        Button btnLocalServerMode = makeDialogButton(activity, "Local Server", 0xFF232830, density);
         Button btnCloudMode = makeDialogButton(activity, "Cloud API", 0xFF232830, density);
+        btnLocalMode.setTextSize(11f);
+        btnLocalServerMode.setTextSize(11f);
+        btnCloudMode.setTextSize(11f);
         modeRow.addView(btnLocalMode, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        modeRow.addView(btnCloudMode, gapLp);
+        LinearLayout.LayoutParams modeGap1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        modeGap1.leftMargin = (int) (6 * density);
+        modeRow.addView(btnLocalServerMode, modeGap1);
+        LinearLayout.LayoutParams modeGap2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        modeGap2.leftMargin = (int) (6 * density);
+        modeRow.addView(btnCloudMode, modeGap2);
         tabEngine.addView(modeRow);
 
-        TextView srvLabel = makeSectionHeader(activity, "LLAMA RUNTIME", palette.primaryLight, density);
+        // --- Embedded llama.cpp controls container ---
+        LinearLayout llamaSection = new LinearLayout(activity);
+        llamaSection.setOrientation(LinearLayout.VERTICAL);
+
+        TextView srvLabel = makeSectionHeader(activity, "LOCAL LLAMA.CPP RUNTIME", palette.primaryLight, density);
         srvLabel.setPadding(0, (int) (12 * density), 0, (int) (6 * density));
-        tabEngine.addView(srvLabel);
+        llamaSection.addView(srvLabel);
 
         LinearLayout runtimeRow = new LinearLayout(activity);
         runtimeRow.setOrientation(LinearLayout.HORIZONTAL);
         Button btnToggleServer = makeDialogButton(activity, "Start Server", 0xFF232830, density);
         Button btnInstallPlugin = makeDialogButton(activity, "Install LLama", 0xFF232830, density);
         runtimeRow.addView(btnToggleServer, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        runtimeRow.addView(btnInstallPlugin, gapLp);
-        tabEngine.addView(runtimeRow);
+        LinearLayout.LayoutParams rtGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rtGap.leftMargin = (int) (8 * density);
+        runtimeRow.addView(btnInstallPlugin, rtGap);
+        llamaSection.addView(runtimeRow);
 
-        // Context size selector pills (2K | 4K | 8K)
+        // Context size selector pills (2K | 4K | 8K | 16K)
         TextView ctxLabel = makeSectionHeader(activity, "CONTEXT WINDOW", palette.primaryLight, density);
-        ctxLabel.setPadding(0, (int) (12 * density), 0, (int) (6 * density));
-        tabEngine.addView(ctxLabel);
+        ctxLabel.setPadding(0, (int) (10 * density), 0, (int) (5 * density));
+        llamaSection.addView(ctxLabel);
 
         LinearLayout ctxRow = new LinearLayout(activity);
         ctxRow.setOrientation(LinearLayout.HORIZONTAL);
-        final int[] ctxValues = { 2048, 4096, 8192 };
-        final String[] ctxLabels = { "2K Fast", "4K Balanced", "8K Long" };
-        final Button[] ctxBtns = new Button[3];
-        for (int i = 0; i < 3; i++) {
+        final int[] ctxValues = { 2048, 4096, 8192, 16384 };
+        final String[] ctxLabels = { "2K", "4K", "8K", "16K" };
+        final Button[] ctxBtns = new Button[ctxValues.length];
+        for (int i = 0; i < ctxValues.length; i++) {
             Button cb = makeDialogButton(activity, ctxLabels[i], 0xFF232830, density);
+            cb.setTextSize(11f);
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) clp.leftMargin = (int) (6 * density);
+            if (i > 0) clp.leftMargin = (int) (5 * density);
             ctxRow.addView(cb, clp);
             ctxBtns[i] = cb;
         }
-        tabEngine.addView(ctxRow);
+        llamaSection.addView(ctxRow);
+
+        // CPU Threads selector pills (Auto | 2 | 4 | 6 | 8)
+        TextView thrLabel = makeSectionHeader(activity, "CPU THREADS", palette.primaryLight, density);
+        thrLabel.setPadding(0, (int) (10 * density), 0, (int) (5 * density));
+        llamaSection.addView(thrLabel);
+
+        LinearLayout thrRow = new LinearLayout(activity);
+        thrRow.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] thrValues = { 0, 2, 4, 6, 8 };
+        final String[] thrLabels = { "Auto", "2", "4", "6", "8" };
+        final Button[] thrBtns = new Button[thrValues.length];
+        for (int i = 0; i < thrValues.length; i++) {
+            Button tb = makeDialogButton(activity, thrLabels[i], 0xFF232830, density);
+            tb.setTextSize(11f);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) tlp.leftMargin = (int) (4 * density);
+            thrRow.addView(tb, tlp);
+            thrBtns[i] = tb;
+        }
+        llamaSection.addView(thrRow);
+
+        // GPU Offload (-ngl) selector pills
+        TextView gpuLabel = makeSectionHeader(activity, "GPU OFFLOAD (VULKAN -NGL)", palette.primaryLight, density);
+        gpuLabel.setPadding(0, (int) (10 * density), 0, (int) (5 * density));
+        llamaSection.addView(gpuLabel);
+
+        LinearLayout gpuRow = new LinearLayout(activity);
+        gpuRow.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] gpuValues = { 0, 16, 99 };
+        final String[] gpuLabels = { "CPU Only", "16 Hybrid", "Full GPU" };
+        final Button[] gpuBtns = new Button[gpuValues.length];
+        for (int i = 0; i < gpuValues.length; i++) {
+            Button gb = makeDialogButton(activity, gpuLabels[i], 0xFF232830, density);
+            gb.setTextSize(11f);
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) glp.leftMargin = (int) (6 * density);
+            gpuRow.addView(gb, glp);
+            gpuBtns[i] = gb;
+        }
+        llamaSection.addView(gpuRow);
+
+        tabEngine.addView(llamaSection);
+
+        // --- External / LAN Local AI Server controls container (Ollama, LM Studio, KoboldCpp, vLLM, Jan) ---
+        LinearLayout localServerSection = new LinearLayout(activity);
+        localServerSection.setOrientation(LinearLayout.VERTICAL);
+
+        TextView lsHdr = makeSectionHeader(activity, "LOCAL / LAN AI SERVER (OLLAMA · LM STUDIO · VLLM)", palette.primaryLight, density);
+        lsHdr.setPadding(0, (int) (12 * density), 0, (int) (6 * density));
+        localServerSection.addView(lsHdr);
+
+        LinearLayout lsActionRow = new LinearLayout(activity);
+        lsActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        StudioAiConfig.LocalServerPreset initLsPreset = StudioAiConfig.findLocalServerPreset(StudioAiConfig.getLocalServerPresetId(activity));
+        Button btnLocalSrvPreset = makeDialogButton(activity,
+            "Preset: " + (initLsPreset != null ? initLsPreset.id : "ollama"), 0xFF232830, density);
+        Button btnScanLocalServers = makeDialogButton(activity, "Scan Local", palette.primary, density);
+        btnLocalSrvPreset.setTextSize(11.5f);
+        btnScanLocalServers.setTextSize(11.5f);
+        lsActionRow.addView(btnLocalSrvPreset, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams lsGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lsGap.leftMargin = (int) (6 * density);
+        lsActionRow.addView(btnScanLocalServers, lsGap);
+        localServerSection.addView(lsActionRow);
+
+        final EditText etLocalSrvUrl = makeDialogInput(activity, "Server URL (e.g. http://127.0.0.1:11434/v1)",
+            StudioAiConfig.getLocalServerUrl(activity), false, density);
+        final EditText etLocalSrvModel = makeDialogInput(activity, "Model Name (e.g. qwen2.5-coder:7b)",
+            StudioAiConfig.getLocalServerModel(activity), false, density);
+        final EditText etLocalSrvKey = makeDialogInput(activity, "Optional Token (leave blank for local)",
+            StudioAiConfig.getLocalServerApiKey(activity).isEmpty() ? "" : "•••••••• (saved)", true, density);
+        localServerSection.addView(etLocalSrvUrl);
+        localServerSection.addView(etLocalSrvModel);
+        localServerSection.addView(etLocalSrvKey);
+
+        LinearLayout lsSaveRow = new LinearLayout(activity);
+        lsSaveRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lsSaveRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lsSaveRowLp.topMargin = (int) (8 * density);
+        Button btnFetchLocalModels = makeDialogButton(activity, "Fetch Models", 0xFF232830, density);
+        Button btnSaveLocalServer = makeDialogButton(activity, "Save & Use", palette.primary, density);
+        lsSaveRow.addView(btnFetchLocalModels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams lsGap2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lsGap2.leftMargin = (int) (6 * density);
+        lsSaveRow.addView(btnSaveLocalServer, lsGap2);
+        localServerSection.addView(lsSaveRow, lsSaveRowLp);
+
+        tabEngine.addView(localServerSection);
+
+        // Temperature / Response Style (applies across all backends)
+        TextView tempLabel = makeSectionHeader(activity, "RESPONSE STYLE (TEMPERATURE)", palette.primaryLight, density);
+        tempLabel.setPadding(0, (int) (10 * density), 0, (int) (5 * density));
+        tabEngine.addView(tempLabel);
+
+        LinearLayout tempRow = new LinearLayout(activity);
+        tempRow.setOrientation(LinearLayout.HORIZONTAL);
+        final float[] tempValues = { 0.2f, 0.6f, 0.9f };
+        final String[] tempLabels = { "Precise", "Balanced", "Creative" };
+        final Button[] tempBtns = new Button[tempValues.length];
+        for (int i = 0; i < tempValues.length; i++) {
+            Button tb = makeDialogButton(activity, tempLabels[i], 0xFF232830, density);
+            tb.setTextSize(11f);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) tlp.leftMargin = (int) (6 * density);
+            tempRow.addView(tb, tlp);
+            tempBtns[i] = tb;
+        }
+        tabEngine.addView(tempRow);
 
         // AI Copilot Toggle Row
         LinearLayout copilotRow = new LinearLayout(activity);
@@ -2054,7 +2176,7 @@ public final class StudioAiPanelController {
         copTitle.setTypeface(Typeface.DEFAULT_BOLD);
         copTextCol.addView(copTitle);
         TextView copSub = new TextView(activity);
-        copSub.setText("Predicts as you type, learns habits, watches errors & shows HUD dot tips when an AI is loaded");
+        copSub.setText("Predicts as you type, watches errors & uses local models, local servers, or auto-fetched Cloud API keys");
         copSub.setTextColor(0xFF8F9AA8);
         copSub.setTextSize(10.5f);
         copTextCol.addView(copSub);
@@ -2094,13 +2216,22 @@ public final class StudioAiPanelController {
 
         LinearLayout ggufBtnRow = new LinearLayout(activity);
         ggufBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnPickGguf = makeDialogButton(activity, "+ Import .gguf", palette.primary, density);
-        Button btnCatalog = makeDialogButton(activity, "Download Catalog", 0xFF232830, density);
+        Button btnPickGguf = makeDialogButton(activity, "+ Import", palette.primary, density);
+        Button btnCatalog = makeDialogButton(activity, "Catalog (" + StudioAiConfig.MODEL_CATALOG.size() + ")", 0xFF232830, density);
+        Button btnDirectUrl = makeDialogButton(activity, "+ URL", 0xFF232830, density);
+        btnPickGguf.setTextSize(11f);
+        btnCatalog.setTextSize(11f);
+        btnDirectUrl.setTextSize(11f);
         ggufBtnRow.addView(btnPickGguf, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ggufBtnRow.addView(btnCatalog, gapLp);
+        LinearLayout.LayoutParams modGap1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f);
+        modGap1.leftMargin = (int) (6 * density);
+        ggufBtnRow.addView(btnCatalog, modGap1);
+        LinearLayout.LayoutParams modGap2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        modGap2.leftMargin = (int) (6 * density);
+        ggufBtnRow.addView(btnDirectUrl, modGap2);
         tabModels.addView(ggufBtnRow);
 
-        TextView listHdr = makeSectionHeader(activity, "INSTALLED MODELS (TAP TO LOAD · DELETE TO REMOVE)", palette.primaryLight, density);
+        TextView listHdr = makeSectionHeader(activity, "INSTALLED GGUF MODELS (TAP TO LOAD · DELETE TO REMOVE)", palette.primaryLight, density);
         listHdr.setPadding(0, (int) (12 * density), 0, (int) (6 * density));
         tabModels.addView(listHdr);
 
@@ -2114,6 +2245,68 @@ public final class StudioAiPanelController {
         LinearLayout tabCloud = new LinearLayout(activity);
         tabCloud.setOrientation(LinearLayout.VERTICAL);
         tabCloud.setVisibility(View.GONE);
+
+        // Auto-Fetch Cloud API Key toggle card
+        LinearLayout autoFetchRow = new LinearLayout(activity);
+        autoFetchRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoFetchRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoFetchRow.setPadding((int) (11 * density), (int) (9 * density), (int) (11 * density), (int) (9 * density));
+        GradientDrawable afBg = new GradientDrawable();
+        afBg.setColor(0xFF1B2027);
+        afBg.setCornerRadius(12f * density);
+        afBg.setStroke((int) (1 * density), 0xFF2A313A);
+        autoFetchRow.setBackground(afBg);
+        LinearLayout.LayoutParams afLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        afLp.bottomMargin = (int) (8 * density);
+
+        LinearLayout afTextCol = new LinearLayout(activity);
+        afTextCol.setOrientation(LinearLayout.VERTICAL);
+        TextView afTitle = new TextView(activity);
+        afTitle.setText("Auto-Fetch Cloud API Key");
+        afTitle.setTextColor(0xFFF0F4F8);
+        afTitle.setTextSize(12f);
+        afTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        afTextCol.addView(afTitle);
+        TextView afSub = new TextView(activity);
+        afSub.setText("Auto-discovers keys from Secret Vault, env vars & ~/.env / ~/.bashrc for Copilot & Chat");
+        afSub.setTextColor(0xFF8F9AA8);
+        afSub.setTextSize(10f);
+        afTextCol.addView(afSub);
+        autoFetchRow.addView(afTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final androidx.appcompat.widget.SwitchCompat autoFetchSwitch = new androidx.appcompat.widget.SwitchCompat(activity);
+        autoFetchSwitch.setChecked(StudioAiConfig.isAutoFetchCloudKeyEnabled(activity));
+        autoFetchRow.addView(autoFetchSwitch);
+        tabCloud.addView(autoFetchRow, afLp);
+
+        final TextView cloudKeySourceTv = new TextView(activity);
+        cloudKeySourceTv.setTextColor(0xFFA7B4C4);
+        cloudKeySourceTv.setTextSize(10.5f);
+        cloudKeySourceTv.setPadding((int) (10 * density), (int) (6 * density), (int) (10 * density), (int) (6 * density));
+        GradientDrawable cksBg = new GradientDrawable();
+        cksBg.setColor(0xFF141920);
+        cksBg.setCornerRadius(8f * density);
+        cloudKeySourceTv.setBackground(cksBg);
+        LinearLayout.LayoutParams cksLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cksLp.bottomMargin = (int) (8 * density);
+        tabCloud.addView(cloudKeySourceTv, cksLp);
+
+        LinearLayout cloudQuickRow = new LinearLayout(activity);
+        cloudQuickRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams cqLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cqLp.bottomMargin = (int) (8 * density);
+        Button btnAutoFetchNow = makeDialogButton(activity, "Auto-Fetch Key", palette.primary, density);
+        Button btnFetchCloudModels = makeDialogButton(activity, "Fetch Models", 0xFF232830, density);
+        btnAutoFetchNow.setTextSize(11.5f);
+        btnFetchCloudModels.setTextSize(11.5f);
+        cloudQuickRow.addView(btnAutoFetchNow, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams cqGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cqGap.leftMargin = (int) (6 * density);
+        cloudQuickRow.addView(btnFetchCloudModels, cqGap);
+        tabCloud.addView(cloudQuickRow, cqLp);
 
         Button btnPreset = makeDialogButton(activity, "Preset: " + StudioAiConfig.getCloudProviderId(activity), 0xFF232830, density);
         tabCloud.addView(btnPreset);
@@ -2177,7 +2370,9 @@ public final class StudioAiPanelController {
         Button btnSavePrompt = makeDialogButton(activity, "Save Changes", palette.primary, density);
         Button btnResetPrompt = makeDialogButton(activity, "Reset Default", 0xFF232830, density);
         promptBtnRow.addView(btnSavePrompt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        promptBtnRow.addView(btnResetPrompt, gapLp);
+        LinearLayout.LayoutParams prGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        prGap.leftMargin = (int) (8 * density);
+        promptBtnRow.addView(btnResetPrompt, prGap);
         tabPrompt.addView(promptBtnRow, prLp);
 
         tabHost.addView(tabPrompt);
@@ -2213,28 +2408,68 @@ public final class StudioAiPanelController {
         }
 
         final String[] selectedProviderId = { StudioAiConfig.getCloudProviderId(activity) };
+        final String[] selectedLocalPresetId = { StudioAiConfig.getLocalServerPresetId(activity) };
 
         final Runnable refreshState = new Runnable() {
             @Override
             public void run() {
                 boolean binInstalled = StudioAiConfig.isLlamaBinaryInstalled();
-                boolean localMode = StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(StudioAiConfig.getBackendMode(activity));
+                String mode = StudioAiConfig.getBackendMode(activity);
+                boolean localLlamaMode = StudioAiConfig.BACKEND_LOCAL_LLAMA.equals(mode);
+                boolean localServerMode = StudioAiConfig.BACKEND_LOCAL_SERVER.equals(mode);
+                boolean cloudMode = StudioAiConfig.BACKEND_CLOUD.equals(mode);
+
                 title.setText(StudioAiConfig.getAiName(activity) + " AI Engine");
                 statusTv.setText(StudioAiConfig.getActiveModelDisplayLabel(activity));
                 btnInstallPlugin.setText(binInstalled ? "Reinstall LLama" : "Install LLama");
-                styleDialogButton(btnLocalMode, localMode ? palette.primary : 0xFF232830, density);
-                styleDialogButton(btnCloudMode, !localMode ? palette.primary : 0xFF232830, density);
+                styleDialogButton(btnLocalMode, localLlamaMode ? palette.primary : 0xFF232830, density);
+                styleDialogButton(btnLocalServerMode, localServerMode ? palette.primary : 0xFF232830, density);
+                styleDialogButton(btnCloudMode, cloudMode ? palette.primary : 0xFF232830, density);
+
+                llamaSection.setVisibility(localServerMode ? View.GONE : View.VISIBLE);
+                localServerSection.setVisibility(localServerMode ? View.VISIBLE : View.GONE);
 
                 int curCtx = StudioAiConfig.getLlamaContextSize(activity);
                 for (int i = 0; i < ctxValues.length; i++) {
                     styleDialogButton(ctxBtns[i], curCtx == ctxValues[i] ? palette.primary : 0xFF232830, density);
+                }
+                int curThr = StudioAiConfig.getLlamaThreadsRaw(activity);
+                for (int i = 0; i < thrValues.length; i++) {
+                    styleDialogButton(thrBtns[i], curThr == thrValues[i] ? palette.primary : 0xFF232830, density);
+                }
+                int curGpu = StudioAiConfig.getLlamaGpuLayers(activity);
+                for (int i = 0; i < gpuValues.length; i++) {
+                    styleDialogButton(gpuBtns[i], curGpu == gpuValues[i] ? palette.primary : 0xFF232830, density);
+                }
+                float curTemp = StudioAiConfig.getTemperature(activity);
+                int nearestTempIdx = 1;
+                float bestDiff = Float.MAX_VALUE;
+                for (int i = 0; i < tempValues.length; i++) {
+                    float d = Math.abs(curTemp - tempValues[i]);
+                    if (d < bestDiff) { bestDiff = d; nearestTempIdx = i; }
+                }
+                for (int i = 0; i < tempValues.length; i++) {
+                    styleDialogButton(tempBtns[i], i == nearestTempIdx ? palette.primary : 0xFF232830, density);
+                }
+
+                // Update Cloud key source badge
+                String savedKey = StudioAiConfig.getCloudApiKey(activity);
+                String keySrc = StudioAiConfig.getLastCloudKeySource(activity);
+                if (!savedKey.isEmpty()) {
+                    cloudKeySourceTv.setText("✓ Cloud key ready · Source: " + (keySrc.isEmpty() ? "Secret Safe" : keySrc));
+                    cloudKeySourceTv.setTextColor(palette.primaryLight);
+                } else {
+                    cloudKeySourceTv.setText(StudioAiConfig.isAutoFetchCloudKeyEnabled(activity)
+                        ? "○ No key saved yet — tap Auto-Fetch Key or save keys in Secret Vault / ~/.env"
+                        : "○ Auto-fetch disabled — enter an API key below");
+                    cloudKeySourceTv.setTextColor(0xFF9AA4B2);
                 }
 
                 String activePath = StudioAiConfig.getActiveGgufPath(activity);
                 boolean activeExists = !activePath.isEmpty() && new File(activePath).isFile();
                 activeModelTv.setText(activeExists
                     ? "Active: " + new File(activePath).getName()
-                    : "No .gguf model loaded — import or download one below.");
+                    : "No .gguf model loaded — import, paste URL, or download from Catalog.");
 
                 // Refresh local GGUF list with Tap-to-Load + Delete button
                 installedGgufList.removeAllViews();
@@ -2347,13 +2582,16 @@ public final class StudioAiPanelController {
                 // Async server status pill check
                 new Thread(() -> {
                     boolean healthy = backend.isLocalServerHealthy();
-                    boolean cloudReady = !localMode && !StudioAiConfig.getCloudApiKey(activity).isEmpty();
+                    boolean cloudReady = cloudMode && !StudioAiConfig.resolveEffectiveCloudConfig(activity).apiKey.isEmpty();
+                    boolean localSrvReady = localServerMode && !StudioAiConfig.getLocalServerUrl(activity).isEmpty();
                     activity.runOnUiThread(() -> {
                         btnToggleServer.setText(healthy ? "Stop Server" : "Start Server");
                         GradientDrawable pBg = new GradientDrawable();
                         pBg.setCornerRadius(99f * density);
-                        if (healthy || cloudReady) {
-                            serverPill.setText(healthy ? "● Ready" : "● Cloud");
+                        if (healthy || cloudReady || localSrvReady) {
+                            String pillText = localSrvReady ? "● Local Srv"
+                                : (cloudReady ? "● Cloud" : "● Ready");
+                            serverPill.setText(pillText);
                             serverPill.setTextColor(0xFF0E1114);
                             pBg.setColor(palette.primary);
                         } else {
@@ -2376,6 +2614,11 @@ public final class StudioAiPanelController {
             refreshState.run();
             if (onUpdated != null) onUpdated.run();
         });
+        btnLocalServerMode.setOnClickListener(v -> {
+            StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_LOCAL_SERVER);
+            refreshState.run();
+            if (onUpdated != null) onUpdated.run();
+        });
         btnCloudMode.setOnClickListener(v -> {
             StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_CLOUD);
             refreshState.run();
@@ -2390,6 +2633,124 @@ public final class StudioAiPanelController {
                 refreshState.run();
             });
         }
+        for (int i = 0; i < thrValues.length; i++) {
+            final int val = thrValues[i];
+            thrBtns[i].setOnClickListener(v -> {
+                StudioAiConfig.setLlamaThreads(activity, val);
+                Toast.makeText(activity, val == 0 ? "CPU threads set to Auto" : "CPU threads set to " + val, Toast.LENGTH_SHORT).show();
+                refreshState.run();
+            });
+        }
+        for (int i = 0; i < gpuValues.length; i++) {
+            final int val = gpuValues[i];
+            gpuBtns[i].setOnClickListener(v -> {
+                StudioAiConfig.setLlamaGpuLayers(activity, val);
+                String lbl = val == 0 ? "CPU only" : (val == 99 ? "Full Vulkan GPU offload" : val + " GPU layers");
+                Toast.makeText(activity, "GPU offload: " + lbl + " (applies on next server start)", Toast.LENGTH_SHORT).show();
+                refreshState.run();
+            });
+        }
+        for (int i = 0; i < tempValues.length; i++) {
+            final float val = tempValues[i];
+            final String lbl = tempLabels[i];
+            tempBtns[i].setOnClickListener(v -> {
+                StudioAiConfig.setTemperature(activity, val);
+                Toast.makeText(activity, "Response style: " + lbl + " (temp " + val + ")", Toast.LENGTH_SHORT).show();
+                refreshState.run();
+            });
+        }
+
+        btnLocalSrvPreset.setOnClickListener(v -> {
+            String[] labels = new String[StudioAiConfig.LOCAL_SERVER_PRESETS.size()];
+            for (int i = 0; i < StudioAiConfig.LOCAL_SERVER_PRESETS.size(); i++) {
+                StudioAiConfig.LocalServerPreset p = StudioAiConfig.LOCAL_SERVER_PRESETS.get(i);
+                labels[i] = p.label + "\n" + p.baseUrl;
+            }
+            StudioDialogs.show(activity, StudioDialogs.builder(activity)
+                .setTitle("Local AI Server Preset")
+                .setItems(labels, (d, which) -> {
+                    StudioAiConfig.LocalServerPreset p = StudioAiConfig.LOCAL_SERVER_PRESETS.get(which);
+                    selectedLocalPresetId[0] = p.id;
+                    btnLocalSrvPreset.setText("Preset: " + p.id);
+                    etLocalSrvUrl.setText(p.baseUrl);
+                    etLocalSrvModel.setText(p.defaultModel);
+                })
+                .setNegativeButton("Cancel", null));
+        });
+
+        btnScanLocalServers.setOnClickListener(v -> {
+            progressTv.setVisibility(View.VISIBLE);
+            progressTv.setText("Scanning local AI ports (Ollama, LM Studio, llama-server, KoboldCpp, vLLM, Jan)…");
+            backend.detectLocalAiServers(activity, servers -> {
+                if (servers.isEmpty()) {
+                    progressTv.setText("No local AI servers detected on loopback. Start Ollama / LM Studio or enter a LAN URL.");
+                    Toast.makeText(activity, "No local AI server responding on localhost", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                progressTv.setText("Detected " + servers.size() + " local AI server" + (servers.size() > 1 ? "s" : ""));
+                String[] items = new String[servers.size()];
+                for (int i = 0; i < servers.size(); i++) {
+                    StudioLlamaBackend.DetectedLocalServer s = servers.get(i);
+                    String modelSummary = s.models.isEmpty() ? "ready" : s.models.size() + " model(s): " + s.models.get(0);
+                    items[i] = s.label + "\n" + s.baseUrl + " · " + modelSummary;
+                }
+                StudioDialogs.show(activity, StudioDialogs.builder(activity)
+                    .setTitle("Detected Local AI Servers")
+                    .setItems(items, (d, which) -> {
+                        StudioLlamaBackend.DetectedLocalServer chosen = servers.get(which);
+                        selectedLocalPresetId[0] = chosen.presetId;
+                        btnLocalSrvPreset.setText("Preset: " + chosen.presetId);
+                        etLocalSrvUrl.setText(chosen.baseUrl);
+                        if (!chosen.models.isEmpty()) {
+                            etLocalSrvModel.setText(chosen.models.get(0));
+                        }
+                        StudioAiConfig.saveLocalServerConfig(activity, chosen.presetId, chosen.baseUrl,
+                            etLocalSrvModel.getText().toString().trim(), null);
+                        StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_LOCAL_SERVER);
+                        Toast.makeText(activity, "Connected to " + chosen.label, Toast.LENGTH_SHORT).show();
+                        refreshState.run();
+                        if (onUpdated != null) onUpdated.run();
+                    })
+                    .setNegativeButton("Close", null));
+            });
+        });
+
+        btnFetchLocalModels.setOnClickListener(v -> {
+            String url = etLocalSrvUrl.getText().toString().trim();
+            String key = etLocalSrvKey.getText().toString().trim();
+            if (key.startsWith("••••")) key = StudioAiConfig.getLocalServerApiKey(activity);
+            progressTv.setVisibility(View.VISIBLE);
+            progressTv.setText("Fetching models from " + url + "…");
+            backend.fetchAvailableModels(activity, url, key, true, (models, error) -> {
+                if (error != null || models.isEmpty()) {
+                    progressTv.setText(error != null ? error : "Server reachable, but returned no models.");
+                    Toast.makeText(activity, progressTv.getText(), Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                progressTv.setText("Found " + models.size() + " model(s) on local server");
+                String[] arr = models.toArray(new String[0]);
+                StudioDialogs.show(activity, StudioDialogs.builder(activity)
+                    .setTitle("Select Local Server Model")
+                    .setItems(arr, (d, which) -> {
+                        etLocalSrvModel.setText(arr[which]);
+                        Toast.makeText(activity, "Selected " + arr[which], Toast.LENGTH_SHORT).show();
+                    })
+                    .setNegativeButton("Cancel", null));
+            });
+        });
+
+        btnSaveLocalServer.setOnClickListener(v -> {
+            String url = etLocalSrvUrl.getText().toString().trim();
+            String model = etLocalSrvModel.getText().toString().trim();
+            String key = etLocalSrvKey.getText().toString().trim();
+            if (key.startsWith("••••")) key = null;
+            StudioAiConfig.saveLocalServerConfig(activity, selectedLocalPresetId[0], url, model, key);
+            StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_LOCAL_SERVER);
+            etLocalSrvUrl.setText(StudioAiConfig.getLocalServerUrl(activity));
+            Toast.makeText(activity, "Local AI Server active (" + StudioAiConfig.getLocalServerModel(activity) + ")", Toast.LENGTH_SHORT).show();
+            refreshState.run();
+            if (onUpdated != null) onUpdated.run();
+        });
 
         copilotSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
             StudioAiConfig.setAiCopilotEnabled(activity, isChecked);
@@ -2463,6 +2824,100 @@ public final class StudioAiPanelController {
 
         btnCatalog.setOnClickListener(v -> showCatalogDialog(activity, backend, progressTv, refreshState, onUpdated));
 
+        btnDirectUrl.setOnClickListener(v -> {
+            EditText urlInput = makeDialogInput(activity, "https://huggingface.co/.../model.gguf", "", false, density);
+            LinearLayout wrap = new LinearLayout(activity);
+            wrap.setOrientation(LinearLayout.VERTICAL);
+            wrap.setPadding((int) (18 * density), (int) (8 * density), (int) (18 * density), (int) (4 * density));
+            wrap.addView(urlInput);
+            StudioDialogs.show(activity, StudioDialogs.builder(activity)
+                .setTitle("Download Direct .gguf URL")
+                .setMessage("Paste a direct Hugging Face or LAN URL to any .gguf model file.")
+                .setView(wrap)
+                .setPositiveButton("Download", (d, w) -> {
+                    String u = urlInput.getText().toString().trim();
+                    if (u.isEmpty()) return;
+                    progressTv.setVisibility(View.VISIBLE);
+                    progressTv.setText("Starting direct GGUF download…");
+                    backend.downloadCustomGgufUrl(activity, u, new StudioLlamaBackend.ProgressCallback() {
+                        @Override public void onProgress(@NonNull String statusText, int percent) {
+                            progressTv.setText(statusText);
+                        }
+                        @Override public void onFinished(boolean success, @NonNull String message) {
+                            progressTv.setText(message);
+                            Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+                            refreshState.run();
+                            if (onUpdated != null) onUpdated.run();
+                        }
+                    });
+                })
+                .setNegativeButton("Cancel", null));
+        });
+
+        autoFetchSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+            StudioAiConfig.setAutoFetchCloudKeyEnabled(activity, isChecked);
+            Toast.makeText(activity, isChecked ? "Cloud API key auto-fetch enabled" : "Cloud API key auto-fetch disabled", Toast.LENGTH_SHORT).show();
+            refreshState.run();
+            if (onUpdated != null) onUpdated.run();
+        });
+
+        btnAutoFetchNow.setOnClickListener(v -> {
+            progressTv.setVisibility(View.VISIBLE);
+            progressTv.setText("Scanning Secret Vault, env vars & ~/.env / ~/.bashrc / ~/.zshrc…");
+            new Thread(() -> {
+                StudioAiConfig.invalidateAutoFetchCache();
+                StudioAiConfig.AutoFetchResult res = StudioAiConfig.autoFetchCloudApiKey(activity, selectedProviderId[0], true);
+                activity.runOnUiThread(() -> {
+                    if (res == null) {
+                        progressTv.setText("No Cloud API key found in Secret Vault, env vars, or dotfiles.");
+                        Toast.makeText(activity, "No Cloud API key detected — add one to Secret Vault or ~/.env", Toast.LENGTH_LONG).show();
+                    } else {
+                        selectedProviderId[0] = res.providerId;
+                        StudioAiConfig.CloudPreset p = StudioAiConfig.findCloudPreset(res.providerId);
+                        btnPreset.setText("Preset: " + (p != null ? p.label : res.providerId));
+                        etBaseUrl.setText(res.baseUrl);
+                        etCloudModel.setText(res.model);
+                        etApiKey.setText("•••••••• (auto-fetched)");
+                        progressTv.setText("Auto-fetched key from " + res.sourceLabel);
+                        Toast.makeText(activity, "Auto-fetched " + res.providerId + " key from " + res.sourceLabel, Toast.LENGTH_LONG).show();
+                    }
+                    refreshState.run();
+                    if (onUpdated != null) onUpdated.run();
+                });
+            }).start();
+        });
+
+        btnFetchCloudModels.setOnClickListener(v -> {
+            String url = etBaseUrl.getText().toString().trim();
+            String key = etApiKey.getText().toString().trim();
+            if (key.isEmpty() || key.startsWith("••••")) {
+                StudioAiConfig.EffectiveCloudConfig eff = StudioAiConfig.resolveEffectiveCloudConfig(activity);
+                key = eff.apiKey;
+            }
+            if (key.isEmpty()) {
+                Toast.makeText(activity, "Enter or Auto-Fetch an API key first", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            progressTv.setVisibility(View.VISIBLE);
+            progressTv.setText("Fetching live models from " + url + "…");
+            backend.fetchAvailableModels(activity, url, key, false, (models, error) -> {
+                if (error != null || models.isEmpty()) {
+                    progressTv.setText(error != null ? error : "Endpoint returned no models.");
+                    Toast.makeText(activity, progressTv.getText(), Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                progressTv.setText("Loaded " + models.size() + " available Cloud model(s)");
+                String[] arr = models.toArray(new String[0]);
+                StudioDialogs.show(activity, StudioDialogs.builder(activity)
+                    .setTitle("Select Cloud Model")
+                    .setItems(arr, (d, which) -> {
+                        etCloudModel.setText(arr[which]);
+                        Toast.makeText(activity, "Selected " + arr[which], Toast.LENGTH_SHORT).show();
+                    })
+                    .setNegativeButton("Cancel", null));
+            });
+        });
+
         btnPreset.setOnClickListener(v -> {
             String[] labels = new String[StudioAiConfig.CLOUD_PRESETS.size()];
             for (int i = 0; i < StudioAiConfig.CLOUD_PRESETS.size(); i++) {
@@ -2486,7 +2941,7 @@ public final class StudioAiPanelController {
             String model = etCloudModel.getText().toString().trim();
             String key = etApiKey.getText().toString().trim();
             if (key.startsWith("••••")) key = null;
-            StudioAiConfig.saveCloudConfig(activity, selectedProviderId[0], url, model, key);
+            StudioAiConfig.saveCloudConfig(activity, selectedProviderId[0], url, model, key, "Manual Entry");
             StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_CLOUD);
             Toast.makeText(activity, "Cloud AI saved & active (" + model + ")", Toast.LENGTH_SHORT).show();
             refreshState.run();

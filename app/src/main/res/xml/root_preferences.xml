@@ -337,13 +337,6 @@
             app:persistent="false"
             app:iconSpaceReserved="false" />
 
-        <Preference
-            app:key="studio_nfc_hardware_suite"
-            app:title="NFC &amp; HCE Emulator Suite"
-            app:summary="Built-in NFC emulator, APDU signal mimicry, tag scanner, writer &amp; terminal CLI"
-            app:persistent="false"
-            app:iconSpaceReserved="false" />
-
         <SwitchPreferenceCompat
             app:key="studio_wireless_adb_pair"
             app:title="Wireless ADB"

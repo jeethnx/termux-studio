@@ -167,22 +167,6 @@ public final class StudioVaultBridgeServer {
                     break;
                 }
 
-                case "NFC_BRIDGE":
-                case "HW_BRIDGE": {
-                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
-                    for (int i = 1; i < parts.length; i++) {
-                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
-                    }
-                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
-                    StudioNfcHardwareEngine engine = StudioNfcHardwareEngine.getInstance(mContext);
-                    StudioUsbOtgBridge.CommandResult res = "NFC_BRIDGE".equals(cmd)
-                        ? engine.handleNfcBridgeCli(cliArgs, fg)
-                        : engine.handleHardwareBridgeCli(cliArgs, fg);
-                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
-                    break;
-                }
-
                 case "ADMIN_BRIDGE": {
                     String sub = parts.length >= 2 ? StudioBridgeSupport.decodeBase64(parts[1]).toLowerCase(Locale.ROOT) : "status";
                     Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();

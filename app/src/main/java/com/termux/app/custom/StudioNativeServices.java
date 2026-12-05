@@ -156,9 +156,13 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.bytemixer, new File(bin, "byte-mixer"));
             installWrapper(context, R.raw.usb_bridge, new File(bin, "usb-bridge"));
             installWrapper(context, R.raw.adb_bridge, new File(bin, "adb-bridge"));
-            installWrapper(context, R.raw.nfc_bridge, new File(bin, "nfc-bridge"));
-            installWrapper(context, R.raw.nfc_bridge, new File(bin, "studio-nfc"));
-            installWrapper(context, R.raw.hw_bridge, new File(bin, "hw-bridge"));
+            // Clean up previously provisioned NFC bridge scripts if present on upgrade
+            //noinspection ResultOfMethodCallIgnored
+            new File(bin, "nfc-bridge").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(bin, "studio-nfc").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(bin, "hw-bridge").delete();
 
             // Install Vault -v flag profile.d shell hook
             File profileD = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/profile.d");
@@ -246,8 +250,7 @@ public final class StudioNativeServices {
             {"termux-tts-speak", "TextToSpeech"},
             {"termux-telephony-deviceinfo", "TelephonyDeviceInfo"},
             {"termux-contact-list", "ContactList"},
-            {"termux-usb", "Usb"},
-            {"termux-nfc", "Nfc"}
+            {"termux-usb", "Usb"}
         };
         for (String[] entry : shims) {
             File target = new File(binDir, entry[0]);

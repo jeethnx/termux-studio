@@ -119,8 +119,6 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         SUBCOMMAND_DICT.put("systemctl", Arrays.asList("status", "restart", "start", "stop", "reload", "enable", "disable", "list-units", "daemon-reload"));
         SUBCOMMAND_DICT.put("journalctl", Arrays.asList("-u", "-f", "-xe", "--since", "-n"));
         SUBCOMMAND_DICT.put("proot-distro", Arrays.asList("list", "install", "login", "remove", "backup", "restore", "reset"));
-        SUBCOMMAND_DICT.put("nfc-bridge", Arrays.asList("status", "emu", "read", "last", "write-text", "write-uri", "transceive", "tasks", "bind-task", "ui"));
-        SUBCOMMAND_DICT.put("studio-nfc", Arrays.asList("status", "emu", "read", "last", "write-text", "write-uri", "transceive", "tasks", "bind-task", "ui"));
         SUBCOMMAND_DICT.put("usb-bridge", Arrays.asList("status", "list", "info", "serial", "format", "ui"));
     }
 
@@ -196,6 +194,11 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         loadMemoryAsync();
         // Warm up the installed commands/packages inventory asynchronously
         StudioSystemInventory.refreshAsync(mActivity.getApplicationContext(), getActiveEnvName());
+        // Auto-fetch Cloud API key asynchronously so Copilot activates automatically if a key exists
+        StudioAiConfig.warmAutoFetchCloudKeyAsync(mActivity.getApplicationContext(),
+            () -> mMain.post(() -> {
+                if (!mDestroyed) mOnBadgeChanged.run();
+            }));
     }
 
     /** True only when privacy switch is ON, AI module activated, Copilot enabled, AND AI model/Cloud ready. */

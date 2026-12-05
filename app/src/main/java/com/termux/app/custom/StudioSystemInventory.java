@@ -74,12 +74,11 @@ public final class StudioSystemInventory {
         "nano", "htop", "rg", "fd", "bat", "fzf", "tar", "zip", "unzip", "7z",
         "docker", "systemctl", "journalctl", "nginx", "sudo", "ss",
         "proot-distro", "llama-server", "rish", "hint", "termux-api",
-        "nfc-bridge", "studio-nfc", "usb-bridge", "hw-bridge", "bytemixer"
+        "usb-bridge", "bytemixer"
     );
 
     /** Built-in Termux Studio local tools always surfaced to AI for on-device control. */
     private static final List<String> STUDIO_BUILTIN_TOOLS = Arrays.asList(
-        "nfc-bridge / studio-nfc (on-device NFC reader/writer + built-in HCE emulator & APDU mimicry)",
         "usb-bridge (USB/OTG device inspection, serial & storage)",
         "bytemixer (hex/binary file inspector & patcher)",
         "open / preview (inline Termux Studio file/media/code viewer)",
@@ -291,7 +290,7 @@ public final class StudioSystemInventory {
         List<String> notableMiss = new ArrayList<>();
         for (String tool : NOTABLE_TOOLS) {
             if (cmds.contains(tool)) notableInst.add(tool);
-            else if (!tool.endsWith("-bridge") && !"studio-nfc".equals(tool) && !"bytemixer".equals(tool)
+            else if (!tool.endsWith("-bridge") && !"bytemixer".equals(tool)
                 && !"proot-distro".equals(tool) && !"llama-server".equals(tool) && !"rish".equals(tool)
                 && !"hint".equals(tool) && !"termux-api".equals(tool)) {
                 notableMiss.add(tool);
@@ -389,7 +388,7 @@ public final class StudioSystemInventory {
                 List<String> notableInst = new ArrayList<>();
                 List<String> notableMiss = new ArrayList<>();
                 for (String tool : NOTABLE_TOOLS) {
-                    if (tool.endsWith("-bridge") || "studio-nfc".equals(tool) || "bytemixer".equals(tool)
+                    if (tool.endsWith("-bridge") || "bytemixer".equals(tool)
                         || "proot-distro".equals(tool) || "llama-server".equals(tool)
                         || "rish".equals(tool) || "hint".equals(tool) || "termux-api".equals(tool)) {
                         continue;

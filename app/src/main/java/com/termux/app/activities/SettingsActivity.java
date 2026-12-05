@@ -221,8 +221,6 @@ public class SettingsActivity extends AppCompatActivity {
                 if (adminPref != null) updateOneTapAdminSummary(adminPref, context);
                 Preference usbPref = findPreference("studio_usb_otg_suite");
                 if (usbPref != null) updateUsbOtgSummary(usbPref, context);
-                Preference nfcPref = findPreference("studio_nfc_hardware_suite");
-                if (nfcPref != null) updateNfcSummary(nfcPref, context);
                 Preference wirelessPref = findPreference("studio_wireless_adb_pair");
                 if (wirelessPref != null) updateWirelessAdbSummary(wirelessPref, context);
             }
@@ -535,18 +533,6 @@ public class SettingsActivity extends AppCompatActivity {
                     Activity activity = getActivity();
                     if (activity != null && !activity.isFinishing()) {
                         com.termux.app.custom.StudioUsbAdbDialog.showUsbOtg(activity);
-                    }
-                    return true;
-                });
-            }
-
-            Preference nfcHwPref = findPreference("studio_nfc_hardware_suite");
-            if (nfcHwPref != null) {
-                updateNfcSummary(nfcHwPref, context);
-                nfcHwPref.setOnPreferenceClickListener(p -> {
-                    Activity activity = getActivity();
-                    if (activity != null && !activity.isFinishing()) {
-                        com.termux.app.custom.StudioNfcActivity.launch(activity);
                     }
                     return true;
                 });
@@ -930,18 +916,6 @@ public class SettingsActivity extends AppCompatActivity {
             } else {
                 pref.setSummary("NOT CONNECTED · Plug in USB cable or OTG device · SD/USB Formatter");
             }
-        }
-
-        private void updateNfcSummary(@NonNull Preference pref, @NonNull Context context) {
-            com.termux.app.custom.StudioNfcHardwareEngine nfc =
-                com.termux.app.custom.StudioNfcHardwareEngine.getInstance(context);
-            String nfcState = !nfc.hasNfcHardware() ? "NFC: Loopback"
-                : (nfc.isNfcEnabled() ? "NFC: Active" : "NFC: Disabled");
-            String hceState = nfc.isHceEnabled()
-                ? ("HCE Emulator ON (" + nfc.getHceMode().toUpperCase(java.util.Locale.ROOT) + ")")
-                : "HCE Paused";
-            pref.setSummary(nfcState + " · " + hceState + " · APDU Rules: " + nfc.listHceRules().size()
-                + " · Tasks: " + nfc.listTaskRules().size());
         }
 
         private void updateWirelessAdbSummary(@NonNull Preference pref, @NonNull Context context) {

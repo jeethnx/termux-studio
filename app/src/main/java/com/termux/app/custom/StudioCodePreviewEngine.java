@@ -69,7 +69,7 @@ public final class StudioCodePreviewEngine {
         "tar", "zip", "unzip", "gzip", "gunzip", "xz", "7z", "scp", "rsync", "ssh", "ping",
         "ip", "ss", "netstat", "md5sum", "sha256sum", "sha1sum", "cksum", "pkg", "apt", "apk",
         "pip", "npm", "npx", "cargo", "make", "cmake", "env", "export", "alias", "history", "man",
-        "bytemixer", "byte-mixer", "usb-bridge", "adb-bridge", "nfc-bridge", "hw-bridge", "termux-nfc", "renew"
+        "bytemixer", "byte-mixer", "usb-bridge", "adb-bridge", "renew"
     ));
 
     /** Commands explicitly intended to open/view/dump a file. */

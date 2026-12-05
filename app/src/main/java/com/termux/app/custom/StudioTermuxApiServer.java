@@ -486,8 +486,6 @@ public final class StudioTermuxApiServer {
                     return handleKeystore(req);
                 case "JobScheduler":
                     return handleJobScheduler(req);
-                case "Nfc":
-                    return handleNfc(req);
                 case "SpeechToText":
                     return ApiResponse.okJson(new JSONObject().put("error", "SpeechToText requires interactive voice activity"));
                 case "StorageGet":
@@ -502,40 +500,6 @@ public final class StudioTermuxApiServer {
             Logger.logWarn(LOG_TAG, "API method " + req.method + " failed: " + t.getMessage());
             return ApiResponse.err(req.method + " failed: " + t.getMessage());
         }
-    }
-
-    private ApiResponse handleNfc(@NonNull ApiRequest req) throws Exception {
-        StudioNfcHardwareEngine engine = StudioNfcHardwareEngine.getInstance(mContext);
-        String action = req.getString("action", "");
-        String text = req.getString("text", "");
-        if (text.isEmpty()) text = req.getString("value", "");
-        if (text.isEmpty() && req.stdin.length > 0) text = req.stdinText().trim();
-
-        for (int i = 0; i < req.positional.size(); i++) {
-            String tok = req.positional.get(i);
-            if ("-w".equals(tok) || "--write".equals(tok)) action = "write";
-            else if ("-r".equals(tok) || "--read".equals(tok)) action = "read";
-            else if (("-t".equals(tok) || "--text".equals(tok)) && i + 1 < req.positional.size()) {
-                text = req.positional.get(++i);
-            }
-        }
-
-        if ("write".equalsIgnoreCase(action) || !text.isEmpty()) {
-            List<String> cli = new ArrayList<>();
-            cli.add("write-text");
-            cli.add(text);
-            StudioUsbOtgBridge.CommandResult r = engine.handleNfcBridgeCli(cli,
-                NativeSecretSafeMonitor.getInstance().getAttachedActivity());
-            JSONObject out = new JSONObject()
-                .put("ok", r.ok)
-                .put("message", r.output);
-            return ApiResponse.okJson(out);
-        }
-
-        List<String> cli = Collections.singletonList("status");
-        StudioUsbOtgBridge.CommandResult r = engine.handleNfcBridgeCli(cli,
-            NativeSecretSafeMonitor.getInstance().getAttachedActivity());
-        return ApiResponse.ok(r.output + "\n");
     }
 
     /* ------------------------------------------------------------------------ */

@@ -20,18 +20,17 @@ Termux Studio is an independent adaptation created to explore enhanced Material 
 
 ## ⚡️ Vibecoded Development
 
-This repository has been **vibecoded** — architected, enhanced, and refactored using AI-assisted rapid development. Features across the app — from Material 3 dialogs and native bridges to the built-in NFC HCE emulator and multi-environment AI engine — were designed and iterated through natural-language developer prompting.
+This repository has been **vibecoded** — architected, enhanced, and refactored using AI-assisted rapid development. Features across the app — from Material 3 dialogs and native bridges to the remote server manager and multi-environment AI engine — were designed and iterated through natural-language developer prompting.
 
 ---
 
 ## ✨ Features & Enhancements
 
 * 📦 **Official Termux Bootstrap & Repo Compatibility (`com.termux`):** Uses the standard `com.termux` package ID for full compatibility with official Termux bootstraps and APT repositories (`pkg`, `tur-repo`, `x11-repo`, `root-repo`, `glibc-repo`).
-* 🤖 **Universal Multi-Environment AI (Atlas):** Works across **Termux Native**, **PRoot Linux distros**, and **Remote SSH Servers** — featuring inline ghost-text autocomplete & autocorrect, live terminal/package/tool awareness, instant error diagnosis, and a one-tap **Stop / Interrupt** button in Sidebar, Full-View, and Transparent HUD chat.
-* 📡 **Dedicated Full-Page NFC & HCE Emulator Suite (`studio-nfc` / `nfc-bridge`):** Full-page Material 3 NFC workspace with a built-in ISO 7816-4 Type 4 NDEF Host Card Emulator (`HostApduService`), custom APDU signal mimicry rules, live APDU RX/TX monitor, physical tag scanner/writer, 1-tap *Mimic Last Scanned Tag*, and full terminal CLI control.
+* 🤖 **Universal Multi-Environment AI (Atlas & Copilot):** Works across **Termux Native**, **PRoot Linux distros**, and **Remote SSH Servers** — featuring inline ghost-text autocomplete & autocorrect, live terminal/package/tool awareness, instant error diagnosis, one-tap **Stop / Interrupt**, **Auto-Fetch Cloud API Keys** (from Secret Vault, environment variables, and `~/.env` / `~/.bashrc` / `~/.zshrc` / `~/.config/*/api_key`), and expanded **Local AI** support (**embedded `llama.cpp`** with 14+ GGUF catalog models, direct `.gguf` URL downloader, CPU threads, 2K–16K context, and Vulkan GPU offload `-ngl`, plus **Local / LAN AI Servers** with 1-tap port scanning & live model discovery for **Ollama, LM Studio, external `llama-server`, KoboldCpp, vLLM/LocalAI, and Jan**).
 * 🌐 **Smart Remote Server Manager:** Auto-detects active CLI SSH sessions, supports universal multi-strategy SSH connections, and secures credentials natively with per-character asterisk masking and biometric (fingerprint) authentication.
 * 🔌 **Hardware, USB OTG & Privilege Bridges:** Instant wired USB OTG detection & storage tools (`usb-bridge`), auto-reconnecting Wireless ADB pairing, optional Shizuku bridge (`rish`), SAF storage bridge, and one-tap Device Admin privilege controls.
-* 🖥️ **Built-in Termux:X11 / Lorie Engine:** Embedded X11 GUI rendering support (`:lorie`) for running Linux desktop environments (XFCE, LXDE, etc.) directly inside the app.
+* 🖥️ **Built-in Termux:X11 / Lorie Engine:** Embedded X11 GUI rendering support (`:lorie`) for running Linux desktop environments (XFCE, LXDE, etc.) directly inside the app, with a clean once-per-session drawer notification that respects dismissal.
 * 🎨 **Material 3 Studio UI & Byte Mixer:** Cohesive curved Material 3 surfaces, custom themes & global fonts, live HUD telemetry, customizable extra keys, and **Byte Mixer** (interactive canvas, universal file/media viewer, and sandboxed GUI/code previewer).
 * 🛡️ **Hardware Secret Key Vault:** Hardware-backed (TEE / AES-256-GCM) local credential and secret storage.
 * 🛠️ **Distro Provisioner:** Automated setup for PRoot Linux distributions (Debian, Ubuntu, Alpine, Arch).
@@ -42,8 +41,8 @@ This repository has been **vibecoded** — architected, enhanced, and refactored
 
 Download the latest release binary from the [GitHub Releases](https://github.com/jeethnx/termux-studio/releases/latest) page:
 
-* **Universal APK (recommended):** `termux-studio-v0.119.1-universal-debug.apk`
-* **ARM64 APK (smaller, modern phones):** `termux-studio-v0.119.1-arm64-v8a-debug.apk`
+* **Universal APK (recommended):** `termux-studio-v0.119.2-universal-debug.apk`
+* **ARM64 APK (smaller, modern phones):** `termux-studio-v0.119.2-arm64-v8a-debug.apk`
 * **Package ID:** `com.termux`
 
 Download and install the APK on your Android device (Android 7.0+).
