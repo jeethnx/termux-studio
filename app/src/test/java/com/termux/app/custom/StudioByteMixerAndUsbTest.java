@@ -602,4 +602,41 @@ public class StudioByteMixerAndUsbTest {
             "{\"models\":[{\"name\":\"qwen2.5-coder:7b\"},{\"name\":\"llama3.2:3b\"}]}");
         assertEquals(java.util.Arrays.asList("llama3.2:3b", "qwen2.5-coder:7b"), ollamaModels);
     }
+
+    @Test
+    public void cloudApiKeyPortalUrlResolvesRightPagePerModelAndValidatesCopiedKeys() {
+        assertEquals("https://platform.openai.com/api-keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("openai", "https://api.openai.com/v1", "gpt-4.1"));
+        assertEquals("https://openrouter.ai/settings/keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("openrouter_claude", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4"));
+        assertEquals("https://platform.deepseek.com/api_keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("deepseek", "https://api.deepseek.com/v1", "deepseek-chat"));
+        assertEquals("https://aistudio.google.com/apikey",
+            StudioAiConfig.resolveApiKeyPortalUrl("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro"));
+        assertEquals("https://console.groq.com/keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"));
+        assertEquals("https://console.x.ai/",
+            StudioAiConfig.resolveApiKeyPortalUrl("xai", "https://api.x.ai/v1", "grok-3-mini"));
+        assertEquals("https://console.mistral.ai/api-keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("mistral", "https://api.mistral.ai/v1", "codestral-latest"));
+        assertEquals("https://api.together.xyz/settings/api-keys",
+            StudioAiConfig.resolveApiKeyPortalUrl("together", "https://api.together.xyz/v1", "Qwen/Qwen2.5-Coder-32B-Instruct"));
+        assertEquals("https://cloud.cerebras.ai/",
+            StudioAiConfig.resolveApiKeyPortalUrl("cerebras", "https://api.cerebras.ai/v1", "qwen-3-32b"));
+
+        // Model/URL-driven fallback when preset is "custom"
+        assertEquals("https://aistudio.google.com/apikey",
+            StudioAiConfig.resolveApiKeyPortalUrl("custom", "", "gemini-2.5-flash"));
+        assertEquals("https://my-gateway.example.com",
+            StudioAiConfig.resolveApiKeyPortalUrl("custom", "https://my-gateway.example.com/v1", "custom-model"));
+        assertEquals("Gemini", StudioAiConfig.resolvePortalDisplayName("gemini", "", "gemini-2.5-pro"));
+
+        // Strict clipboard key capture validation
+        assertTrue(StudioAiConfig.looksLikeCopiedApiKey("sk-proj-abc1234567890XYZ987654", "openai"));
+        assertTrue(StudioAiConfig.looksLikeCopiedApiKey("AIzaSyDummyKeyValue1234567890", "gemini"));
+        assertTrue(StudioAiConfig.looksLikeCopiedApiKey("sk-or-v1-99887766554433221100", "openrouter_claude"));
+        assertFalse(StudioAiConfig.looksLikeCopiedApiKey("https://platform.openai.com/api-keys", "openai"));
+        assertFalse(StudioAiConfig.looksLikeCopiedApiKey("hello world not a key", "openai"));
+        assertFalse(StudioAiConfig.looksLikeCopiedApiKey("short123", "openai"));
+    }
 }

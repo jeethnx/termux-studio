@@ -121,16 +121,21 @@ public final class StudioAiConfig {
         @NonNull public final String label;
         @NonNull public final String baseUrl;
         @NonNull public final String defaultModel;
+        @NonNull public final String apiKeyPortalUrl;
+        @NonNull public final String shortPortalName;
         @NonNull public final List<String> envVarNames;
         @NonNull public final List<String> keyPrefixes;
 
         public CloudPreset(@NonNull String id, @NonNull String label,
                            @NonNull String baseUrl, @NonNull String defaultModel,
+                           @NonNull String apiKeyPortalUrl, @NonNull String shortPortalName,
                            @NonNull List<String> envVarNames, @NonNull List<String> keyPrefixes) {
             this.id = id;
             this.label = label;
             this.baseUrl = baseUrl;
             this.defaultModel = defaultModel;
+            this.apiKeyPortalUrl = apiKeyPortalUrl;
+            this.shortPortalName = shortPortalName;
             this.envVarNames = Collections.unmodifiableList(envVarNames);
             this.keyPrefixes = Collections.unmodifiableList(keyPrefixes);
         }
@@ -287,31 +292,43 @@ public final class StudioAiConfig {
         new LocalServerPreset("custom_local", "Custom Local / LAN Server", "http://192.168.1.100:11434/v1", "qwen2.5-coder", 0, "/v1/models")
     ));
 
-    /** OpenAI-compatible Cloud AI coding presets (with env var &amp; key-prefix metadata for auto-fetch). */
+    /** OpenAI-compatible Cloud AI coding presets (with official API key portal URLs &amp; auto-fetch metadata). */
     public static final List<CloudPreset> CLOUD_PRESETS = Collections.unmodifiableList(Arrays.asList(
         new CloudPreset("openai", "OpenAI (Coding)", "https://api.openai.com/v1", "gpt-4.1",
-            Arrays.asList("OPENAI_API_KEY"), Arrays.asList("sk-proj-", "sk-svcacct-")),
+            "https://platform.openai.com/api-keys", "OpenAI",
+            Collections.singletonList("OPENAI_API_KEY"), Arrays.asList("sk-proj-", "sk-svcacct-")),
         new CloudPreset("openrouter_claude", "OpenRouter · Claude Sonnet 4", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4",
-            Arrays.asList("OPENROUTER_API_KEY"), Arrays.asList("sk-or-v1-", "sk-or-")),
+            "https://openrouter.ai/settings/keys", "OpenRouter",
+            Collections.singletonList("OPENROUTER_API_KEY"), Arrays.asList("sk-or-v1-", "sk-or-")),
         new CloudPreset("openrouter_qwen_coder", "OpenRouter · Qwen2.5 Coder 32B", "https://openrouter.ai/api/v1", "qwen/qwen-2.5-coder-32b-instruct",
-            Arrays.asList("OPENROUTER_API_KEY"), Arrays.asList("sk-or-v1-", "sk-or-")),
+            "https://openrouter.ai/settings/keys", "OpenRouter",
+            Collections.singletonList("OPENROUTER_API_KEY"), Arrays.asList("sk-or-v1-", "sk-or-")),
         new CloudPreset("deepseek", "DeepSeek Chat (Coding)", "https://api.deepseek.com/v1", "deepseek-chat",
-            Arrays.asList("DEEPSEEK_API_KEY"), Collections.emptyList()),
+            "https://platform.deepseek.com/api_keys", "DeepSeek",
+            Collections.singletonList("DEEPSEEK_API_KEY"), Collections.emptyList()),
         new CloudPreset("deepseek_r1", "DeepSeek Reasoner (R1)", "https://api.deepseek.com/v1", "deepseek-reasoner",
-            Arrays.asList("DEEPSEEK_API_KEY"), Collections.emptyList()),
+            "https://platform.deepseek.com/api_keys", "DeepSeek",
+            Collections.singletonList("DEEPSEEK_API_KEY"), Collections.emptyList()),
         new CloudPreset("gemini", "Google Gemini 2.5 Pro", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro",
-            Arrays.asList("GEMINI_API_KEY", "GOOGLE_API_KEY"), Arrays.asList("AIza")),
+            "https://aistudio.google.com/apikey", "Gemini",
+            Arrays.asList("GEMINI_API_KEY", "GOOGLE_API_KEY"), Collections.singletonList("AIza")),
         new CloudPreset("groq", "Groq Cloud (Fast)", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile",
-            Arrays.asList("GROQ_API_KEY"), Arrays.asList("gsk_")),
+            "https://console.groq.com/keys", "Groq",
+            Collections.singletonList("GROQ_API_KEY"), Collections.singletonList("gsk_")),
         new CloudPreset("xai", "xAI Grok", "https://api.x.ai/v1", "grok-3-mini",
-            Arrays.asList("XAI_API_KEY"), Arrays.asList("xai-")),
+            "https://console.x.ai/", "xAI",
+            Collections.singletonList("XAI_API_KEY"), Collections.singletonList("xai-")),
         new CloudPreset("mistral", "Mistral Codestral", "https://api.mistral.ai/v1", "codestral-latest",
+            "https://console.mistral.ai/api-keys", "Mistral",
             Arrays.asList("MISTRAL_API_KEY", "CODESTRAL_API_KEY"), Collections.emptyList()),
         new CloudPreset("together", "Together AI (Coding)", "https://api.together.xyz/v1", "Qwen/Qwen2.5-Coder-32B-Instruct",
-            Arrays.asList("TOGETHER_API_KEY"), Collections.emptyList()),
+            "https://api.together.xyz/settings/api-keys", "Together AI",
+            Collections.singletonList("TOGETHER_API_KEY"), Collections.emptyList()),
         new CloudPreset("cerebras", "Cerebras (Ultra-Fast)", "https://api.cerebras.ai/v1", "qwen-3-32b",
-            Arrays.asList("CEREBRAS_API_KEY"), Arrays.asList("csk-")),
+            "https://cloud.cerebras.ai/", "Cerebras",
+            Collections.singletonList("CEREBRAS_API_KEY"), Collections.singletonList("csk-")),
         new CloudPreset("custom", "Custom OpenAI-Compatible Endpoint", "https://api.openai.com/v1", "gpt-4.1",
+            "", "Provider",
             Arrays.asList("STUDIO_AI_API_KEY", "AI_API_KEY", "CUSTOM_AI_API_KEY"), Collections.emptyList())
     ));
 
@@ -1160,6 +1177,120 @@ public final class StudioAiConfig {
             return findCloudPreset("openai");
         }
         return null;
+    }
+
+    /**
+     * Resolves the official API Key management web page for the currently selected Cloud model,
+     * Base URL, or preset so users can jump straight to creating/copying their key.
+     */
+    @NonNull
+    public static String resolveApiKeyPortalUrl(@Nullable String providerId,
+                                                @Nullable String baseUrl,
+                                                @Nullable String modelId) {
+        CloudPreset matched = resolvePresetByContext(providerId, baseUrl, modelId);
+        if (matched != null && !matched.apiKeyPortalUrl.isEmpty()) {
+            return matched.apiKeyPortalUrl;
+        }
+        // Custom endpoint fallback: open the host origin of the configured Base URL
+        if (baseUrl != null && !baseUrl.trim().isEmpty()) {
+            try {
+                String normalized = baseUrl.trim();
+                if (!normalized.startsWith("http://") && !normalized.startsWith("https://")) {
+                    normalized = "https://" + normalized;
+                }
+                URI uri = URI.create(normalized);
+                if (uri.getScheme() != null && uri.getHost() != null) {
+                    int port = uri.getPort();
+                    return uri.getScheme() + "://" + uri.getHost() + (port > 0 ? ":" + port : "");
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "https://platform.openai.com/api-keys";
+    }
+
+    /** Returns a concise provider label (e.g. "OpenAI", "Gemini", "OpenRouter") for button text. */
+    @NonNull
+    public static String resolvePortalDisplayName(@Nullable String providerId,
+                                                  @Nullable String baseUrl,
+                                                  @Nullable String modelId) {
+        CloudPreset matched = resolvePresetByContext(providerId, baseUrl, modelId);
+        if (matched != null && !matched.shortPortalName.isEmpty()) {
+            return matched.shortPortalName;
+        }
+        return "Provider";
+    }
+
+    @Nullable
+    private static CloudPreset resolvePresetByContext(@Nullable String providerId,
+                                                      @Nullable String baseUrl,
+                                                      @Nullable String modelId) {
+        // 1. Match by Base URL host first (most accurate if user edited Base URL directly)
+        if (baseUrl != null && !baseUrl.trim().isEmpty()) {
+            String u = baseUrl.trim().toLowerCase(Locale.ROOT);
+            if (u.contains("openrouter.ai")) return findCloudPreset("openrouter_claude");
+            if (u.contains("deepseek.com")) return findCloudPreset("deepseek");
+            if (u.contains("generativelanguage.googleapis.com") || u.contains("aistudio.google.com")) return findCloudPreset("gemini");
+            if (u.contains("api.groq.com") || u.contains("console.groq.com")) return findCloudPreset("groq");
+            if (u.contains("api.x.ai") || u.contains("console.x.ai")) return findCloudPreset("xai");
+            if (u.contains("mistral.ai")) return findCloudPreset("mistral");
+            if (u.contains("together.xyz")) return findCloudPreset("together");
+            if (u.contains("cerebras.ai")) return findCloudPreset("cerebras");
+            if (u.contains("api.openai.com") || u.contains("platform.openai.com")) return findCloudPreset("openai");
+            if (u.contains("anthropic.com")) {
+                return new CloudPreset("anthropic", "Anthropic Claude", "https://api.anthropic.com/v1", "claude-sonnet-4",
+                    "https://console.anthropic.com/settings/keys", "Anthropic",
+                    Collections.singletonList("ANTHROPIC_API_KEY"), Collections.singletonList("sk-ant-"));
+            }
+        }
+        // 2. Match by explicit preset ID (unless "custom")
+        if (providerId != null && !providerId.trim().isEmpty() && !"custom".equalsIgnoreCase(providerId.trim())) {
+            CloudPreset preset = findCloudPreset(providerId);
+            if (preset != null) return preset;
+        }
+        // 3. Match by Model ID hint
+        if (modelId != null && !modelId.trim().isEmpty()) {
+            String m = modelId.trim().toLowerCase(Locale.ROOT);
+            if (m.contains("anthropic/") || m.contains("qwen/")) return findCloudPreset("openrouter_claude");
+            if (m.startsWith("gemini")) return findCloudPreset("gemini");
+            if (m.startsWith("deepseek")) return findCloudPreset("deepseek");
+            if (m.startsWith("grok")) return findCloudPreset("xai");
+            if (m.contains("codestral") || m.contains("mistral")) return findCloudPreset("mistral");
+            if (m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return findCloudPreset("openai");
+            if (m.contains("claude")) {
+                return new CloudPreset("anthropic", "Anthropic Claude", "https://api.anthropic.com/v1", modelId.trim(),
+                    "https://console.anthropic.com/settings/keys", "Anthropic",
+                    Collections.singletonList("ANTHROPIC_API_KEY"), Collections.singletonList("sk-ant-"));
+            }
+        }
+        return findCloudPreset(providerId);
+    }
+
+    /**
+     * Strict validator for auto-capturing a copied API key from the clipboard right after returning
+     * from a provider's API key portal page (rejects URLs, prose, and short strings).
+     */
+    public static boolean looksLikeCopiedApiKey(@Nullable String rawText, @Nullable String providerId) {
+        if (rawText == null) return false;
+        String s = rawText.trim();
+        if (isLikelyPlaceholderKey(s)) return false;
+        String lower = s.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("www.")) return false;
+        if (s.length() > 256) return false;
+        // Known provider prefix is an immediate strong match
+        if (inferCloudPreset(s, null) != null) return true;
+        // Otherwise require >= 24 URL-safe/token characters with mixed alphanumerics (typical API key)
+        if (s.length() < 24) return false;
+        boolean hasLetter = false;
+        boolean hasDigit = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (!ok) return false;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) hasLetter = true;
+            if (c >= '0' && c <= '9') hasDigit = true;
+        }
+        return hasLetter && hasDigit;
     }
 
     @NonNull

@@ -2297,16 +2297,31 @@ public final class StudioAiPanelController {
         cloudQuickRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams cqLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cqLp.bottomMargin = (int) (8 * density);
-        Button btnAutoFetchNow = makeDialogButton(activity, "Auto-Fetch Key", palette.primary, density);
-        Button btnFetchCloudModels = makeDialogButton(activity, "Fetch Models", 0xFF232830, density);
-        btnAutoFetchNow.setTextSize(11.5f);
-        btnFetchCloudModels.setTextSize(11.5f);
-        cloudQuickRow.addView(btnAutoFetchNow, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams cqGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        cqGap.leftMargin = (int) (6 * density);
-        cloudQuickRow.addView(btnFetchCloudModels, cqGap);
+        cqLp.bottomMargin = (int) (6 * density);
+        String initPortalName = StudioAiConfig.resolvePortalDisplayName(
+            StudioAiConfig.getCloudProviderId(activity),
+            StudioAiConfig.getCloudBaseUrl(activity),
+            StudioAiConfig.getCloudModel(activity));
+        Button btnOpenKeyPortal = makeDialogButton(activity, "Get " + initPortalName + " Key ↗", palette.primary, density);
+        btnOpenKeyPortal.setTextSize(11.5f);
+        cloudQuickRow.addView(btnOpenKeyPortal, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         tabCloud.addView(cloudQuickRow, cqLp);
+
+        LinearLayout cloudToolsRow = new LinearLayout(activity);
+        cloudToolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams ctLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ctLp.bottomMargin = (int) (8 * density);
+        Button btnAutoFetchNow = makeDialogButton(activity, "Scan Vault/Env", 0xFF232830, density);
+        Button btnFetchCloudModels = makeDialogButton(activity, "Fetch Models", 0xFF232830, density);
+        btnAutoFetchNow.setTextSize(11f);
+        btnFetchCloudModels.setTextSize(11f);
+        cloudToolsRow.addView(btnAutoFetchNow, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams ctGap = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ctGap.leftMargin = (int) (6 * density);
+        cloudToolsRow.addView(btnFetchCloudModels, ctGap);
+        tabCloud.addView(cloudToolsRow, ctLp);
 
         Button btnPreset = makeDialogButton(activity, "Preset: " + StudioAiConfig.getCloudProviderId(activity), 0xFF232830, density);
         tabCloud.addView(btnPreset);
@@ -2452,16 +2467,18 @@ public final class StudioAiPanelController {
                     styleDialogButton(tempBtns[i], i == nearestTempIdx ? palette.primary : 0xFF232830, density);
                 }
 
-                // Update Cloud key source badge
+                // Update Cloud key source badge + dynamic provider portal button label
+                String portalName = StudioAiConfig.resolvePortalDisplayName(
+                    selectedProviderId[0], etBaseUrl.getText().toString(), etCloudModel.getText().toString());
+                btnOpenKeyPortal.setText("Get " + portalName + " Key ↗");
+
                 String savedKey = StudioAiConfig.getCloudApiKey(activity);
                 String keySrc = StudioAiConfig.getLastCloudKeySource(activity);
                 if (!savedKey.isEmpty()) {
                     cloudKeySourceTv.setText("✓ Cloud key ready · Source: " + (keySrc.isEmpty() ? "Secret Safe" : keySrc));
                     cloudKeySourceTv.setTextColor(palette.primaryLight);
                 } else {
-                    cloudKeySourceTv.setText(StudioAiConfig.isAutoFetchCloudKeyEnabled(activity)
-                        ? "○ No key saved yet — tap Auto-Fetch Key or save keys in Secret Vault / ~/.env"
-                        : "○ Auto-fetch disabled — enter an API key below");
+                    cloudKeySourceTv.setText("○ Tap \"Get " + portalName + " Key ↗\" to open its API key page — copy your key & return to auto-fill");
                     cloudKeySourceTv.setTextColor(0xFF9AA4B2);
                 }
 
@@ -2861,6 +2878,72 @@ public final class StudioAiPanelController {
             if (onUpdated != null) onUpdated.run();
         });
 
+        final boolean[] awaitingPortalKey = { false };
+        final String[] clipboardBeforePortal = { "" };
+
+        btnOpenKeyPortal.setOnClickListener(v -> {
+            String curUrl = etBaseUrl.getText().toString().trim();
+            String curModel = etCloudModel.getText().toString().trim();
+            String portalUrl = StudioAiConfig.resolveApiKeyPortalUrl(selectedProviderId[0], curUrl, curModel);
+            String portalName = StudioAiConfig.resolvePortalDisplayName(selectedProviderId[0], curUrl, curModel);
+
+            // Snapshot current clipboard so we only auto-capture a newly copied key on return
+            clipboardBeforePortal[0] = "";
+            try {
+                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null) {
+                        clipboardBeforePortal[0] = clip.getItemAt(0).getText().toString().trim();
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            awaitingPortalKey[0] = true;
+            progressTv.setVisibility(View.VISIBLE);
+            progressTv.setText("Opening " + portalName + " API keys page — copy your key & return here to auto-fill!");
+            try {
+                Intent webIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(portalUrl));
+                webIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(webIntent);
+            } catch (Throwable t) {
+                awaitingPortalKey[0] = false;
+                progressTv.setText("Could not open browser for " + portalUrl + ": " + t.getMessage());
+                Toast.makeText(activity, "Open in browser: " + portalUrl, Toast.LENGTH_LONG).show();
+            }
+        });
+
+        // Auto-capture newly copied API key from clipboard as soon as user returns from the provider's API key page
+        root.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (!hasFocus || !awaitingPortalKey[0] || !dialog.isShowing()) return;
+            root.postDelayed(() -> {
+                if (!awaitingPortalKey[0] || !dialog.isShowing()) return;
+                try {
+                    ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm == null || !cm.hasPrimaryClip()) return;
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip == null || clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null) return;
+                    String copied = clip.getItemAt(0).getText().toString().trim();
+                    if (copied.isEmpty() || copied.equals(clipboardBeforePortal[0])) return;
+                    if (!StudioAiConfig.looksLikeCopiedApiKey(copied, selectedProviderId[0])) return;
+
+                    awaitingPortalKey[0] = false;
+                    String curUrl = etBaseUrl.getText().toString().trim();
+                    String curModel = etCloudModel.getText().toString().trim();
+                    String portalName = StudioAiConfig.resolvePortalDisplayName(selectedProviderId[0], curUrl, curModel);
+                    StudioAiConfig.saveCloudConfig(activity, selectedProviderId[0], curUrl, curModel, copied,
+                        portalName + " Portal");
+                    StudioAiConfig.setBackendMode(activity, StudioAiConfig.BACKEND_CLOUD);
+                    etApiKey.setText("•••••••• (auto-fetched)");
+                    progressTv.setVisibility(View.VISIBLE);
+                    progressTv.setText("✓ Auto-fetched " + portalName + " API key & saved to Secret Safe!");
+                    Toast.makeText(activity, "Auto-fetched " + portalName + " API key & saved!", Toast.LENGTH_LONG).show();
+                    refreshState.run();
+                    if (onUpdated != null) onUpdated.run();
+                } catch (Throwable ignored) {}
+            }, 180L);
+        });
+
         btnAutoFetchNow.setOnClickListener(v -> {
             progressTv.setVisibility(View.VISIBLE);
             progressTv.setText("Scanning Secret Vault, env vars & ~/.env / ~/.bashrc / ~/.zshrc…");
@@ -2869,8 +2952,8 @@ public final class StudioAiPanelController {
                 StudioAiConfig.AutoFetchResult res = StudioAiConfig.autoFetchCloudApiKey(activity, selectedProviderId[0], true);
                 activity.runOnUiThread(() -> {
                     if (res == null) {
-                        progressTv.setText("No Cloud API key found in Secret Vault, env vars, or dotfiles.");
-                        Toast.makeText(activity, "No Cloud API key detected — add one to Secret Vault or ~/.env", Toast.LENGTH_LONG).show();
+                        progressTv.setText("No saved Cloud key found locally — tap Get Key ↗ above to fetch one from the provider.");
+                        Toast.makeText(activity, "No local key found — tap Get Key ↗ to open the provider's API keys page", Toast.LENGTH_LONG).show();
                     } else {
                         selectedProviderId[0] = res.providerId;
                         StudioAiConfig.CloudPreset p = StudioAiConfig.findCloudPreset(res.providerId);
@@ -2895,7 +2978,7 @@ public final class StudioAiPanelController {
                 key = eff.apiKey;
             }
             if (key.isEmpty()) {
-                Toast.makeText(activity, "Enter or Auto-Fetch an API key first", Toast.LENGTH_SHORT).show();
+                Toast.makeText(activity, "Tap Get Key ↗ or enter an API key first", Toast.LENGTH_SHORT).show();
                 return;
             }
             progressTv.setVisibility(View.VISIBLE);
@@ -2913,6 +2996,7 @@ public final class StudioAiPanelController {
                     .setItems(arr, (d, which) -> {
                         etCloudModel.setText(arr[which]);
                         Toast.makeText(activity, "Selected " + arr[which], Toast.LENGTH_SHORT).show();
+                        refreshState.run();
                     })
                     .setNegativeButton("Cancel", null));
             });
@@ -2932,6 +3016,11 @@ public final class StudioAiPanelController {
                     btnPreset.setText("Preset: " + p.label);
                     etBaseUrl.setText(p.baseUrl);
                     etCloudModel.setText(p.defaultModel);
+                    btnOpenKeyPortal.setText("Get " + p.shortPortalName + " Key ↗");
+                    String portalHint = p.apiKeyPortalUrl.isEmpty()
+                        ? "○ Enter your custom endpoint URL and API key below"
+                        : "○ Tap \"Get " + p.shortPortalName + " Key ↗\" to open " + p.apiKeyPortalUrl;
+                    cloudKeySourceTv.setText(portalHint);
                 })
                 .setNegativeButton("Cancel", null));
         });

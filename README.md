@@ -27,7 +27,7 @@ This repository has been **vibecoded** — architected, enhanced, and refactored
 ## ✨ Features & Enhancements
 
 * 📦 **Official Termux Bootstrap & Repo Compatibility (`com.termux`):** Uses the standard `com.termux` package ID for full compatibility with official Termux bootstraps and APT repositories (`pkg`, `tur-repo`, `x11-repo`, `root-repo`, `glibc-repo`).
-* 🤖 **Universal Multi-Environment AI (Atlas & Copilot):** Works across **Termux Native**, **PRoot Linux distros**, and **Remote SSH Servers** — featuring inline ghost-text autocomplete & autocorrect, live terminal/package/tool awareness, instant error diagnosis, one-tap **Stop / Interrupt**, **Auto-Fetch Cloud API Keys** (from Secret Vault, environment variables, and `~/.env` / `~/.bashrc` / `~/.zshrc` / `~/.config/*/api_key`), and expanded **Local AI** support (**embedded `llama.cpp`** with 14+ GGUF catalog models, direct `.gguf` URL downloader, CPU threads, 2K–16K context, and Vulkan GPU offload `-ngl`, plus **Local / LAN AI Servers** with 1-tap port scanning & live model discovery for **Ollama, LM Studio, external `llama-server`, KoboldCpp, vLLM/LocalAI, and Jan**).
+* 🤖 **Universal Multi-Environment AI (Atlas & Copilot):** Works across **Termux Native**, **PRoot Linux distros**, and **Remote SSH Servers** — featuring inline ghost-text autocomplete & autocorrect, live terminal/package/tool awareness, instant error diagnosis, one-tap **Stop / Interrupt**, **1-Tap Provider API Key Portal & Auto-Capture** (jumps straight to the selected model's official API keys page — OpenAI, OpenRouter, Gemini AI Studio, DeepSeek, Groq, xAI, Mistral, Together, Cerebras — and auto-captures your copied key into Secret Vault on return, plus Vault/env/`~/.env` scanning), and expanded **Local AI** support (**embedded `llama.cpp`** with 14+ GGUF catalog models, direct `.gguf` URL downloader, CPU threads, 2K–16K context, and Vulkan GPU offload `-ngl`, plus **Local / LAN AI Servers** with 1-tap port scanning & live model discovery for **Ollama, LM Studio, external `llama-server`, KoboldCpp, vLLM/LocalAI, and Jan**).
 * 🌐 **Smart Remote Server Manager:** Auto-detects active CLI SSH sessions, supports universal multi-strategy SSH connections, and secures credentials natively with per-character asterisk masking and biometric (fingerprint) authentication.
 * 🔌 **Hardware, USB OTG & Privilege Bridges:** Instant wired USB OTG detection & storage tools (`usb-bridge`), auto-reconnecting Wireless ADB pairing, optional Shizuku bridge (`rish`), SAF storage bridge, and one-tap Device Admin privilege controls.
 * 🖥️ **Built-in Termux:X11 / Lorie Engine:** Embedded X11 GUI rendering support (`:lorie`) for running Linux desktop environments (XFCE, LXDE, etc.) directly inside the app, with a clean once-per-session drawer notification that respects dismissal.
@@ -41,8 +41,8 @@ This repository has been **vibecoded** — architected, enhanced, and refactored
 
 Download the latest release binary from the [GitHub Releases](https://github.com/jeethnx/termux-studio/releases/latest) page:
 
-* **Universal APK (recommended):** `termux-studio-v0.119.2-universal-debug.apk`
-* **ARM64 APK (smaller, modern phones):** `termux-studio-v0.119.2-arm64-v8a-debug.apk`
+* **Universal APK (recommended):** `termux-studio-v0.119.3-universal-debug.apk`
+* **ARM64 APK (smaller, modern phones):** `termux-studio-v0.119.3-arm64-v8a-debug.apk`
 * **Package ID:** `com.termux`
 
 Download and install the APK on your Android device (Android 7.0+).
