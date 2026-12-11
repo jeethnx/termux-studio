@@ -470,6 +470,10 @@ public final class StudioProtectiveProxyServer {
         return StudioPrefsManager.getSharedPreferences(context).getBoolean(PREF_TOR_CHAIN, false);
     }
 
+    private volatile boolean mCachedTorReachable = false;
+    private volatile long mLastTorProbeMs = 0L;
+    private final AtomicBoolean mTorProbeRunning = new AtomicBoolean(false);
+
     public static boolean isLocalTorReachable() {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", TOR_SOCKS_PORT), 250);
@@ -477,6 +481,20 @@ public final class StudioProtectiveProxyServer {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private void refreshTorReachabilityAsyncIfStale() {
+        long now = System.currentTimeMillis();
+        if (now - mLastTorProbeMs < 15_000L) return;
+        if (!mTorProbeRunning.compareAndSet(false, true)) return;
+        sLifecycleExecutor.execute(() -> {
+            try {
+                mCachedTorReachable = isLocalTorReachable();
+                mLastTorProbeMs = System.currentTimeMillis();
+            } finally {
+                mTorProbeRunning.set(false);
+            }
+        });
     }
 
     @NonNull
@@ -487,7 +505,12 @@ public final class StudioProtectiveProxyServer {
         if (!isRunning()) {
             return "Starting protective proxy…";
         }
-        String tor = (isTorChainEnabled(mAppContext) && isLocalTorReachable()) ? " · Tor ON" : "";
+        boolean torOn = false;
+        if (isTorChainEnabled(mAppContext)) {
+            refreshTorReachabilityAsyncIfStale();
+            torOn = mCachedTorReachable;
+        }
+        String tor = torOn ? " · Tor ON" : "";
         return "Active (" + getLocalEndpoint() + ") · " + mProxiedCount.get() + " proxied · "
             + mBlockedCount.get() + " blocked" + tor;
     }

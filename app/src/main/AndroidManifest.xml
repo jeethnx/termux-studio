@@ -49,7 +49,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" tools:targetApi="33" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
@@ -194,6 +193,13 @@
             tools:targetApi="n" />
 
         <activity
+            android:name=".app.custom.StudioSafPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
             android:name=".shared.activities.ReportActivity"
             android:theme="@style/Theme.MarkdownViewActivity.DayNight"
             android:documentLaunchMode="intoExisting" />
@@ -266,6 +272,16 @@
             android:grantUriPermissions="true"
             android:permission="${TERMUX_PACKAGE_NAME}.permission.RUN_COMMAND" />
 
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${TERMUX_PACKAGE_NAME}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/studio_file_paths" />
+        </provider>
+
 
         <receiver
             android:name=".app.TermuxOpenReceiver"
@@ -289,6 +305,13 @@
                 <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name="com.termux.app.custom.StudioBootReceiver$ManualTriggerReceiver"
+            android:exported="false">
+            <intent-filter>
                 <action android:name="com.termux.action.RUN_BOOT_SCRIPTS" />
             </intent-filter>
         </receiver>
@@ -335,6 +358,39 @@
             android:name=".app.custom.StudioApiJobService"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
+            android:name=".app.custom.StudioQuickSettingsTiles$ProxyShieldTile"
+            android:exported="true"
+            android:icon="@drawable/ic_status_vpn"
+            android:label="Studio Proxy"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".app.custom.StudioQuickSettingsTiles$NativeX11Tile"
+            android:exported="true"
+            android:icon="@drawable/ic_ai_fullscreen"
+            android:label="Termux X11"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".app.custom.StudioQuickSettingsTiles$PrivilegeShellTile"
+            android:exported="true"
+            android:icon="@drawable/ic_status_shizuku"
+            android:label="Studio rish"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
 
         <!-- This (or rather, value 2.1 or higher) is needed to make the Samsung Galaxy S8 mark the

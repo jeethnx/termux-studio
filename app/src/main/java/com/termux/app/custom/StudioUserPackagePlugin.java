@@ -347,8 +347,14 @@ public final class StudioUserPackagePlugin {
             try (FileOutputStream fos = new FileOutputStream(cliScript, false)) {
                 fos.write(content.getBytes(StandardCharsets.UTF_8));
             }
-            cliScript.setExecutable(true, false);
-            cliScript.setReadable(true, false);
+            try {
+                android.system.Os.chmod(cliScript.getAbsolutePath(), 0700);
+            } catch (Throwable ignored) {
+                //noinspection ResultOfMethodCallIgnored
+                cliScript.setReadable(true, true);
+                //noinspection ResultOfMethodCallIgnored
+                cliScript.setExecutable(true, true);
+            }
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed writing studio-checklist CLI script: " + t.getMessage());
         }

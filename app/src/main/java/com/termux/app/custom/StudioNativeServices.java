@@ -14,6 +14,10 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -75,7 +79,132 @@ public final class StudioNativeServices {
         sExecutor = null;
     }
 
-    private static void ensureStartedBlocking(@NonNull Context context) {
+    /** Immutable snapshot of a single Termux Studio loopback bridge / service. */
+    public static final class BridgeStatus {
+        public final String name;
+        public final boolean running;
+        public final int port;
+        public final String detail;
+
+        public BridgeStatus(@NonNull String name, boolean running, int port, @NonNull String detail) {
+            this.name = name;
+            this.running = running;
+            this.port = port;
+            this.detail = detail;
+        }
+    }
+
+    /** Returns the set of TCP ports currently bound by internal Termux Studio bridges. */
+    @NonNull
+    public static Set<Integer> getInternalBridgePorts(@NonNull Context context) {
+        Set<Integer> ports = new HashSet<>();
+        synchronized (StudioNativeServices.class) {
+            if (sShizukuServer != null && sShizukuServer.getPort() > 0) ports.add(sShizukuServer.getPort());
+            if (sSafServer != null && sSafServer.getPort() > 0) ports.add(sSafServer.getPort());
+            if (sTermuxApiServer != null && sTermuxApiServer.getPort() > 0) ports.add(sTermuxApiServer.getPort());
+            if (sVaultBridgeServer != null && sVaultBridgeServer.getPort() > 0) ports.add(sVaultBridgeServer.getPort());
+        }
+        try {
+            StudioProtectiveProxyServer proxy = StudioProtectiveProxyServer.getInstance(context);
+            if (proxy.isRunning() && proxy.getBoundPort() > 0) ports.add(proxy.getBoundPort());
+        } catch (Throwable ignored) {}
+        return ports;
+    }
+
+    /** Returns a live health snapshot of all built-in bridges for {@code studio-doctor}. */
+    @NonNull
+    public static List<BridgeStatus> getBridgeHealthSnapshot(@NonNull Context context) {
+        List<BridgeStatus> out = new ArrayList<>();
+        boolean shizukuRunning;
+        int shizukuPort;
+        boolean apiRunning;
+        int apiPort;
+        boolean safRunning;
+        int safPort;
+        boolean vaultRunning;
+        int vaultPort;
+        synchronized (StudioNativeServices.class) {
+            shizukuRunning = sShizukuServer != null && sShizukuServer.isRunning();
+            shizukuPort = sShizukuServer != null ? sShizukuServer.getPort() : -1;
+            apiRunning = sTermuxApiServer != null && sTermuxApiServer.isRunning();
+            apiPort = sTermuxApiServer != null ? sTermuxApiServer.getPort() : -1;
+            safRunning = sSafServer != null && sSafServer.isRunning();
+            safPort = sSafServer != null ? sSafServer.getPort() : -1;
+            vaultRunning = sVaultBridgeServer != null && sVaultBridgeServer.isRunning();
+            vaultPort = sVaultBridgeServer != null ? sVaultBridgeServer.getPort() : -1;
+        }
+
+        boolean nativeRishPresent = hasNativeRishBinary(context);
+        boolean shizukuBackend = StudioPhantomKillerManager.isShizukuReady();
+        String adbTarget = WirelessAdbEngine.getConnectedTarget();
+        String rishDetail = (nativeRishPresent ? "librish.so ELF" : "shell fallback")
+            + " • " + (shizukuBackend ? "Shizuku ready"
+                : (adbTarget != null && !adbTarget.isEmpty() ? "ADB " + adbTarget : "no elevated backend"));
+        out.add(new BridgeStatus("Shizuku / rish Bridge", shizukuRunning, shizukuPort, rishDetail));
+        out.add(new BridgeStatus("Termux:API Bridge", apiRunning, apiPort,
+            apiRunning ? "43 built-in commands" : "stopped"));
+        out.add(new BridgeStatus("SAF Storage Bridge", safRunning, safPort,
+            safRunning ? "streaming virtual/USB/SD mounts" : "stopped"));
+        out.add(new BridgeStatus("Vault & Studio IPC", vaultRunning, vaultPort,
+            vaultRunning ? "vault, renew, doctor, tunnel, clip" : "stopped"));
+
+        try {
+            StudioProtectiveProxyServer proxy = StudioProtectiveProxyServer.getInstance(context);
+            boolean enabled = StudioPrefsManager.isProxyTunnelEnabled(context);
+            boolean running = proxy.isRunning();
+            String detail = enabled
+                ? (running ? (proxy.getBlockedCount() + " threats blocked") : "enabled (starting)")
+                : "disabled by user";
+            out.add(new BridgeStatus("Protective Proxy", running, proxy.getBoundPort(), detail));
+        } catch (Throwable ignored) {}
+
+        int activeTunnels = StudioTunnelManager.getInstance().getActiveCount();
+        out.add(new BridgeStatus("Local Port Tunnels", true, -1,
+            activeTunnels == 0 ? "idle (0 active)" : activeTunnels + " active forward(s)"));
+        return out;
+    }
+
+    public static boolean hasNativeRishBinary(@NonNull Context context) {
+        try {
+            String libDir = context.getApplicationInfo() != null ? context.getApplicationInfo().nativeLibraryDir : null;
+            if (libDir == null || libDir.isEmpty()) return false;
+            File rish = new File(libDir, "librish.so");
+            return rish.isFile() && rish.canExecute();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Watchdog recovery: cleanly restarts all loopback bridges, rewrites port/token files,
+     * and re-provisions PRoot bridge binaries.
+     */
+    @NonNull
+    public static String restartAllBridgesBlocking(@NonNull Context context) {
+        Context app = context.getApplicationContext();
+        synchronized (StudioNativeServices.class) {
+            if (sShizukuServer != null) sShizukuServer.stop();
+            if (sSafServer != null) sSafServer.stop();
+            if (sTermuxApiServer != null) sTermuxApiServer.stop();
+            if (sVaultBridgeServer != null) sVaultBridgeServer.stop();
+            sShizukuServer = null;
+            sSafServer = null;
+            sTermuxApiServer = null;
+            sVaultBridgeServer = null;
+        }
+        ensureStartedBlocking(app);
+        try {
+            StudioEnvironmentBridge.provisionPortableBridgeBinaries(app);
+        } catch (Throwable ignored) {}
+        int healthy = 0;
+        List<BridgeStatus> statuses = getBridgeHealthSnapshot(app);
+        for (BridgeStatus bs : statuses) {
+            if (bs.running) healthy++;
+        }
+        return "Restarted Termux Studio bridges (" + healthy + "/" + statuses.size() + " active).";
+    }
+
+    static void ensureStartedBlocking(@NonNull Context context) {
         int shizukuPort = -1;
         int safPort = -1;
         int apiPort = -1;
@@ -130,6 +259,11 @@ public final class StudioNativeServices {
         if (tmp.isDirectory()) {
             StudioBridgeSupport.writeFile(new File(tmp, StudioBridgeSupport.TOKEN_FILE_NAME),
                 StudioBridgeSupport.getToken().getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
+            String nativeLibDir = context.getApplicationInfo() != null ? context.getApplicationInfo().nativeLibraryDir : null;
+            if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
+                StudioBridgeSupport.writeFile(new File(tmp, ".studio_native_lib_dir"),
+                    nativeLibDir.getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
+            }
             if (shizukuPort > 0)
                 StudioBridgeSupport.writeFile(new File(tmp, ShizukuShellServer.PORT_FILE_NAME),
                     String.valueOf(shizukuPort).getBytes(StandardCharsets.UTF_8), MODE_BRIDGE_SHARED_TMP);
@@ -156,6 +290,9 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.bytemixer, new File(bin, "byte-mixer"));
             installWrapper(context, R.raw.usb_bridge, new File(bin, "usb-bridge"));
             installWrapper(context, R.raw.adb_bridge, new File(bin, "adb-bridge"));
+            installWrapper(context, R.raw.studio_doctor, new File(bin, "studio-doctor"));
+            installWrapper(context, R.raw.studio_tunnel, new File(bin, "studio-tunnel"));
+            installWrapper(context, R.raw.studio_clip, new File(bin, "studio-clip"));
             // Clean up previously provisioned NFC bridge scripts if present on upgrade
             //noinspection ResultOfMethodCallIgnored
             new File(bin, "nfc-bridge").delete();
@@ -240,16 +377,37 @@ public final class StudioNativeServices {
             {"termux-audio-info", "AudioInfo"},
             {"termux-wifi-connectioninfo", "WifiConnectionInfo"},
             {"termux-wifi-scaninfo", "WifiScanInfo"},
+            {"termux-wifi-enable", "WifiEnable"},
             {"termux-notification", "Notification"},
             {"termux-notification-list", "NotificationList"},
             {"termux-notification-remove", "NotificationRemove"},
+            {"termux-notification-channel", "NotificationChannel"},
             {"termux-location", "Location"},
             {"termux-sensor", "Sensor"},
             {"termux-camera-info", "CameraInfo"},
+            {"termux-camera-photo", "CameraPhoto"},
             {"termux-tts-engines", "TextToSpeech --es engine LIST_AVAILABLE"},
             {"termux-tts-speak", "TextToSpeech"},
             {"termux-telephony-deviceinfo", "TelephonyDeviceInfo"},
+            {"termux-telephony-cellinfo", "TelephonyCellInfo"},
+            {"termux-telephony-call", "TelephonyCall"},
             {"termux-contact-list", "ContactList"},
+            {"termux-sms-list", "SmsList"},
+            {"termux-call-log", "CallLog"},
+            {"termux-media-player", "MediaPlayer"},
+            {"termux-media-scan", "MediaScanner"},
+            {"termux-microphone-record", "MicRecorder"},
+            {"termux-download", "Download"},
+            {"termux-wallpaper", "Wallpaper"},
+            {"termux-share", "Share"},
+            {"termux-infrared-frequencies", "InfraredFrequencies"},
+            {"termux-infrared-transmit", "InfraredTransmit"},
+            {"termux-fingerprint", "Fingerprint"},
+            {"termux-dialog", "Dialog"},
+            {"termux-speech-to-text", "SpeechToText"},
+            {"termux-storage-get", "StorageGet"},
+            {"termux-keystore", "Keystore"},
+            {"termux-job-scheduler", "JobScheduler"},
             {"termux-usb", "Usb"}
         };
         for (String[] entry : shims) {

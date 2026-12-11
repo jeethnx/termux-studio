@@ -2,10 +2,13 @@ package com.termux.app.custom;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.DatePickerDialog;
 import android.app.DownloadManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.TimePickerDialog;
 import android.app.WallpaperManager;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
@@ -49,6 +52,7 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -64,6 +68,9 @@ import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.service.notification.StatusBarNotification;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.telephony.CellInfo;
 import android.telephony.CellInfoCdma;
@@ -72,17 +79,26 @@ import android.telephony.CellInfoLte;
 import android.telephony.CellInfoNr;
 import android.telephony.CellInfoWcdma;
 import android.telephony.TelephonyManager;
+import android.text.InputType;
 import android.util.Base64;
 import android.util.Size;
 import android.util.SizeF;
 import android.view.Gravity;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.NumberPicker;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
+import androidx.fragment.app.FragmentActivity;
+
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import com.termux.R;
 import com.termux.app.TermuxService;
@@ -183,6 +199,14 @@ public final class StudioTermuxApiServer {
         accept.start();
         Logger.logInfo(LOG_TAG, "Built-in Termux:API server listening on 127.0.0.1:" + server.getLocalPort());
         return server.getLocalPort();
+    }
+
+    public synchronized int getPort() {
+        return mServer != null && !mServer.isClosed() ? mServer.getLocalPort() : -1;
+    }
+
+    public synchronized boolean isRunning() {
+        return mServer != null && !mServer.isClosed();
     }
 
     public synchronized void stop() {
@@ -487,9 +511,9 @@ public final class StudioTermuxApiServer {
                 case "JobScheduler":
                     return handleJobScheduler(req);
                 case "SpeechToText":
-                    return ApiResponse.okJson(new JSONObject().put("error", "SpeechToText requires interactive voice activity"));
+                    return handleSpeechToText(req);
                 case "StorageGet":
-                    return ApiResponse.okJson(new JSONObject().put("error", "Use Settings -> Mount Android folder (SAF bridge) or termux-saf-*"));
+                    return handleStorageGet(req);
                 default:
                     return ApiResponse.err("Unsupported Termux:API method: " + req.method);
             }
@@ -576,7 +600,7 @@ public final class StudioTermuxApiServer {
                 ClipboardManager cm = (ClipboardManager) mContext.getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
                     if (set) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Termux", req.stdinText()));
+                        StudioClipboardManager.copyToClipboard(mContext, "Termux", req.stdinText(), false);
                     } else if (cm.hasPrimaryClip()) {
                         ClipData clip = cm.getPrimaryClip();
                         if (clip != null && clip.getItemCount() > 0) {
@@ -671,15 +695,17 @@ public final class StudioTermuxApiServer {
 
         String streamName = req.getString("stream");
         if (streamName == null) {
-            int[][] streams = {
-                {AudioManager.STREAM_VOICE_CALL, 0},
-                {AudioManager.STREAM_SYSTEM, 1},
-                {AudioManager.STREAM_RING, 2},
-                {AudioManager.STREAM_MUSIC, 3},
-                {AudioManager.STREAM_ALARM, 4},
-                {AudioManager.STREAM_NOTIFICATION, 5},
-                {AudioManager.STREAM_ACCESSIBILITY, 6}
-            };
+            List<int[]> streams = new ArrayList<>(java.util.Arrays.asList(
+                new int[]{AudioManager.STREAM_VOICE_CALL, 0},
+                new int[]{AudioManager.STREAM_SYSTEM, 1},
+                new int[]{AudioManager.STREAM_RING, 2},
+                new int[]{AudioManager.STREAM_MUSIC, 3},
+                new int[]{AudioManager.STREAM_ALARM, 4},
+                new int[]{AudioManager.STREAM_NOTIFICATION, 5}
+            ));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                streams.add(new int[]{AudioManager.STREAM_ACCESSIBILITY, 6});
+            }
             String[] names = {"call", "system", "ring", "music", "alarm", "notification", "accessibility"};
             JSONArray arr = new JSONArray();
             for (int[] s : streams) {
@@ -709,7 +735,10 @@ public final class StudioTermuxApiServer {
             case "music": return AudioManager.STREAM_MUSIC;
             case "alarm": return AudioManager.STREAM_ALARM;
             case "notification": return AudioManager.STREAM_NOTIFICATION;
-            case "accessibility": return AudioManager.STREAM_ACCESSIBILITY;
+            case "accessibility":
+                return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? AudioManager.STREAM_ACCESSIBILITY
+                    : Integer.MIN_VALUE;
             default: return Integer.MIN_VALUE;
         }
     }
@@ -1525,22 +1554,80 @@ public final class StudioTermuxApiServer {
         if (url == null && !req.positional.isEmpty()) url = req.positional.get(req.positional.size() - 1);
         if (url == null || url.isEmpty()) return ApiResponse.err("Missing download URL");
 
+        String path = req.getString("path");
+        // DownloadManager cannot write into private app storage (/data/data/com.termux or /data/user/0/...).
+        // Stream directly via HttpURLConnection when a private destination path is supplied.
+        if (path != null && !path.isEmpty() && (path.startsWith("/data/") || path.startsWith(TermuxConstants.TERMUX_FILES_DIR_PATH))) {
+            return downloadDirectlyToFile(url, new File(path));
+        }
+
         DownloadManager dm = (DownloadManager) mContext.getSystemService(Context.DOWNLOAD_SERVICE);
-        if (dm == null) return ApiResponse.err("DownloadManager unavailable");
-        DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
+        if (dm == null) {
+            if (path != null && !path.isEmpty()) return downloadDirectlyToFile(url, new File(path));
+            return ApiResponse.err("DownloadManager unavailable");
+        }
+        Uri parsed = Uri.parse(url);
+        DownloadManager.Request r = new DownloadManager.Request(parsed);
         String title = req.getString("title");
         if (title != null) r.setTitle(title);
         String desc = req.getString("description");
         if (desc != null) r.setDescription(desc);
         r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        String path = req.getString("path");
         if (path != null && !path.isEmpty()) {
-            r.setDestinationUri(Uri.fromFile(new File(path)));
+            File destFile = new File(path);
+            File parent = destFile.getParentFile();
+            if (parent != null && !parent.exists()) //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            r.setDestinationUri(Uri.fromFile(destFile));
         } else {
-            r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, Uri.parse(url).getLastPathSegment());
+            String fileName = parsed.getLastPathSegment();
+            if (fileName == null || fileName.trim().isEmpty() || "/".equals(fileName.trim())) {
+                fileName = "download_" + System.currentTimeMillis() + ".bin";
+            }
+            r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
         }
-        long id = dm.enqueue(r);
-        return ApiResponse.ok("Download enqueued (id=" + id + ")\n");
+        try {
+            long id = dm.enqueue(r);
+            return ApiResponse.ok("Download enqueued (id=" + id + ")\n");
+        } catch (SecurityException se) {
+            if (path != null && !path.isEmpty()) {
+                return downloadDirectlyToFile(url, new File(path));
+            }
+            return ApiResponse.err("Download failed: " + se.getMessage());
+        }
+    }
+
+    @NonNull
+    private ApiResponse downloadDirectlyToFile(@NonNull String urlStr, @NonNull File dest) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            File parent = dest.getParentFile();
+            if (parent != null && !parent.exists()) //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(60_000);
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return ApiResponse.err("HTTP " + code + " downloading " + urlStr);
+            }
+            long total = 0;
+            try (InputStream is = conn.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                    total += n;
+                }
+            }
+            return ApiResponse.ok("Downloaded " + total + " bytes -> " + dest.getAbsolutePath() + "\n");
+        } catch (Throwable t) {
+            return ApiResponse.err("Download error: " + t.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private ApiResponse handleWallpaper(@NonNull ApiRequest req) throws Exception {
@@ -1557,19 +1644,66 @@ public final class StudioTermuxApiServer {
 
     private ApiResponse handleShare(@NonNull ApiRequest req) {
         String file = req.getString("file");
-        String mime = req.getString("content-type", "text/plain");
+        if ((file == null || file.isEmpty()) && !req.positional.isEmpty()) {
+            File candidate = new File(req.positional.get(req.positional.size() - 1));
+            if (candidate.isFile()) file = candidate.getAbsolutePath();
+        }
+        String mime = req.getString("content-type", file != null ? guessMimeType(file) : "text/plain");
         String title = req.getString("title", "Share from Termux");
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType(mime);
         if (file != null && !file.isEmpty()) {
-            send.putExtra(Intent.EXTRA_STREAM, Uri.fromFile(new File(file)));
+            File target = new File(file);
+            if (!target.isFile()) return ApiResponse.err("File not found: " + file);
+            Uri contentUri = resolveShareableContentUri(target);
+            if (contentUri == null) return ApiResponse.err("Unable to create FileProvider URI for: " + file);
+            send.putExtra(Intent.EXTRA_STREAM, contentUri);
+            send.setClipData(ClipData.newRawUri(target.getName(), contentUri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } else {
             send.putExtra(Intent.EXTRA_TEXT, req.stdinText());
         }
         Intent chooser = Intent.createChooser(send, title);
-        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         mContext.startActivity(chooser);
         return ApiResponse.ok("");
+    }
+
+    @Nullable
+    private Uri resolveShareableContentUri(@NonNull File source) {
+        String authority = mContext.getPackageName() + ".fileprovider";
+        try {
+            return FileProvider.getUriForFile(mContext, authority, source);
+        } catch (IllegalArgumentException outsideConfiguredRoots) {
+            // Stage into app cacheDir/shared so FileProvider can grant read URI permissions on Samsung & Pixel.
+            try {
+                File sharedDir = new File(mContext.getCacheDir(), "shared");
+                if (!sharedDir.exists()) //noinspection ResultOfMethodCallIgnored
+                    sharedDir.mkdirs();
+                File staged = new File(sharedDir, source.getName());
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(source);
+                     FileOutputStream fos = new FileOutputStream(staged)) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = fis.read(buf)) != -1) fos.write(buf, 0, n);
+                }
+                return FileProvider.getUriForFile(mContext, authority, staged);
+            } catch (Throwable t) {
+                Logger.logWarn(LOG_TAG, "Failed staging file for share: " + t.getMessage());
+                return null;
+            }
+        }
+    }
+
+    @NonNull
+    private static String guessMimeType(@NonNull String path) {
+        int dot = path.lastIndexOf('.');
+        if (dot >= 0 && dot < path.length() - 1) {
+            String ext = path.substring(dot + 1).toLowerCase(Locale.ROOT);
+            String m = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (m != null) return m;
+        }
+        return "*/*";
     }
 
     private ApiResponse handleInfraredFrequencies() throws Exception {
@@ -1628,22 +1762,385 @@ public final class StudioTermuxApiServer {
     }
 
     private ApiResponse handleFingerprint() throws Exception {
+        int authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG
+            | BiometricManager.Authenticators.BIOMETRIC_WEAK;
         BiometricManager bm = BiometricManager.from(mContext);
-        int status = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG | BiometricManager.Authenticators.BIOMETRIC_WEAK);
+        int status = bm.canAuthenticate(authenticators);
+        if (status != BiometricManager.BIOMETRIC_SUCCESS) {
+            JSONObject j = new JSONObject();
+            JSONArray errs = new JSONArray();
+            errs.put(status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+                ? "ERROR_NO_BIOMETRICS_ENROLLED" : "ERROR_BIOMETRIC_UNAVAILABLE");
+            j.put("errors", errs);
+            j.put("failed_attempts", 0);
+            j.put("auth_result", "AUTH_RESULT_FAILURE");
+            return ApiResponse.okJson(j);
+        }
+
+        Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+        if (!(fg instanceof FragmentActivity) || fg.isFinishing() || fg.isDestroyed()) {
+            JSONObject j = new JSONObject();
+            j.put("errors", new JSONArray().put("ERROR_FOREGROUND_REQUIRED"));
+            j.put("failed_attempts", 0);
+            j.put("auth_result", "AUTH_RESULT_UNKNOWN_ERROR");
+            return ApiResponse.okJson(j);
+        }
+
+        final FragmentActivity act = (FragmentActivity) fg;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final JSONArray errors = new JSONArray();
+        final int[] failedAttempts = {0};
+        final AtomicReference<String> authResult = new AtomicReference<>("AUTH_RESULT_UNKNOWN_ERROR");
+
+        mMainHandler.post(() -> {
+            try {
+                if (act.isFinishing() || act.isDestroyed()) {
+                    authResult.set("AUTH_RESULT_UNKNOWN_ERROR");
+                    latch.countDown();
+                    return;
+                }
+                BiometricPrompt prompt = new BiometricPrompt(act, ContextCompat.getMainExecutor(act),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                            authResult.set("AUTH_RESULT_SUCCESS");
+                            latch.countDown();
+                        }
+
+                        @Override
+                        public void onAuthenticationFailed() {
+                            failedAttempts[0]++;
+                        }
+
+                        @Override
+                        public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                            errors.put("ERROR_" + errorCode + ": " + errString);
+                            authResult.set("AUTH_RESULT_FAILURE");
+                            latch.countDown();
+                        }
+                    });
+                BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Termux Biometric Verification")
+                    .setSubtitle("Verify your identity to continue")
+                    .setNegativeButtonText("Cancel")
+                    .setAllowedAuthenticators(authenticators)
+                    .build();
+                prompt.authenticate(info);
+            } catch (Throwable t) {
+                errors.put("ERROR_EXCEPTION: " + t.getMessage());
+                authResult.set("AUTH_RESULT_FAILURE");
+                latch.countDown();
+            }
+        });
+
+        boolean completed = latch.await(60, TimeUnit.SECONDS);
+        if (!completed) {
+            errors.put("ERROR_TIMEOUT");
+            authResult.set("AUTH_RESULT_FAILURE");
+        }
         JSONObject j = new JSONObject();
-        j.put("errors", new JSONArray());
-        j.put("failed_attempts", 0);
-        j.put("auth_result", status == BiometricManager.BIOMETRIC_SUCCESS ? "AUTH_AVAILABLE" : "AUTH_UNAVAILABLE");
-        j.put("biometric_status_code", status);
+        j.put("errors", errors);
+        j.put("failed_attempts", failedAttempts[0]);
+        j.put("auth_result", authResult.get());
         return ApiResponse.okJson(j);
     }
 
     private ApiResponse handleDialog(@NonNull ApiRequest req) throws Exception {
-        JSONObject j = new JSONObject();
-        j.put("code", -2);
-        j.put("text", "");
-        j.put("note", "Interactive terminal dialogs require foreground UI; use read/whiptail/dialog in terminal");
-        return ApiResponse.okJson(j);
+        Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+        if (fg == null || fg.isFinishing() || fg.isDestroyed()) {
+            JSONObject j = new JSONObject();
+            j.put("code", -2);
+            j.put("text", "");
+            j.put("error", "Termux Studio must be in the foreground to display native dialogs");
+            return ApiResponse.okJson(j);
+        }
+
+        final String widget = req.getString("input_method",
+            !req.positional.isEmpty() ? req.positional.get(0) : "text").toLowerCase(Locale.ROOT);
+        final String title = req.getString("input_title", req.getString("title", "Termux Dialog"));
+        final String hint = req.getString("input_hint", req.getString("hint", ""));
+        final boolean password = req.getBool("password", false);
+        final boolean multiline = req.getBool("multiple_lines", false);
+        final boolean numeric = req.getBool("numeric", false);
+        final String valuesCsv = req.getString("list_values", req.getString("values", ""));
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        final JSONObject result = new JSONObject();
+        result.put("code", -2);
+        result.put("text", "");
+
+        mMainHandler.post(() -> {
+            try {
+                if (fg.isFinishing() || fg.isDestroyed()) {
+                    latch.countDown();
+                    return;
+                }
+                final float density = fg.getResources().getDisplayMetrics().density;
+                final int pad = (int) (18 * density);
+
+                switch (widget) {
+                    case "confirm": {
+                        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(fg)
+                            .setTitle(title)
+                            .setMessage(hint.isEmpty() ? "Confirm action?" : hint)
+                            .setPositiveButton("Yes", (d, w) -> {
+                                try { result.put("code", -1); result.put("text", "yes"); } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setNegativeButton("No", (d, w) -> {
+                                try { result.put("code", -2); result.put("text", "no"); } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setOnCancelListener(d -> latch.countDown());
+                        StudioDialogHelper.showThemedDialog(fg, b);
+                        break;
+                    }
+                    case "radio":
+                    case "spinner":
+                    case "sheet": {
+                        final String[] items = splitCsv(valuesCsv);
+                        final int[] chosen = {0};
+                        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(fg)
+                            .setTitle(title)
+                            .setSingleChoiceItems(items, 0, (d, which) -> chosen[0] = which)
+                            .setPositiveButton("OK", (d, w) -> {
+                                try {
+                                    result.put("code", -1);
+                                    if (items.length > 0) {
+                                        result.put("index", chosen[0]);
+                                        result.put("text", items[chosen[0]]);
+                                    }
+                                } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setNegativeButton("Cancel", (d, w) -> latch.countDown())
+                            .setOnCancelListener(d -> latch.countDown());
+                        StudioDialogHelper.showThemedDialog(fg, b);
+                        break;
+                    }
+                    case "checkbox": {
+                        final String[] items = splitCsv(valuesCsv);
+                        final boolean[] checked = new boolean[items.length];
+                        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(fg)
+                            .setTitle(title)
+                            .setMultiChoiceItems(items, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                            .setPositiveButton("OK", (d, w) -> {
+                                try {
+                                    result.put("code", -1);
+                                    JSONArray vals = new JSONArray();
+                                    StringBuilder joined = new StringBuilder();
+                                    for (int i = 0; i < items.length; i++) {
+                                        if (checked[i]) {
+                                            vals.put(new JSONObject().put("index", i).put("text", items[i]));
+                                            if (joined.length() > 0) joined.append(", ");
+                                            joined.append(items[i]);
+                                        }
+                                    }
+                                    result.put("values", vals);
+                                    result.put("text", joined.toString());
+                                } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setNegativeButton("Cancel", (d, w) -> latch.countDown())
+                            .setOnCancelListener(d -> latch.countDown());
+                        StudioDialogHelper.showThemedDialog(fg, b);
+                        break;
+                    }
+                    case "counter": {
+                        int[] range = req.intArrays.get("input_range");
+                        int min = (range != null && range.length >= 1) ? range[0] : 0;
+                        int max = (range != null && range.length >= 2) ? range[1] : 100;
+                        int start = (range != null && range.length >= 3) ? range[2] : min;
+                        if (max < min) max = min;
+                        start = Math.max(min, Math.min(max, start));
+                        NumberPicker picker = new NumberPicker(fg);
+                        picker.setMinValue(min);
+                        picker.setMaxValue(max);
+                        picker.setValue(start);
+                        LinearLayout box = new LinearLayout(fg);
+                        box.setGravity(Gravity.CENTER);
+                        box.setPadding(pad, pad / 2, pad, pad / 2);
+                        box.addView(picker);
+                        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(fg)
+                            .setTitle(title)
+                            .setView(box)
+                            .setPositiveButton("OK", (d, w) -> {
+                                try { result.put("code", -1); result.put("text", String.valueOf(picker.getValue())); } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setNegativeButton("Cancel", (d, w) -> latch.countDown())
+                            .setOnCancelListener(d -> latch.countDown());
+                        StudioDialogHelper.showThemedDialog(fg, b);
+                        break;
+                    }
+                    case "date": {
+                        java.util.Calendar cal = java.util.Calendar.getInstance();
+                        DatePickerDialog dp = new DatePickerDialog(fg, (view, y, m, day) -> {
+                            try {
+                                result.put("code", -1);
+                                result.put("text", String.format(Locale.US, "%04d-%02d-%02d", y, m + 1, day));
+                            } catch (Throwable ignored) {}
+                            latch.countDown();
+                        }, cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH), cal.get(java.util.Calendar.DAY_OF_MONTH));
+                        dp.setOnCancelListener(d -> latch.countDown());
+                        dp.setTitle(title);
+                        dp.show();
+                        break;
+                    }
+                    case "time": {
+                        java.util.Calendar cal = java.util.Calendar.getInstance();
+                        TimePickerDialog tp = new TimePickerDialog(fg, (view, h, min) -> {
+                            try {
+                                result.put("code", -1);
+                                result.put("text", String.format(Locale.US, "%02d:%02d", h, min));
+                            } catch (Throwable ignored) {}
+                            latch.countDown();
+                        }, cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE), true);
+                        tp.setOnCancelListener(d -> latch.countDown());
+                        tp.setTitle(title);
+                        tp.show();
+                        break;
+                    }
+                    default: { // "text"
+                        EditText input = new EditText(fg);
+                        input.setHint(hint);
+                        int type = numeric
+                            ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED)
+                            : InputType.TYPE_CLASS_TEXT;
+                        if (password) {
+                            type |= numeric ? InputType.TYPE_NUMBER_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD;
+                        } else if (multiline) {
+                            type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+                            input.setMinLines(3);
+                        }
+                        input.setInputType(type);
+                        LinearLayout box = new LinearLayout(fg);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.setPadding(pad, pad / 2, pad, pad / 2);
+                        box.addView(input);
+                        MaterialAlertDialogBuilder b = StudioDialogHelper.newThemedBuilder(fg)
+                            .setTitle(title)
+                            .setView(box)
+                            .setPositiveButton("OK", (d, w) -> {
+                                try { result.put("code", -1); result.put("text", input.getText().toString()); } catch (Throwable ignored) {}
+                                latch.countDown();
+                            })
+                            .setNegativeButton("Cancel", (d, w) -> latch.countDown())
+                            .setOnCancelListener(d -> latch.countDown());
+                        StudioDialogHelper.showThemedDialog(fg, b);
+                        break;
+                    }
+                }
+            } catch (Throwable t) {
+                try { result.put("error", t.getMessage()); } catch (Throwable ignored) {}
+                latch.countDown();
+            }
+        });
+
+        latch.await(120, TimeUnit.SECONDS);
+        return ApiResponse.okJson(result);
+    }
+
+    @NonNull
+    private static String[] splitCsv(@NonNull String csv) {
+        if (csv.trim().isEmpty()) return new String[0];
+        String[] raw = csv.split(",");
+        String[] out = new String[raw.length];
+        for (int i = 0; i < raw.length; i++) out[i] = raw[i].trim();
+        return out;
+    }
+
+    private ApiResponse handleSpeechToText(@NonNull ApiRequest req) throws Exception {
+        if (ContextCompat.checkSelfPermission(mContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return ApiResponse.err("RECORD_AUDIO permission not granted");
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(mContext)) {
+            return ApiResponse.err("No Android speech recognition service available on this device");
+        }
+
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> transcript = new AtomicReference<>("");
+        final AtomicReference<String> errorRef = new AtomicReference<>();
+        final SpeechRecognizer[] holder = new SpeechRecognizer[1];
+
+        mMainHandler.post(() -> {
+            try {
+                SpeechRecognizer sr = SpeechRecognizer.createSpeechRecognizer(mContext);
+                holder[0] = sr;
+                sr.setRecognitionListener(new RecognitionListener() {
+                    @Override public void onReadyForSpeech(Bundle params) {}
+                    @Override public void onBeginningOfSpeech() {}
+                    @Override public void onRmsChanged(float rmsdB) {}
+                    @Override public void onBufferReceived(byte[] buffer) {}
+                    @Override public void onEndOfSpeech() {}
+                    @Override public void onPartialResults(Bundle partialResults) {}
+                    @Override public void onEvent(int eventType, Bundle params) {}
+                    @Override public void onError(int error) {
+                        errorRef.set("Speech recognition error code " + error);
+                        latch.countDown();
+                    }
+                    @Override public void onResults(Bundle results) {
+                        ArrayList<String> matches = results != null
+                            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                        if (matches != null && !matches.isEmpty()) {
+                            transcript.set(matches.get(0));
+                        }
+                        latch.countDown();
+                    }
+                });
+                Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                String lang = req.getString("language");
+                if (lang != null && !lang.isEmpty()) i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+                sr.startListening(i);
+            } catch (Throwable t) {
+                errorRef.set(t.getMessage());
+                latch.countDown();
+            }
+        });
+
+        boolean ok = latch.await(20, TimeUnit.SECONDS);
+        mMainHandler.post(() -> {
+            if (holder[0] != null) {
+                try { holder[0].cancel(); } catch (Throwable ignored) {}
+                try { holder[0].destroy(); } catch (Throwable ignored) {}
+            }
+        });
+
+        if (!ok) return ApiResponse.err("Speech recognition timed out");
+        if (errorRef.get() != null) return ApiResponse.err(errorRef.get());
+        String text = transcript.get();
+        return ApiResponse.ok(text.isEmpty() ? "" : (text + "\n"));
+    }
+
+    private ApiResponse handleStorageGet(@NonNull ApiRequest req) throws Exception {
+        String outPath = req.getString("file");
+        if ((outPath == null || outPath.isEmpty()) && !req.positional.isEmpty()) {
+            outPath = req.positional.get(req.positional.size() - 1);
+        }
+        if (outPath == null || outPath.isEmpty()) {
+            return ApiResponse.err("Usage: termux-storage-get <output-file>");
+        }
+        Uri picked = StudioSafPickerActivity.pickDocumentBlocking(mContext, 120);
+        if (picked == null) {
+            return ApiResponse.err("Document selection cancelled or timed out");
+        }
+        File outFile = new File(outPath);
+        File parent = outFile.getParentFile();
+        if (parent != null && !parent.exists()) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        long copied = 0;
+        try (InputStream is = mContext.getContentResolver().openInputStream(picked);
+             FileOutputStream fos = new FileOutputStream(outFile)) {
+            if (is == null) return ApiResponse.err("Unable to open selected document");
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                fos.write(buf, 0, n);
+                copied += n;
+            }
+        }
+        return ApiResponse.ok("Saved " + copied + " bytes to " + outFile.getAbsolutePath() + "\n");
     }
 
     private ApiResponse handleSaf(@NonNull ApiRequest req) throws Exception {

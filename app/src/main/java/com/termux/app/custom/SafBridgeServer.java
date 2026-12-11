@@ -14,6 +14,10 @@ import androidx.annotation.Nullable;
 import com.termux.shared.logger.Logger;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -24,13 +28,18 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Loopback bridge exposing Storage Access Framework tree URIs (mounted from Settings) to the terminal.
  * The {@code saf-bridge} CLI talks to it. Paths are always {@code alias[/relative/path]}.
  * <pre>
  *   client: AUTH &lt;token&gt;
- *   client: MOUNTS | LS [b64 path] | TREE &lt;b64 path&gt; | READ &lt;b64 path&gt; | WRITE &lt;b64 path&gt; &lt;length&gt; + bytes
+ *   client: MOUNTS | LS [b64 path] | TREE &lt;b64 path&gt; | STAT &lt;b64 path&gt; | READ &lt;b64 path&gt;
+ *           | WRITE &lt;b64 path&gt; &lt;length&gt; + bytes | MKDIR &lt;b64 path&gt; | RM &lt;b64 path&gt; | MV &lt;b64 src&gt; &lt;b64 newName&gt;
  *   server: OK | OK &lt;length&gt; (READ) | ERR &lt;message&gt;, then the payload
  * </pre>
  * Listing lines are {@code <d|f>TAB<size>TAB<mtime seconds>TAB<name or relative path>}.
@@ -42,6 +51,7 @@ public final class SafBridgeServer {
     static final String PORT_FILE_NAME = ".saf_port";
     private static final int MAX_TREE_ENTRIES = 50_000;
     private static final int MAX_TREE_DEPTH = 40;
+    private static final int MAX_IN_MEMORY_SPOOL_BYTES = 4 * 1024 * 1024;
 
     private static final String[] DOC_PROJECTION = {
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -53,6 +63,7 @@ public final class SafBridgeServer {
 
     private final Context mContext;
     @Nullable private ServerSocket mServer;
+    @Nullable private ExecutorService mWorkers;
 
     public SafBridgeServer(@NonNull Context context) {
         mContext = context.getApplicationContext();
@@ -61,16 +72,23 @@ public final class SafBridgeServer {
     public synchronized int start() throws IOException {
         if (mServer != null && !mServer.isClosed()) return mServer.getLocalPort();
 
-        final ServerSocket server = new ServerSocket(0, 8, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        final ServerSocket server = new ServerSocket(0, 16, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         mServer = server;
+        final ExecutorService pool = new ThreadPoolExecutor(
+            0, 16, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            r -> {
+                Thread t = new Thread(r, "SafBridgeServer-conn");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.CallerRunsPolicy());
+        mWorkers = pool;
 
         Thread acceptThread = new Thread(() -> {
             while (!server.isClosed()) {
                 try {
                     final Socket socket = server.accept();
-                    Thread worker = new Thread(() -> handle(socket), "SafBridgeServer-conn");
-                    worker.setDaemon(true);
-                    worker.start();
+                    pool.execute(() -> handle(socket));
                 } catch (IOException e) {
                     if (!server.isClosed()) Logger.logWarn(LOG_TAG, "accept failed: " + e.getMessage());
                 }
@@ -85,12 +103,21 @@ public final class SafBridgeServer {
         return mServer != null && !mServer.isClosed() ? mServer.getLocalPort() : -1;
     }
 
+    public synchronized boolean isRunning() {
+        return mServer != null && !mServer.isClosed();
+    }
+
     public synchronized void stop() {
-        if (mServer == null) return;
-        try {
-            mServer.close();
-        } catch (IOException ignored) {}
-        mServer = null;
+        if (mServer != null) {
+            try {
+                mServer.close();
+            } catch (IOException ignored) {}
+            mServer = null;
+        }
+        if (mWorkers != null) {
+            mWorkers.shutdownNow();
+            mWorkers = null;
+        }
     }
 
 
@@ -141,6 +168,22 @@ public final class SafBridgeServer {
                     case "WRITE":
                         if (parts.length < 3) throw new BridgeException("missing arguments");
                         cmdWrite(in, out, StudioBridgeSupport.decodeBase64(parts[1]), parts[2]);
+                        break;
+                    case "MKDIR":
+                        if (parts.length < 2) throw new BridgeException("missing path");
+                        cmdMkdir(out, StudioBridgeSupport.decodeBase64(parts[1]));
+                        break;
+                    case "RM":
+                        if (parts.length < 2) throw new BridgeException("missing path");
+                        cmdRm(out, StudioBridgeSupport.decodeBase64(parts[1]));
+                        break;
+                    case "MV":
+                        if (parts.length < 3) throw new BridgeException("missing arguments");
+                        cmdRename(out, StudioBridgeSupport.decodeBase64(parts[1]), StudioBridgeSupport.decodeBase64(parts[2]));
+                        break;
+                    case "STAT":
+                        if (parts.length < 2) throw new BridgeException("missing path");
+                        cmdStat(out, StudioBridgeSupport.decodeBase64(parts[1]));
                         break;
                     default:
                         throw new BridgeException("unknown request");
@@ -219,26 +262,112 @@ public final class SafBridgeServer {
         try (InputStream source = cr.openInputStream(docUri)) {
             if (source == null) throw new BridgeException("cannot open " + path);
 
-            // The size reported by some providers is unreliable: spool to a counted buffer chunk by chunk.
-            long length = target.doc.size;
-            if (length < 0) throw new BridgeException("provider did not report a file size");
-            StudioBridgeSupport.writeLine(out, "OK " + length);
-
+            // Providers (cloud, virtual, USB OTG, Samsung My Files) frequently omit or misreport
+            // COLUMN_SIZE (0 or -1). Always spool when size <= 0, and spool up to 4 MiB in memory
+            // or a temporary cache file so the exact byte count is guaranteed with zero truncation.
             byte[] buf = new byte[16 * 1024];
-            long remaining = length;
-            while (remaining > 0) {
-                int n = source.read(buf, 0, (int) Math.min(buf.length, remaining));
-                if (n == -1) break;
-                out.write(buf, 0, n);
-                remaining -= n;
-            }
-            // Pad if the provider delivered fewer bytes than advertised, so the client framing stays intact.
-            while (remaining > 0) {
-                int n = (int) Math.min(buf.length, remaining);
-                out.write(new byte[n], 0, n);
-                remaining -= n;
+            ByteArrayOutputStream mem = new ByteArrayOutputStream();
+            File spoolFile = null;
+            OutputStream spoolOut = null;
+            long total = 0;
+            try {
+                int n;
+                while ((n = source.read(buf)) != -1) {
+                    if (spoolOut != null) {
+                        spoolOut.write(buf, 0, n);
+                    } else if (total + n <= MAX_IN_MEMORY_SPOOL_BYTES) {
+                        mem.write(buf, 0, n);
+                    } else {
+                        spoolFile = File.createTempFile("saf_read_", ".tmp", mContext.getCacheDir());
+                        spoolOut = new BufferedOutputStream(new FileOutputStream(spoolFile), 32 * 1024);
+                        mem.writeTo(spoolOut);
+                        mem.reset();
+                        spoolOut.write(buf, 0, n);
+                    }
+                    total += n;
+                }
+                if (spoolOut != null) {
+                    spoolOut.flush();
+                    spoolOut.close();
+                    spoolOut = null;
+                }
+
+                StudioBridgeSupport.writeLine(out, "OK " + total);
+                if (spoolFile != null) {
+                    try (InputStream fin = new FileInputStream(spoolFile)) {
+                        while ((n = fin.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                } else if (total > 0) {
+                    mem.writeTo(out);
+                }
+            } finally {
+                if (spoolOut != null) {
+                    try { spoolOut.close(); } catch (IOException ignored) {}
+                }
+                if (spoolFile != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    spoolFile.delete();
+                }
             }
         }
+    }
+
+    private void cmdMkdir(@NonNull OutputStream out, @NonNull String path) throws Exception {
+        Target target = resolve(path, true);
+        if (target.segments.length == 0) throw new BridgeException("cannot create mount root");
+        if (target.doc != null) {
+            if (target.doc.isDirectory()) {
+                StudioBridgeSupport.writeLine(out, "OK");
+                return;
+            }
+            throw new BridgeException("file already exists: " + path);
+        }
+        String dirName = target.segments[target.segments.length - 1];
+        Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(target.tree, target.parentId);
+        Uri created = DocumentsContract.createDocument(
+            mContext.getContentResolver(), parentUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName);
+        if (created == null) throw new BridgeException("provider refused to create directory " + dirName);
+        StudioBridgeSupport.writeLine(out, "OK");
+    }
+
+    private void cmdRm(@NonNull OutputStream out, @NonNull String path) throws Exception {
+        Target target = resolve(path, false);
+        if (target.segments.length == 0 || target.doc == null) {
+            throw new BridgeException("cannot delete mount root or missing path");
+        }
+        Uri docUri = DocumentsContract.buildDocumentUriUsingTree(target.tree, target.doc.id);
+        boolean deleted = DocumentsContract.deleteDocument(mContext.getContentResolver(), docUri);
+        if (!deleted) throw new BridgeException("provider refused to delete " + path);
+        StudioBridgeSupport.writeLine(out, "OK");
+    }
+
+    private void cmdRename(@NonNull OutputStream out, @NonNull String path, @NonNull String newName) throws Exception {
+        String cleanName = newName.trim();
+        if (cleanName.isEmpty() || cleanName.contains("/") || cleanName.equals(".") || cleanName.equals("..")) {
+            throw new BridgeException("invalid new name: " + newName);
+        }
+        Target target = resolve(path, false);
+        if (target.segments.length == 0 || target.doc == null) {
+            throw new BridgeException("cannot rename mount root or missing path");
+        }
+        Uri docUri = DocumentsContract.buildDocumentUriUsingTree(target.tree, target.doc.id);
+        Uri renamed = DocumentsContract.renameDocument(mContext.getContentResolver(), docUri, cleanName);
+        if (renamed == null) throw new BridgeException("provider refused to rename " + path);
+        StudioBridgeSupport.writeLine(out, "OK");
+    }
+
+    private void cmdStat(@NonNull OutputStream out, @NonNull String path) throws Exception {
+        Target target = resolve(path, false);
+        if (target.doc == null) throw new BridgeException("not found: " + path);
+        StudioBridgeSupport.writeLine(out, "OK");
+        StudioBridgeSupport.writeLine(out,
+            (target.doc.isDirectory() ? "d" : "f") + "\t"
+                + Math.max(target.doc.size, 0L) + "\t"
+                + (target.doc.modified > 0 ? target.doc.modified / 1000 : 0) + "\t"
+                + (target.doc.mime != null ? target.doc.mime : "application/octet-stream") + "\t"
+                + target.doc.name);
     }
 
     private void cmdWrite(@NonNull InputStream in, @NonNull OutputStream out, @NonNull String path, @NonNull String lengthText) throws Exception {

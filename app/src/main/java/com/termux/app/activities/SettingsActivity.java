@@ -36,7 +36,6 @@ import com.termux.app.TermuxActivity;
 import com.termux.app.TermuxService;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.app.custom.CharcoalPreferences;
-import com.termux.app.custom.SecretVaultDialog;
 import com.termux.app.custom.StudioPermissionWizard;
 import com.termux.app.custom.StudioSystemBridge;
 import com.termux.app.custom.WirelessAdbEngine;
@@ -521,6 +520,39 @@ public class SettingsActivity extends AppCompatActivity {
                             activity,
                             () -> updateOneTapAdminSummary(oneTapAdminPref, activity)
                         );
+                    }
+                    return true;
+                });
+            }
+
+            Preference doctorPref = findPreference("studio_diagnostics_doctor");
+            if (doctorPref != null) {
+                doctorPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                        com.termux.app.custom.StudioDiagnosticsDoctor.showDiagnosticsDialog(activity);
+                    }
+                    return true;
+                });
+            }
+
+            Preference tunnelsPref = findPreference("studio_port_tunnels");
+            if (tunnelsPref != null) {
+                tunnelsPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                        com.termux.app.custom.StudioTunnelManager.showTunnelManagerDialog(activity);
+                    }
+                    return true;
+                });
+            }
+
+            Preference clipHistPref = findPreference("studio_clipboard_history");
+            if (clipHistPref != null) {
+                clipHistPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                        com.termux.app.custom.StudioClipboardManager.showClipboardHistoryDialog(activity, null);
                     }
                     return true;
                 });

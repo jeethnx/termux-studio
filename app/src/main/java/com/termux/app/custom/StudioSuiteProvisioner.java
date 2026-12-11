@@ -86,16 +86,26 @@ public final class StudioSuiteProvisioner {
         byte[] desired = content.replace("\r\n", "\n").replace("\r", "\n").getBytes(StandardCharsets.UTF_8);
         if (scriptFile.isFile() && scriptFile.length() == desired.length && sameContent(scriptFile, desired)) {
             if (!scriptFile.canExecute()) {
-                scriptFile.setExecutable(true, false);
+                try { android.system.Os.chmod(scriptFile.getAbsolutePath(), 0700); } catch (Throwable ignored) {
+                    //noinspection ResultOfMethodCallIgnored
+                    scriptFile.setExecutable(true, true);
+                }
             }
             return;
         }
         try (OutputStream out = new FileOutputStream(scriptFile, false)) {
             out.write(desired);
         }
-        scriptFile.setExecutable(true, false);
-        scriptFile.setReadable(true, false);
-        scriptFile.setWritable(true, false);
+        try {
+            android.system.Os.chmod(scriptFile.getAbsolutePath(), 0700);
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            scriptFile.setReadable(true, true);
+            //noinspection ResultOfMethodCallIgnored
+            scriptFile.setWritable(true, true);
+            //noinspection ResultOfMethodCallIgnored
+            scriptFile.setExecutable(true, true);
+        }
     }
 
     private static boolean sameContent(File file, byte[] expected) {

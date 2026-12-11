@@ -305,6 +305,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mNativeUpgradeController = new NativeUpgradeController(this);
         mNativeUpgradeController.onCreate();
         mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
+        com.termux.app.custom.StudioDynamicShortcuts.syncDynamicShortcuts(this);
+        com.termux.app.custom.StudioClipboardManager.getInstance(this).startMonitoring();
 
         // Global boot loading overlay: show loading screen on cold boot, then drop into shell prompt once ready.
         if (!mIsActivityRecreated) {
@@ -506,6 +508,44 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         super.onNewIntent(intent);
         setIntent(intent);
         checkTestDistroIntent(intent);
+        handleStudioQuickActionIntent(intent);
+    }
+
+    private void handleStudioQuickActionIntent(@Nullable Intent intent) {
+        if (intent == null || isFinishing() || isDestroyed()) return;
+        String action = intent.getStringExtra(com.termux.app.custom.StudioQuickSettingsTiles.EXTRA_STUDIO_QUICK_ACTION);
+        if (action == null || action.isEmpty()) return;
+        intent.removeExtra(com.termux.app.custom.StudioQuickSettingsTiles.EXTRA_STUDIO_QUICK_ACTION);
+        com.termux.app.custom.StudioDynamicShortcuts.reportQuickActionUsed(this, action);
+
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            switch (action) {
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_LAUNCH_X11:
+                    com.termux.app.custom.NativeX11Launcher.launchXfceDesktop(this);
+                    break;
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_PRIVILEGE:
+                    com.termux.app.custom.StudioNativeAuthority.showAuthorityDashboardDialog(this);
+                    break;
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_DOCTOR:
+                    com.termux.app.custom.StudioDiagnosticsDoctor.showDiagnosticsDialog(this);
+                    break;
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_TUNNELS:
+                    com.termux.app.custom.StudioTunnelManager.showTunnelManagerDialog(this);
+                    break;
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_CLIPBOARD:
+                    com.termux.app.custom.StudioClipboardManager.showClipboardHistoryDialog(this, text -> {
+                        TerminalSession current = getCurrentSession();
+                        if (current != null) current.write(text);
+                    });
+                    break;
+                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_VAULT:
+                    com.termux.app.custom.StudioVaultActivity.launch(this);
+                    break;
+                default:
+                    break;
+            }
+        });
     }
 
     @Override
@@ -594,6 +634,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             StudioPrefsManager.sPendingNativeX11Launch = false;
             com.termux.app.custom.NativeX11Launcher.launchXfceDesktop(this);
         }
+        handleStudioQuickActionIntent(getIntent());
         if (mTermuxService != null)
             launchPendingDistroSession();
 
@@ -1106,6 +1147,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             getDrawer().closeDrawers();
         } else {
             finishActivityIfNotFinishing();
+            super.onBackPressed();
         }
     }
 

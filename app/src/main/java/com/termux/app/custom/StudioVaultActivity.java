@@ -193,16 +193,14 @@ public class StudioVaultActivity extends AppCompatActivity {
     }
 
     private void copySecretWithAutoClear(@NonNull String label, @NonNull String secret) {
-        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm == null) return;
-        cm.setPrimaryClip(ClipData.newPlainText(label, secret));
+        StudioClipboardManager.copyToClipboard(this, label, secret, true);
         mLastCopiedSecret = secret;
         if (mPendingClipboardClear != null) {
             mMainHandler.removeCallbacks(mPendingClipboardClear);
         }
         mPendingClipboardClear = () -> clearClipboardIfMatches(secret);
         mMainHandler.postDelayed(mPendingClipboardClear, CLIPBOARD_AUTO_CLEAR_MS);
-        Toast.makeText(this, "Copied '" + label + "' (auto-clears in 45s)", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Copied '" + label + "' (Secret-Safe, auto-clears in 45s)", Toast.LENGTH_SHORT).show();
     }
 
     private void clearClipboardIfMatches(@Nullable String expectedSecret) {

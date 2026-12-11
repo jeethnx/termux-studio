@@ -43,8 +43,8 @@ android {
         applicationId "com.termux"
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
-        versionCode 122
-        versionName "0.119.3-Studio"
+        versionCode 123
+        versionName "0.119.4-Studio"
 
         if (appVersionName) versionName = appVersionName
         validateVersionName(versionName)
@@ -75,7 +75,7 @@ android {
                 enable ((gradle.startParameter.taskNames.any { it.contains("Debug") } && splitAPKsForDebugBuilds == "1") ||
                     (gradle.startParameter.taskNames.any { it.contains("Release") } && splitAPKsForReleaseBuilds == "1"))
                 reset ()
-                include 'x86', 'x86_64', 'armeabi-v7a', 'arm64-v8a'
+                include 'x86_64', 'armeabi-v7a', 'arm64-v8a'
                 universalApk true
             }
         }
@@ -132,13 +132,40 @@ android {
         }
     }
 
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging true
+    sourceSets {
+        debug {
+            jniLibs.srcDir "$buildDir/generated/rishJniLibs/debug"
+        }
+        release {
+            jniLibs.srcDir "$buildDir/generated/rishJniLibs/release"
         }
     }
 
     applicationVariants.all { variant ->
+        def capName = variant.name.capitalize()
+        def stageRishTask = tasks.register("stageNativeRish${capName}") {
+            dependsOn "externalNativeBuild${capName}"
+            def outDir = file("$buildDir/generated/rishJniLibs/${variant.name}")
+            outputs.dir(outDir)
+            doLast {
+                def cxxVariantDir = file("$buildDir/intermediates/cxx/${capName}")
+                if (cxxVariantDir.isDirectory()) {
+                    fileTree(dir: cxxVariantDir, include: "**/lib/*/librish.so").each { File f ->
+                        def abi = f.parentFile.name
+                        def destDir = new File(outDir, abi)
+                        destDir.mkdirs()
+                        copy {
+                            from f
+                            into destDir
+                        }
+                    }
+                }
+            }
+        }
+        tasks.matching { it.name == "merge${capName}JniLibFolders" }.configureEach {
+            dependsOn stageRishTask
+        }
+
         variant.outputs.all { output ->
             if (variant.buildType.name == "debug") {
                 def abi = output.getFilter(com.android.build.OutputFile.ABI)

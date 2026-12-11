@@ -53,7 +53,16 @@ public final class StudioFontHelper {
             Typeface current = textView.getTypeface();
             int style = current != null ? current.getStyle() : Typeface.NORMAL;
             boolean isBoldFont = StudioPrefsManager.FONT_GEOMETRIC.equals(StudioPrefsManager.getUiFont(view.getContext()));
-            int targetStyle = isBoldFont ? (style | Typeface.BOLD) : style;
+            int targetStyle;
+            if (isBoldFont) {
+                targetStyle = (style == Typeface.ITALIC || style == Typeface.BOLD_ITALIC)
+                    ? Typeface.BOLD_ITALIC
+                    : Typeface.BOLD;
+            } else if (style == Typeface.BOLD || style == Typeface.ITALIC || style == Typeface.BOLD_ITALIC) {
+                targetStyle = style;
+            } else {
+                targetStyle = Typeface.NORMAL;
+            }
             Typeface target = Typeface.create(base, targetStyle);
             if (current != target) textView.setTypeface(target);
             if (isBoldFont) {

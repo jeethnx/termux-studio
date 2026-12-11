@@ -206,8 +206,10 @@ public final class NativeEventHookManager {
             List<String> command = new ArrayList<>();
             command.add(SH_PATH);
             command.add("-c");
-            // Hard 15 second limit enforced by coreutils timeout; SIGKILL 2s after the SIGTERM.
-            command.add("exec timeout -k 2 " + TIMEOUT_SECONDS + " " + SH_PATH + " \"$0\" \"$@\"");
+            // Use coreutils timeout when installed; fall back to direct execution guarded by the Java watchdog.
+            command.add("if command -v timeout >/dev/null 2>&1; then "
+                + "exec timeout -k 2 " + TIMEOUT_SECONDS + " " + SH_PATH + " \"$0\" \"$@\"; "
+                + "else exec " + SH_PATH + " \"$0\" \"$@\"; fi");
             command.add(script.getAbsolutePath());
             command.add(state);
 
@@ -218,7 +220,8 @@ public final class NativeEventHookManager {
             env.clear();
             env.put("HOME", TermuxConstants.TERMUX_HOME_DIR_PATH);
             env.put("PREFIX", TermuxConstants.TERMUX_PREFIX_DIR_PATH);
-            env.put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH);
+            env.put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":/system/bin:/system/xbin");
+            env.put("LD_LIBRARY_PATH", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib");
             env.put("TMPDIR", TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH);
             env.put("LANG", "en_US.UTF-8");
             env.put("HOOK_NAME", script.getName());
@@ -228,11 +231,15 @@ public final class NativeEventHookManager {
             process = builder.start();
             final Process started = process;
 
-            // Java-side watchdog in case `timeout` is missing or ignored.
+            // Java-side hard watchdog in case `timeout` is missing or ignored.
             Thread watchdog = new Thread(() -> {
                 try {
                     Thread.sleep(WATCHDOG_MS);
-                    started.destroy();
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        started.destroyForcibly();
+                    } else {
+                        started.destroy();
+                    }
                 } catch (InterruptedException ignored) {}
             }, "NativeEventHookManager-watchdog");
             watchdog.setDaemon(true);

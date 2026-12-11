@@ -141,6 +141,9 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.bytemixer, new File(binDir, "byte-mixer"));
             writePortableFromRaw(context, R.raw.usb_bridge, new File(binDir, "usb-bridge"));
             writePortableFromRaw(context, R.raw.adb_bridge, new File(binDir, "adb-bridge"));
+            writePortableFromRaw(context, R.raw.studio_doctor, new File(binDir, "studio-doctor"));
+            writePortableFromRaw(context, R.raw.studio_tunnel, new File(binDir, "studio-tunnel"));
+            writePortableFromRaw(context, R.raw.studio_clip, new File(binDir, "studio-clip"));
             //noinspection ResultOfMethodCallIgnored
             new File(binDir, "nfc-bridge").delete();
             //noinspection ResultOfMethodCallIgnored
@@ -165,14 +168,37 @@ public final class StudioEnvironmentBridge {
                 {"termux-audio-info", "AudioInfo"},
                 {"termux-wifi-connectioninfo", "WifiConnectionInfo"},
                 {"termux-wifi-scaninfo", "WifiScanInfo"},
+                {"termux-wifi-enable", "WifiEnable"},
                 {"termux-notification", "Notification"},
                 {"termux-notification-list", "NotificationList"},
                 {"termux-notification-remove", "NotificationRemove"},
+                {"termux-notification-channel", "NotificationChannel"},
                 {"termux-location", "Location"},
                 {"termux-sensor", "Sensor"},
                 {"termux-camera-info", "CameraInfo"},
+                {"termux-camera-photo", "CameraPhoto"},
+                {"termux-tts-engines", "TextToSpeech --es engine LIST_AVAILABLE"},
                 {"termux-tts-speak", "TextToSpeech"},
                 {"termux-telephony-deviceinfo", "TelephonyDeviceInfo"},
+                {"termux-telephony-cellinfo", "TelephonyCellInfo"},
+                {"termux-telephony-call", "TelephonyCall"},
+                {"termux-contact-list", "ContactList"},
+                {"termux-sms-list", "SmsList"},
+                {"termux-call-log", "CallLog"},
+                {"termux-media-player", "MediaPlayer"},
+                {"termux-media-scan", "MediaScanner"},
+                {"termux-microphone-record", "MicRecorder"},
+                {"termux-download", "Download"},
+                {"termux-wallpaper", "Wallpaper"},
+                {"termux-share", "Share"},
+                {"termux-infrared-frequencies", "InfraredFrequencies"},
+                {"termux-infrared-transmit", "InfraredTransmit"},
+                {"termux-fingerprint", "Fingerprint"},
+                {"termux-dialog", "Dialog"},
+                {"termux-speech-to-text", "SpeechToText"},
+                {"termux-storage-get", "StorageGet"},
+                {"termux-keystore", "Keystore"},
+                {"termux-job-scheduler", "JobScheduler"},
                 {"termux-usb", "Usb"}
             };
             for (String[] entry : shims) {
@@ -470,6 +496,14 @@ public final class StudioEnvironmentBridge {
     @NonNull
     private static String buildPortableRishEntrypoint() {
         return "#!/bin/sh\n"
+            + "for _td in \"$STUDIO_BRIDGE_TMP\" /tmp \"" + TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "\"; do\n"
+            + "  if [ -n \"$_td\" ] && [ -r \"$_td/.studio_native_lib_dir\" ]; then\n"
+            + "    _NLIB=$(cat \"$_td/.studio_native_lib_dir\" 2>/dev/null)\n"
+            + "    if [ -n \"$_NLIB\" ] && [ -x \"$_NLIB/librish.so\" ]; then\n"
+            + "      STUDIO_BRIDGE_TMP=\"$_td\" exec \"$_NLIB/librish.so\" \"$@\"\n"
+            + "    fi\n"
+            + "  fi\n"
+            + "done\n"
             + "if command -v bash >/dev/null 2>&1 && [ -r /opt/termux-studio/bin/.rish.bash ]; then\n"
             + "  exec bash /opt/termux-studio/bin/.rish.bash \"$@\"\n"
             + "fi\n"

@@ -100,11 +100,14 @@ public class SystemEventReceiver extends BroadcastReceiver {
         intentFilter.addAction(Intent.ACTION_PACKAGE_REMOVED);
         intentFilter.addAction(Intent.ACTION_PACKAGE_REPLACED);
         intentFilter.addDataScheme("package");
-        context.registerReceiver(getInstance(), intentFilter);
+        androidx.core.content.ContextCompat.registerReceiver(
+            context, getInstance(), intentFilter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED);
     }
 
     public synchronized static void unregisterPackageUpdateEvents(@NonNull Context context) {
-        context.unregisterReceiver(getInstance());
+        try {
+            context.unregisterReceiver(getInstance());
+        } catch (IllegalArgumentException ignored) {}
     }
 
 }

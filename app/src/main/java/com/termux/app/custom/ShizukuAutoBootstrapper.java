@@ -159,24 +159,29 @@ public final class ShizukuAutoBootstrapper {
 
     private static boolean tryAutoStartShizuku(@NonNull ApplicationInfo info) {
         try {
-            String starterPath = info.nativeLibraryDir + "/libshizuku.so";
-            if (!new File(starterPath).exists()) {
-                starterPath = Environment.getExternalStorageDirectory().getPath()
-                    + "/Android/data/" + SHIZUKU_PACKAGE + "/starter.sh";
-            }
-            if (!new File(starterPath).exists()) {
+            String elfStarter = info.nativeLibraryDir + "/libshizuku.so";
+            String shStarter = Environment.getExternalStorageDirectory().getPath()
+                + "/Android/data/" + SHIZUKU_PACKAGE + "/starter.sh";
+
+            final String shellCommand;
+            if (new File(elfStarter).isFile()) {
+                // libshizuku.so is a compiled native ELF executable — execute it directly, never via 'sh'.
+                shellCommand = "\"" + elfStarter.replace("\"", "\\\"") + "\"";
+            } else if (new File(shStarter).isFile()) {
+                shellCommand = "sh \"" + shStarter.replace("\"", "\\\"") + "\"";
+            } else {
                 return false;
             }
 
             if (isSuAvailable()) {
-                return runWithTimeout(new String[]{"su", "-c", "sh " + starterPath}, false);
+                return runWithTimeout(new String[]{"su", "-c", shellCommand}, false);
             }
 
             // Loopback ADB attempt only if Wireless ADB is actively connected so adb does not hang waiting for a device.
             String connectedTarget = WirelessAdbEngine.getConnectedTarget();
             File adbFile = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "adb");
             if (connectedTarget != null && !connectedTarget.isEmpty() && adbFile.exists()) {
-                return runWithTimeout(new String[]{adbFile.getAbsolutePath(), "-s", connectedTarget, "shell", "sh " + starterPath}, true);
+                return runWithTimeout(new String[]{adbFile.getAbsolutePath(), "-s", connectedTarget, "shell", shellCommand}, true);
             }
         } catch (Throwable ignored) {
         }
@@ -201,6 +206,18 @@ public final class ShizukuAutoBootstrapper {
                 env.put("PATH", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + ":" + System.getenv("PATH"));
             }
             process = pb.start();
+            final Process started = process;
+            Thread drainer = new Thread(() -> {
+                try (java.io.InputStream is = started.getInputStream()) {
+                    byte[] buf = new byte[2048];
+                    while (is.read(buf) != -1) {
+                        // discard to prevent pipe deadlock
+                    }
+                } catch (Throwable ignored) {}
+            }, "ShizukuAutoStart-drain");
+            drainer.setDaemon(true);
+            drainer.start();
+
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 boolean finished = process.waitFor(AUTO_START_CMD_TIMEOUT_SEC, TimeUnit.SECONDS);
                 if (!finished) {

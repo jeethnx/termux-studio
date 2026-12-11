@@ -137,6 +137,15 @@ public final class StudioSessionEnvironment {
         try {
             if (!NativeSecretSafeStore.isAuthLockRequired(context)) {
                 env.putAll(HardwareSecretVault.decryptAll(context));
+                // Also inject non-PIN-locked API_KEY entries from Secret Vault whose name is a valid POSIX env var
+                for (NativeSecretSafeStore.SafeEntry entry : NativeSecretSafeStore.listByType(
+                    context, NativeSecretSafeStore.EntryType.API_KEY)) {
+                    if (entry != null && !entry.hasCustomPin()
+                        && HardwareSecretVault.isValidName(entry.name)
+                        && !entry.secretValue.isEmpty()) {
+                        env.put(entry.name, entry.secretValue);
+                    }
+                }
             }
         } catch (Throwable ignored) {}
 

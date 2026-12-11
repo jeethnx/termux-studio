@@ -11,6 +11,7 @@ import android.os.UserManager;
 import android.provider.Settings;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.termux.app.TermuxService;
 import com.termux.shared.logger.Logger;
@@ -43,19 +44,30 @@ public final class StudioBootReceiver extends BroadcastReceiver {
         return t;
     });
 
+    /** Internal non-exported receiver for explicit manual boot-script execution. */
+    public static final class ManualTriggerReceiver extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (context == null || intent == null) return;
+            if (!ACTION_RUN_BOOT_SCRIPTS.equals(intent.getAction())) return;
+            triggerAsync(context.getApplicationContext(), ACTION_RUN_BOOT_SCRIPTS, true, goAsync());
+        }
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null) return;
         String action = intent.getAction();
         if (action == null) return;
 
-        boolean manualTrigger = ACTION_RUN_BOOT_SCRIPTS.equals(action);
+        // Exported receiver ONLY handles genuine system boot actions — never external RUN_BOOT_SCRIPTS.
         boolean isBootAction = Intent.ACTION_BOOT_COMPLETED.equals(action)
+            || Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(action)
             || Intent.ACTION_USER_UNLOCKED.equals(action)
             || "android.intent.action.QUICKBOOT_POWERON".equals(action)
             || "com.htc.intent.action.QUICKBOOT_POWERON".equals(action);
 
-        if (!isBootAction && !manualTrigger) return;
+        if (!isBootAction) return;
 
         final Context appContext = context.getApplicationContext();
 
@@ -66,12 +78,23 @@ public final class StudioBootReceiver extends BroadcastReceiver {
         }
 
         // Deduplicate per device boot so QUICKBOOT_POWERON + BOOT_COMPLETED + USER_UNLOCKED never run scripts twice.
-        if (!manualTrigger && alreadyRanThisBoot(appContext)) {
+        if (alreadyRanThisBoot(appContext)) {
             Logger.logDebug(LOG_TAG, "Boot scripts already ran for current boot count; skipping duplicate " + action);
             return;
         }
 
-        final PendingResult pendingResult = goAsync();
+        triggerAsync(appContext, action, false, goAsync());
+    }
+
+    /** Programmatic entry point for in-app manual execution of ~/.termux/boot scripts. */
+    public static void triggerManually(@NonNull Context context) {
+        triggerAsync(context.getApplicationContext(), ACTION_RUN_BOOT_SCRIPTS, true, null);
+    }
+
+    private static void triggerAsync(@NonNull Context appContext,
+                                     @NonNull String action,
+                                     boolean manualTrigger,
+                                     @Nullable PendingResult pendingResult) {
         sBootExecutor.execute(() -> {
             PowerManager.WakeLock wl = acquireBriefWakeLock(appContext);
             try {
@@ -92,10 +115,18 @@ public final class StudioBootReceiver extends BroadcastReceiver {
     private static void runBootSequence(@NonNull Context context, @NonNull String action, boolean manualTrigger) {
         Logger.logInfo(LOG_TAG, "Running native Termux:Boot sequence (action=" + action + ")");
 
-        // 1. Bring up native bridges & protective proxy so boot scripts can immediately call termux-*, rish, saf-bridge, curl, etc.
-        StudioNativeServices.ensureStarted(context);
+        // 1. Bring up native bridges synchronously on this background thread so port/token files exist
+        //    BEFORE any ~/.termux/boot script invokes termux-*, rish, saf-bridge, or curl.
+        StudioNativeServices.ensureStartedBlocking(context);
         StudioProtectiveProxyServer.getInstance(context).ensureRunningIfEnabled();
         WirelessAdbEngine.autoConnectIfPossible(context);
+
+        // Re-schedule periodic mass sync alarm after reboot (SystemEventReceiver is non-exported).
+        try {
+            if (StudioPrefsManager.getSharedPreferences(context).getBoolean("studio_auto_mass_sync_enabled", true)) {
+                StudioMassSyncEngine.scheduleIntervalPolling(context);
+            }
+        } catch (Throwable ignored) {}
 
         // 2. Ensure ~/.termux/boot exists and scan scripts
         File bootDir = getBootDirectory();
@@ -169,7 +200,18 @@ public final class StudioBootReceiver extends BroadcastReceiver {
             pb.environment().put("PATH", TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/bin:" + System.getenv("PATH"));
             pb.environment().remove("LD_PRELOAD");
             pb.redirectErrorStream(true);
-            pb.start();
+            final Process proc = pb.start();
+            // Drain merged stdout/stderr so boot scripts producing >64KB output never deadlock on a full pipe.
+            Thread drainer = new Thread(() -> {
+                try (java.io.InputStream is = proc.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    while (is.read(buf) != -1) {
+                        // discard
+                    }
+                } catch (Throwable ignored) {}
+            }, "StudioBootFallback-drain");
+            drainer.setDaemon(true);
+            drainer.start();
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Direct fallback failed for boot script " + script.getName() + ": " + t.getMessage());
             StudioErrorLogManager.getInstance(context).record(

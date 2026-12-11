@@ -191,6 +191,13 @@
             app:defaultValue="true"
             app:iconSpaceReserved="false" />
 
+        <Preference
+            app:key="studio_clipboard_history"
+            app:title="Clipboard History &amp; Secret Guard"
+            app:summary="Recent copies with automatic API key masking and EXTRA_IS_SENSITIVE keyboard protection (studio-clip)"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
         <SwitchPreferenceCompat
             app:key="studio_visual_bell_and_haptics"
             app:title="@string/studio_visual_bell_and_haptics_title"
@@ -327,6 +334,20 @@
             app:key="studio_one_tap_admin"
             app:title="Admin Privileges"
             app:summary="Grant or revoke Device Admin privileges directly inside Termux Studio"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_diagnostics_doctor"
+            app:title="Live Diagnostics &amp; Bridge Watchdog"
+            app:summary="Hardware telemetry, 16KB page check, Samsung/Pixel background health, bridge restart &amp; process guard (studio-doctor)"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_port_tunnels"
+            app:title="Port Forwarder &amp; Local Tunnels"
+            app:summary="Manage local/LAN TCP forwards and open discovered dev servers in browser (studio-tunnel)"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

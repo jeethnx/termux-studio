@@ -390,8 +390,14 @@ public final class StudioNativeAuthority {
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(suFile, false)) {
                 fos.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
-            suFile.setExecutable(true, false);
-            suFile.setReadable(true, false);
+            try {
+                android.system.Os.chmod(suFile.getAbsolutePath(), 0700);
+            } catch (Throwable ignored) {
+                //noinspection ResultOfMethodCallIgnored
+                suFile.setReadable(true, true);
+                //noinspection ResultOfMethodCallIgnored
+                suFile.setExecutable(true, true);
+            }
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed toggling native SU binary: " + t.getMessage());
         }

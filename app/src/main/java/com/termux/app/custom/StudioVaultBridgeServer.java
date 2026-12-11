@@ -26,6 +26,9 @@ import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -36,6 +39,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>Terminal {@code -v} Vault flag editing &amp; PIN-protected execution ({@code nano file.txt -v},
  *       {@code vim deploy.sh -v}, executing vault-locked scripts).</li>
  *   <li>Renew Protocol CLI ({@code renew session|debian|ubuntu|alpine|termux|ai|filesystem|settings|TERMUX}).</li>
+ *   <li>Diagnostics ({@code studio-doctor}), Local Tunnel ({@code studio-tunnel}), and Clipboard History ({@code studio-clip}).</li>
  * </ul>
  */
 public final class StudioVaultBridgeServer {
@@ -48,6 +52,7 @@ public final class StudioVaultBridgeServer {
 
     private final Context mContext;
     @Nullable private ServerSocket mServer;
+    @Nullable private ExecutorService mWorkers;
 
     public StudioVaultBridgeServer(@NonNull Context context) {
         mContext = context.getApplicationContext();
@@ -55,16 +60,23 @@ public final class StudioVaultBridgeServer {
 
     public synchronized int start() throws IOException {
         if (mServer != null && !mServer.isClosed()) return mServer.getLocalPort();
-        final ServerSocket server = new ServerSocket(0, 8, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        final ServerSocket server = new ServerSocket(0, 16, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         mServer = server;
+        final ExecutorService pool = new ThreadPoolExecutor(
+            0, 16, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            r -> {
+                Thread t = new Thread(r, "StudioVaultBridge-conn");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.CallerRunsPolicy());
+        mWorkers = pool;
 
         Thread acceptThread = new Thread(() -> {
             while (!server.isClosed()) {
                 try {
                     final Socket socket = server.accept();
-                    Thread worker = new Thread(() -> handle(socket), "StudioVaultBridge-conn");
-                    worker.setDaemon(true);
-                    worker.start();
+                    pool.execute(() -> handle(socket));
                 } catch (IOException e) {
                     if (!server.isClosed()) Logger.logWarn(LOG_TAG, "accept failed: " + e.getMessage());
                 }
@@ -75,10 +87,23 @@ public final class StudioVaultBridgeServer {
         return server.getLocalPort();
     }
 
+    public synchronized int getPort() {
+        return mServer != null && !mServer.isClosed() ? mServer.getLocalPort() : -1;
+    }
+
+    public synchronized boolean isRunning() {
+        return mServer != null && !mServer.isClosed();
+    }
+
     public synchronized void stop() {
-        if (mServer == null) return;
-        try { mServer.close(); } catch (IOException ignored) {}
-        mServer = null;
+        if (mServer != null) {
+            try { mServer.close(); } catch (IOException ignored) {}
+            mServer = null;
+        }
+        if (mWorkers != null) {
+            mWorkers.shutdownNow();
+            mWorkers = null;
+        }
     }
 
     private void handle(@NonNull Socket socket) {
@@ -188,6 +213,48 @@ public final class StudioVaultBridgeServer {
                     }
                     String encoded = Base64.encodeToString(msg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                     StudioBridgeSupport.writeLine(out, (ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
+                case "DOCTOR": {
+                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
+                    for (int i = 1; i < parts.length; i++) {
+                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
+                    }
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    StudioDiagnosticsDoctor.CliResult res = StudioDiagnosticsDoctor.handleDoctorCli(mContext, fg, cliArgs);
+                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
+                case "TUNNEL": {
+                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
+                    for (int i = 1; i < parts.length; i++) {
+                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
+                    }
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    StudioTunnelManager.CliResult res = StudioTunnelManager.getInstance()
+                        .handleTunnelCli(mContext, fg, cliArgs);
+                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
+                    break;
+                }
+
+                case "CLIPBOARD": {
+                    String stdinText = null;
+                    if (parts.length >= 2 && !"-".equals(parts[1])) {
+                        stdinText = StudioBridgeSupport.decodeBase64(parts[1]);
+                    }
+                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
+                    for (int i = 2; i < parts.length; i++) {
+                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
+                    }
+                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
+                    StudioClipboardManager.CliResult res = StudioClipboardManager.getInstance(mContext)
+                        .handleClipCli(fg, cliArgs, stdinText, true);
+                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
                     break;
                 }
 

@@ -16,6 +16,7 @@ import com.termux.shared.logger.Logger;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import rikka.shizuku.Shizuku;
@@ -30,6 +31,12 @@ public final class StudioPhantomKillerManager {
     public static final String KEY_DISABLE_PHANTOM_KILLER = "studio_disable_phantom_killer";
     private static final String FLAG_MONITOR = "settings_enable_monitor_phantom_procs";
     private static final String FLAG_MAX_PROCS = "max_phantom_processes";
+
+    private static final ExecutorService sExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "StudioPhantomKiller");
+        t.setDaemon(true);
+        return t;
+    });
 
     public interface Callback {
         void onComplete(boolean success, boolean disabledNow, @NonNull String statusSummary);
@@ -71,9 +78,10 @@ public final class StudioPhantomKillerManager {
         if (!StudioPrefsManager.getSharedPreferences(context).getBoolean(KEY_DISABLE_PHANTOM_KILLER, false)) {
             return;
         }
-        Executors.newSingleThreadExecutor().execute(() -> {
+        final Context appCtx = context.getApplicationContext();
+        sExecutor.execute(() -> {
             try {
-                applyStateSync(context.getApplicationContext(), true);
+                applyStateSync(appCtx, true);
                 Logger.logDebug(LOG_TAG, "Re-applied phantom process killer disable settings on startup.");
             } catch (Throwable t) {
                 Logger.logWarn(LOG_TAG, "Failed to re-apply phantom killer settings on startup: " + t.getMessage());
@@ -88,7 +96,7 @@ public final class StudioPhantomKillerManager {
 
     public static void togglePhantomKiller(@NonNull Context context, boolean disableKiller, @Nullable Callback callback) {
         Context appCtx = context.getApplicationContext();
-        Executors.newSingleThreadExecutor().execute(() -> {
+        sExecutor.execute(() -> {
             Handler mainHandler = new Handler(Looper.getMainLooper());
             boolean verified = applyStateSync(appCtx, disableKiller);
             boolean disabledNow = isPhantomKillerDisabled(appCtx);
@@ -102,7 +110,12 @@ public final class StudioPhantomKillerManager {
                             : "Phantom Process Killer Restored (Android default: 32 processes)",
                         Toast.LENGTH_LONG).show();
                 } else {
-                    if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                    boolean needsShizukuPerm = false;
+                    try {
+                        needsShizukuPerm = Shizuku.pingBinder()
+                            && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED;
+                    } catch (Throwable ignored) {}
+                    if (needsShizukuPerm) {
                         try { Shizuku.requestPermission(ShizukuShellServer.PERMISSION_REQUEST_CODE); } catch (Throwable ignored) {}
                         Toast.makeText(appCtx, "Shizuku permission requested — approve and toggle again.", Toast.LENGTH_LONG).show();
                     } else {
