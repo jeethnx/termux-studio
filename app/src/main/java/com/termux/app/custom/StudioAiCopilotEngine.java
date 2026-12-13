@@ -120,6 +120,13 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         SUBCOMMAND_DICT.put("journalctl", Arrays.asList("-u", "-f", "-xe", "--since", "-n"));
         SUBCOMMAND_DICT.put("proot-distro", Arrays.asList("list", "install", "login", "remove", "backup", "restore", "reset"));
         SUBCOMMAND_DICT.put("usb-bridge", Arrays.asList("status", "list", "info", "serial", "format", "ui"));
+        SUBCOMMAND_DICT.put("studio-vault-cli", Arrays.asList("list", "status", "get", "set", "delete"));
+        SUBCOMMAND_DICT.put("studio-tunnel", Arrays.asList("list", "start", "stop", "status"));
+        SUBCOMMAND_DICT.put("studio-clip", Arrays.asList("get", "set", "history", "clear"));
+        SUBCOMMAND_DICT.put("saf-bridge", Arrays.asList("ls", "cat", "cp", "rm", "mkdir", "stat"));
+        SUBCOMMAND_DICT.put("renew", Arrays.asList("session", "settings", "termux", "all"));
+        SUBCOMMAND_DICT.put("tmux", Arrays.asList("ls", "attach", "new", "kill-session", "detach"));
+        SUBCOMMAND_DICT.put("adb", Arrays.asList("devices", "shell", "install", "logcat", "connect", "pair", "forward", "pull", "push"));
     }
 
     /** Matches standard remote/local shell prompts when OSC 133 markers are absent (e.g. remote SSH servers). */
@@ -656,11 +663,11 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             + "TIP: <concise root cause & fix, max 95 chars>\n"
             + "CMD: <one exact shell command to fix it, or NONE>";
         String userPrompt = envBrief
-            + "Failed command: " + cmd + "\n"
+            + "Failed command: " + StudioAiAppOptimizer.redactSecretsForAi(cmd) + "\n"
             + "Exit code: " + exitCode + "\n"
-            + "Terminal error output:\n" + trimEllipsis(tailOutput, 750);
+            + "Terminal error output:\n" + trimEllipsis(StudioAiAppOptimizer.redactSecretsForAi(tailOutput), 750);
 
-        StudioLlamaBackend.getInstance().sendQuickCompletion(mActivity, sysPrompt, userPrompt, 130, (reply, err) -> {
+        StudioLlamaBackend.getInstance().sendQuickCompletion(mActivity, sysPrompt, userPrompt, 180, (reply, err) -> {
             if (mDestroyed || !isActive() || reply == null || reply.trim().isEmpty()) return;
             Suggestion parsed = parseCopilotReply("⚠ AI Fix", reply, inventory);
             if (parsed != null) {
@@ -699,9 +706,11 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
     static Suggestion parseCopilotReply(@NonNull String badge,
                                         @NonNull String rawReply,
                                         @Nullable StudioSystemInventory.Snapshot inventory) {
+        String stripped = StudioLlamaBackend.stripReasoningTags(rawReply);
+        if (stripped.isEmpty()) return null;
         String tip = null;
         String cmd = null;
-        for (String line : rawReply.replace("\r\n", "\n").split("\n")) {
+        for (String line : stripped.replace("\r\n", "\n").split("\n")) {
             String t = line.trim();
             if (t.toUpperCase(Locale.ROOT).startsWith("TIP:")) {
                 tip = t.substring(4).trim();
@@ -710,7 +719,7 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             }
         }
         if (tip == null || tip.isEmpty()) {
-            String first = rawReply.trim().split("\n")[0].trim();
+            String first = stripped.trim().split("\n")[0].trim();
             if (first.isEmpty()) return null;
             tip = trimEllipsis(first, 100);
         }
@@ -730,7 +739,8 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             && c.startsWith("sudo ") && !inventory.isCommandInstalled("sudo")) {
             c = c.substring(5).trim();
         }
-        return c.isEmpty() ? null : c;
+        if (c.isEmpty() || !StudioAiAppOptimizer.isCommandSafeForOneTap(c)) return null;
+        return c;
     }
 
     @Nullable
@@ -1340,22 +1350,25 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
             if (emu != null) {
                 String currentInput = extractLivePromptInputWithFallback(emu);
                 if (currentInput != null && !currentInput.trim().isEmpty()) {
-                    sb.append("Currently typed in prompt: ").append(currentInput.trim()).append('\n');
+                    sb.append("Currently typed in prompt: ")
+                        .append(StudioAiAppOptimizer.redactSecretsForAi(currentInput.trim())).append('\n');
                 }
             }
             String liveScreen = captureTailOutput(session, 24);
             if (!liveScreen.trim().isEmpty()) {
                 sb.append("Live terminal screen (most recent lines):\n");
-                sb.append(trimEllipsis(liveScreen.trim(), 1400)).append('\n');
+                sb.append(trimEllipsis(StudioAiAppOptimizer.redactSecretsForAi(liveScreen.trim()), 1400)).append('\n');
             }
         }
         if (!mRecentSummaries.isEmpty()) {
             sb.append("Recent commands:\n");
-            for (String s : mRecentSummaries) sb.append("- ").append(s).append('\n');
+            for (String s : mRecentSummaries) {
+                sb.append("- ").append(StudioAiAppOptimizer.redactSecretsForAi(s)).append('\n');
+            }
         }
         if (mLastErrorSnippet != null && !mLastErrorSnippet.trim().isEmpty()) {
             sb.append("Last error output (exit ").append(mLastExitCode).append("):\n");
-            sb.append(trimEllipsis(mLastErrorSnippet.trim(), 500)).append('\n');
+            sb.append(trimEllipsis(StudioAiAppOptimizer.redactSecretsForAi(mLastErrorSnippet.trim()), 500)).append('\n');
         }
         return sb.toString();
     }
@@ -1499,8 +1512,18 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
                     json.put("recent", rec);
                 }
                 File f = new File(mActivity.getFilesDir(), MEMORY_FILE_NAME);
-                try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                File tmp = new File(mActivity.getFilesDir(), MEMORY_FILE_NAME + ".tmp");
+                try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
                     fos.write(json.toString().getBytes(StandardCharsets.UTF_8));
+                    fos.getFD().sync();
+                }
+                if (!tmp.renameTo(f)) {
+                    // Fallback direct overwrite if rename fails
+                    try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                        fos.write(json.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
                 }
             } catch (Throwable ignored) {}
         });

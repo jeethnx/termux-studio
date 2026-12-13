@@ -169,7 +169,11 @@ public final class StudioThemeEngine {
     public static void tintDynamicViews(@NonNull Activity activity) {
         Palette palette = getActivePalette(activity);
 
-        // Settings Button in drawer
+        // Info & Settings Buttons in drawer
+        ImageButton quickCommandsInfoBtn = activity.findViewById(R.id.drawer_quick_commands_info_button);
+        if (quickCommandsInfoBtn != null) {
+            quickCommandsInfoBtn.setImageTintList(ColorStateList.valueOf(palette.primary));
+        }
         ImageButton settingsBtn = activity.findViewById(R.id.settings_button);
         if (settingsBtn != null) {
             settingsBtn.setImageTintList(ColorStateList.valueOf(palette.primary));

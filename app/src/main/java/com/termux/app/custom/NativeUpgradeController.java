@@ -492,13 +492,6 @@ public class NativeUpgradeController {
                 return true;
             });
         }
-        android.widget.ImageButton quickCommandsInfoBtn = mWelcomeHud.findViewById(R.id.hud_quick_commands_info_btn);
-        if (quickCommandsInfoBtn != null) {
-            StudioThemeEngine.Palette p = StudioThemeEngine.getActivePalette(mActivity);
-            ImageViewCompat.setImageTintList(quickCommandsInfoBtn, ColorStateList.valueOf(p.primaryLight));
-            quickCommandsInfoBtn.setOnClickListener(v -> StudioQuickCommandsDialog.show(mActivity));
-        }
-
         View repoRefreshBtn = mWelcomeHud.findViewById(R.id.hud_repo_refresh_btn);
         if (repoRefreshBtn != null) {
             repoRefreshBtn.setOnClickListener(v -> {

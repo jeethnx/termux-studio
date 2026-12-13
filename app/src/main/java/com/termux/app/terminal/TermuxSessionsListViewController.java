@@ -33,6 +33,7 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.color.MaterialColors;
 import com.termux.R;
 import com.termux.app.TermuxActivity;
+import com.termux.app.custom.StudioAiAppOptimizer;
 import com.termux.app.custom.StudioDialogs;
 import com.termux.app.custom.StudioFontHelper;
 import com.termux.app.custom.StudioPrefsManager;
@@ -45,12 +46,26 @@ import java.io.File;
 import java.io.FileReader;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class TermuxSessionsListViewController extends ArrayAdapter<TermuxSession> implements AdapterView.OnItemClickListener, AdapterView.OnItemLongClickListener {
 
     final TermuxActivity mActivity;
     private static final Set<String> sPausedSessions = new HashSet<>();
+    private static final long STATUS_CACHE_TTL_MS = 750L;
+    private static final Map<Integer, CachedPidStatus> sPidStatusCache = new ConcurrentHashMap<>();
+
+    private static final class CachedPidStatus {
+        final String status;
+        final long tsMs;
+
+        CachedPidStatus(String status, long tsMs) {
+            this.status = status;
+            this.tsMs = tsMs;
+        }
+    }
 
     /** Drop per-session UI state for a session that has been deleted. */
     public static void forgetSession(@NonNull String sessionHandle) {
@@ -121,7 +136,14 @@ public class TermuxSessionsListViewController extends ArrayAdapter<TermuxSession
         }
 
         String name = sessionAtRow.mSessionName;
-        String sessionTitle = sessionAtRow.getTitle();
+        String rawTitle = sessionAtRow.getTitle();
+        String cwd = sessionAtRow.getCwd();
+        String sessionTitle = (!TextUtils.isEmpty(rawTitle) || !TextUtils.isEmpty(cwd))
+            ? StudioAiAppOptimizer.deriveSmartSessionTitle(rawTitle, cwd)
+            : "";
+        if ("shell".equalsIgnoreCase(sessionTitle) && TextUtils.isEmpty(rawTitle) && TextUtils.isEmpty(cwd)) {
+            sessionTitle = "";
+        }
 
         // Clean bold index without [1] brackets; always label native Termux sessions "TERMUX" in all caps
         String numberPart = (position + 1) + "  ";
@@ -153,15 +175,17 @@ public class TermuxSessionsListViewController extends ArrayAdapter<TermuxSession
             : ColorStateList.valueOf(ContextCompat.getColor(mActivity, R.color.status_inactive));
         sessionTitleView.setTextColor(color);
 
-        // Live Idle / Active / Paused Indicator
+        // Live Idle / Active / Paused / Exited Indicator (single cached /proc/<pid>/stat read)
         boolean isPaused = sPausedSessions.contains(sessionAtRow.mHandle);
-        String status = getSessionStatus(sessionAtRow.getPid(), isPaused);
+        String status = sessionRunning ? getSessionStatus(sessionAtRow.getPid(), isPaused) : "Exited";
         if (sessionStatusBadge != null) {
             sessionStatusBadge.setText(status);
             if ("Active".equalsIgnoreCase(status)) {
                 sessionStatusBadge.setTextColor(palette.primary);
             } else if ("Paused".equalsIgnoreCase(status)) {
                 sessionStatusBadge.setTextColor(0xFFFFB74D); // Soft orange
+            } else if ("Exited".equalsIgnoreCase(status)) {
+                sessionStatusBadge.setTextColor(0xFFEF5350); // Muted coral red
             } else {
                 sessionStatusBadge.setTextColor(0xFF7E8A97); // Subtle gray
             }
@@ -302,14 +326,32 @@ public class TermuxSessionsListViewController extends ArrayAdapter<TermuxSession
     public static String getSessionStatus(int pid, boolean isPaused) {
         if (isPaused) return "Paused";
         if (pid <= 0) return "Idle";
-        int tpgid = getForegroundProcessGroupId(pid);
-        if (tpgid > 0) {
-            int pgrp = getProcessGroupId(pid);
-            if (pgrp > 0 && tpgid != pgrp) {
-                return "Active";
-            }
+        long now = android.os.SystemClock.elapsedRealtime();
+        CachedPidStatus cached = sPidStatusCache.get(pid);
+        if (cached != null && (now - cached.tsMs) < STATUS_CACHE_TTL_MS) {
+            return cached.status;
         }
-        return "Idle";
+        // Single /proc/<pid>/stat read extracts both pgrp (index 2) and tpgid (index 5)
+        String status = "Idle";
+        String content = readStatLine(pid);
+        if (content != null) {
+            try {
+                int lastParen = content.lastIndexOf(')');
+                if (lastParen != -1 && lastParen + 2 < content.length()) {
+                    String[] fields = content.substring(lastParen + 2).trim().split("\\s+");
+                    if (fields.length > 5) {
+                        int pgrp = Integer.parseInt(fields[2]);
+                        int tpgid = Integer.parseInt(fields[5]);
+                        if (pgrp > 0 && tpgid > 0 && tpgid != pgrp) {
+                            status = "Active";
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (sPidStatusCache.size() > 64) sPidStatusCache.clear();
+        sPidStatusCache.put(pid, new CachedPidStatus(status, now));
+        return status;
     }
 
     private static String readStatLine(int pid) {

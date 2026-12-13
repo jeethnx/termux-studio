@@ -283,4 +283,80 @@ public class StudioNativeUpgradesUnitTest {
         assertTrue(unfoldedSidebar > coverSidebar);
         assertTrue(unfoldedSidebar < 2076 / 2);
     }
+
+    @Test
+    public void llamaBackendStripsReasoningTagsAndExtractsShellCommandsSafely() {
+        String reply = "<think>User needs to update packages.\nLet's check.</think>\n"
+            + "```json\n{\"status\":\"stale\"}\n```\n"
+            + "Run this command:\n```sh\n$ pkg update -y\n# apply\npkg upgrade -y\n```";
+        assertFalse(StudioLlamaBackend.stripReasoningTags(reply).contains("<think>"));
+        assertEquals("pkg update -y && pkg upgrade -y",
+            StudioLlamaBackend.extractFirstShellCommand(reply));
+
+        String friendly429 = StudioLlamaBackend.extractFriendlyApiError(
+            429, "{\"error\":{\"message\":\"Rate limit exceeded for model\"}}");
+        assertTrue(friendly429.contains("Rate limit"));
+        assertTrue(friendly429.contains("Rate limit exceeded for model"));
+    }
+
+    @Test
+    public void optimizerBlocksDangerousCommandsAndRedactsSecretsForAi() {
+        assertFalse(StudioAiAppOptimizer.isCommandSafeForOneTap("rm -rf /"));
+        assertFalse(StudioAiAppOptimizer.isCommandSafeForOneTap("rm -rf ~"));
+        assertFalse(StudioAiAppOptimizer.isCommandSafeForOneTap("dd if=/dev/zero of=/dev/sda"));
+        assertFalse(StudioAiAppOptimizer.isCommandSafeForOneTap(":(){ :|:& };:"));
+        assertTrue(StudioAiAppOptimizer.isCommandSafeForOneTap("pkg update && pkg upgrade -y"));
+        assertTrue(StudioAiAppOptimizer.isCommandSafeForOneTap("chmod +x ./build.sh"));
+
+        String raw = "curl -H 'Authorization: Bearer sk-proj-AbCdEfGhIjKlMnOpQrSt1234' "
+            + "https://api.example.com?api_key=supersecret999&password=MyPassword123";
+        String redacted = StudioAiAppOptimizer.redactSecretsForAi(raw);
+        assertFalse(redacted.contains("sk-proj-AbCdEfGhIjKlMnOpQrSt1234"));
+        assertFalse(redacted.contains("supersecret999"));
+        assertFalse(redacted.contains("MyPassword123"));
+        assertTrue(redacted.contains("[REDACTED"));
+    }
+
+    @Test
+    public void optimizerLocalTriageCoversExpandedDailyUsageErrors() {
+        StudioAiAppOptimizer.ErrorDiagnosis ssl = StudioAiAppOptimizer.triageErrorLocally(
+            "curl", "SSL certificate problem: unable to get local issuer certificate");
+        assertEquals("pkg install -y ca-certificates", ssl.suggestedCommand);
+
+        StudioAiAppOptimizer.ErrorDiagnosis py = StudioAiAppOptimizer.triageErrorLocally(
+            "python3", "ModuleNotFoundError: No module named 'requests'");
+        assertEquals("pip install requests", py.suggestedCommand);
+
+        StudioAiAppOptimizer.ErrorDiagnosis port = StudioAiAppOptimizer.triageErrorLocally(
+            "node", "Error: listen EADDRINUSE: address already in use :::8080");
+        assertEquals("ss -tulpn", port.suggestedCommand);
+
+        StudioAiAppOptimizer.ErrorDiagnosis perm = StudioAiAppOptimizer.triageErrorLocally(
+            "bash", "./deploy.sh: Permission denied");
+        assertEquals("chmod +x ./deploy.sh", perm.suggestedCommand);
+    }
+
+    @Test
+    public void commandAutoCorrectScriptHasZeroForkInjectionAndDestructiveGuard() {
+        String script = StudioCommandAutoCorrect.buildAutoCorrectShellScript();
+        assertFalse("Should not invoke awk system() subshells", script.contains("system("));
+        assertTrue(script.contains("_studio_is_destructive_cmd"));
+        assertTrue(script.contains("not auto-executed for safety"));
+        assertTrue(script.contains("git config --get \"alias.$1\""));
+        assertTrue(script.contains("apt() {"));
+    }
+
+    @Test
+    public void copilotReplyParserStripsThinkBlocksAndRejectsDestructiveCmds() {
+        String thinkingReply = "<think>checking error</think>\nTIP: Install missing requests package\nCMD: pip install requests";
+        StudioAiCopilotEngine.Suggestion ok = StudioAiCopilotEngine.parseCopilotReply("⚠ AI Fix", thinkingReply, null);
+        assertNotNull(ok);
+        assertEquals("Install missing requests package", ok.summary);
+        assertEquals("pip install requests", ok.command);
+
+        String dangerReply = "TIP: Clear everything\nCMD: rm -rf /";
+        StudioAiCopilotEngine.Suggestion blocked = StudioAiCopilotEngine.parseCopilotReply("⚠ AI Fix", dangerReply, null);
+        assertNotNull(blocked);
+        assertNull(blocked.command);
+    }
 }

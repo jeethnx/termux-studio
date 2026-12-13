@@ -71,9 +71,13 @@ public final class StudioErrorLogManager {
             this.message = message;
         }
 
+        private static final ThreadLocal<SimpleDateFormat> TIME_FMT = ThreadLocal.withInitial(
+            () -> new SimpleDateFormat("HH:mm:ss", Locale.US));
+
         @NonNull
         public String getFormattedTime() {
-            return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date(timestampMs));
+            SimpleDateFormat fmt = TIME_FMT.get();
+            return fmt != null ? fmt.format(new Date(timestampMs)) : "";
         }
     }
 
@@ -86,6 +90,7 @@ public final class StudioErrorLogManager {
     private static final int MAX_ENTRIES = 300;
     private static final long TAIL_POLL_MS = 1000L;
     private static final long DEDUP_WINDOW_MS = 4000L;
+    private static final long MAX_EVENT_LOG_BYTES = 256L * 1024L;
 
     private static final Pattern MAJOR_PATTERN = Pattern.compile(
         "(?i)\\b(segmentation fault|aborted|core dumped|killed|sigsegv|sigabrt|sigsys|sigkill|fatal:|panic:|traceback \\(most recent call last\\)|out of memory|outofmemory|connection refused|connection timed out|no route to host|host key verification failed|remote host identification has changed|permission denied \\(publickey|dpkg: error|exec format error|e: unable to locate package|broken pipe|connection reset by peer|connection closed by remote)\\b");
@@ -356,14 +361,16 @@ public final class StudioErrorLogManager {
     }
 
     private static boolean looksLikePromptLine(@NonNull String line) {
-        if (line.startsWith("$ ") || line.startsWith("# ") || line.startsWith("~ ") || line.startsWith("❯ ")) {
+        if (line.startsWith("$ ") || line.startsWith("# ") || line.startsWith("~ ")
+            || line.startsWith("❯ ") || line.startsWith("➜ ") || line.startsWith("λ ")
+            || line.startsWith("% ")) {
             return true;
         }
         int promptIdx = line.indexOf(" > ");
         if (promptIdx > 0 && promptIdx < 48 && line.substring(0, promptIdx).contains("@")) {
             return true;
         }
-        return line.matches("^[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+[:~][^$#]*[$#]\\s.*");
+        return line.matches("^[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+[:~][^$#%❯➜]*[$#%❯➜]\\s.*");
     }
 
     @Nullable
@@ -391,12 +398,25 @@ public final class StudioErrorLogManager {
         }
         long length = file.length();
         if (length < mEventFileOffset) mEventFileOffset = 0L;
-        if (length == mEventFileOffset) return;
+        if (length == mEventFileOffset) {
+            maybeTruncateOversizedLog(file, true);
+            return;
+        }
 
-        String chunk = readRange(file, mEventFileOffset, length);
-        mEventFileOffset = length;
-        if (chunk == null || chunk.isEmpty()) return;
+        byte[] raw = readRangeBytes(file, mEventFileOffset, length);
+        if (raw == null || raw.length == 0) return;
 
+        // Avoid splitting a partial line that a writer is mid-flush on: advance to the last newline
+        // unless the file has been quiet for > 1.5s or the chunk hit our 64KB cap.
+        int usableLen = raw.length;
+        int lastNl = lastNewlineIndex(raw);
+        if (lastNl >= 0 && lastNl + 1 < raw.length
+            && (System.currentTimeMillis() - file.lastModified()) < 1500L) {
+            usableLen = lastNl + 1;
+        }
+        mEventFileOffset += usableLen;
+
+        String chunk = new String(raw, 0, usableLen, StandardCharsets.UTF_8);
         for (String line : chunk.split("\n")) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
@@ -408,6 +428,7 @@ public final class StudioErrorLogManager {
             String msg = parts[3].trim();
             record(sev, source, msg);
         }
+        maybeTruncateOversizedLog(file, true);
     }
 
     private void tailToastEventsFile() {
@@ -418,12 +439,16 @@ public final class StudioErrorLogManager {
         }
         long length = file.length();
         if (length < mToastFileOffset) mToastFileOffset = 0L;
-        if (length == mToastFileOffset) return;
+        if (length == mToastFileOffset) {
+            maybeTruncateOversizedLog(file, false);
+            return;
+        }
 
-        String chunk = readRange(file, mToastFileOffset, length);
-        mToastFileOffset = length;
-        if (chunk == null || chunk.isEmpty()) return;
+        byte[] raw = readRangeBytes(file, mToastFileOffset, length);
+        if (raw == null || raw.length == 0) return;
+        mToastFileOffset += raw.length;
 
+        String chunk = new String(raw, StandardCharsets.UTF_8);
         String lastMessage = null;
         for (String line : chunk.split("\n")) {
             String trimmed = line.trim();
@@ -435,10 +460,28 @@ public final class StudioErrorLogManager {
                 mMainHandler.post(() -> Toast.makeText(mContext, toastMsg, Toast.LENGTH_LONG).show());
             }
         }
+        maybeTruncateOversizedLog(file, false);
+    }
+
+    /** Prevents event logs from growing unbounded across months of daily terminal usage. */
+    private void maybeTruncateOversizedLog(@NonNull File file, boolean isErrorLog) {
+        if (file.length() <= MAX_EVENT_LOG_BYTES) return;
+        try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
+            raf.setLength(0L);
+            if (isErrorLog) mEventFileOffset = 0L;
+            else mToastFileOffset = 0L;
+        } catch (Throwable ignored) {}
+    }
+
+    private static int lastNewlineIndex(@NonNull byte[] bytes) {
+        for (int i = bytes.length - 1; i >= 0; i--) {
+            if (bytes[i] == '\n') return i;
+        }
+        return -1;
     }
 
     @Nullable
-    private static String readRange(@NonNull File file, long start, long end) {
+    private static byte[] readRangeBytes(@NonNull File file, long start, long end) {
         long toRead = Math.min(end - start, 65536L);
         if (toRead <= 0) return null;
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
@@ -446,7 +489,10 @@ public final class StudioErrorLogManager {
             byte[] buf = new byte[(int) toRead];
             int read = raf.read(buf);
             if (read <= 0) return null;
-            return new String(buf, 0, read, StandardCharsets.UTF_8);
+            if (read == buf.length) return buf;
+            byte[] trimmed = new byte[read];
+            System.arraycopy(buf, 0, trimmed, 0, read);
+            return trimmed;
         } catch (Exception e) {
             return null;
         }

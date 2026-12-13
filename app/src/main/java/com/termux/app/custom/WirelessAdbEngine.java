@@ -138,8 +138,16 @@ public final class WirelessAdbEngine {
     private static volatile Handler sMainHandler;
     private static Runnable sDiscoveryTimeoutRunnable;
 
-    private static final ExecutorService sAdbExecutor = Executors.newSingleThreadExecutor();
-    private static final ExecutorService sProbeExecutor = Executors.newCachedThreadPool();
+    private static final ExecutorService sAdbExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "WirelessAdb-exec");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService sProbeExecutor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "WirelessAdb-probe");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static Handler mainHandler() {
         Handler h = sMainHandler;

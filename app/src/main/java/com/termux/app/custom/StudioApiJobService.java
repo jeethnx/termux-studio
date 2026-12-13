@@ -31,7 +31,7 @@ public final class StudioApiJobService extends JobService {
     private static final String LOG_TAG = "StudioApiJobService";
     public static final String EXTRA_SCRIPT_PATH = "script_path";
 
-    private static final ExecutorService sJobExecutor = Executors.newCachedThreadPool(r -> {
+    private static final ExecutorService sJobExecutor = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "StudioApiJob-exec");
         t.setDaemon(true);
         return t;

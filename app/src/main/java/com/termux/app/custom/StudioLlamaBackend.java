@@ -99,11 +99,20 @@ public final class StudioLlamaBackend {
     }
 
     private static volatile StudioLlamaBackend sInstance;
-    private final ExecutorService mExecutor = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "StudioLlamaWorker");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService mExecutor = createBoundedDaemonPool();
+
+    private static ExecutorService createBoundedDaemonPool() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+            2, 6, 45L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<>(),
+            r -> {
+                Thread t = new Thread(r, "StudioLlamaWorker");
+                t.setDaemon(true);
+                return t;
+            });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     @Nullable private final Handler mMain = initMainHandlerSafe();
 
     @Nullable
@@ -993,7 +1002,7 @@ public final class StudioLlamaBackend {
                 body.put("model", model);
                 body.put("stream", false);
                 body.put("temperature", 0.25);
-                body.put("max_tokens", Math.max(48, Math.min(320, maxTokens)));
+                body.put("max_tokens", Math.max(48, Math.min(640, maxTokens)));
 
                 JSONArray msgs = new JSONArray();
                 JSONObject sys = new JSONObject();
@@ -1006,26 +1015,41 @@ public final class StudioLlamaBackend {
                 msgs.put(usr);
                 body.put("messages", msgs);
 
-                conn = bypassProxy
-                    ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
-                    : openConnectionRespectingProxy(context, endpoint, 8_000, 18_000);
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(8_000);
-                conn.setReadTimeout(18_000);
-                conn.setRequestProperty("Content-Type", "application/json");
-                if (!apiKey.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-                }
                 byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(payload);
-                    os.flush();
-                }
+                int code = -1;
+                String errBody = "";
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (conn != null) conn.disconnect();
+                    conn = bypassProxy
+                        ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
+                        : openConnectionRespectingProxy(context, endpoint, 8_000, 22_000);
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(8_000);
+                    conn.setReadTimeout(22_000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    if (!apiKey.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                    }
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(payload);
+                        os.flush();
+                    }
 
-                int code = conn.getResponseCode();
+                    code = conn.getResponseCode();
+                    if (code >= 200 && code < 300) {
+                        break;
+                    }
+                    errBody = readStreamAll(conn.getErrorStream());
+                    if (attempt == 0 && isTransientHttpStatus(code)) {
+                        try { Thread.sleep(1_200L); } catch (InterruptedException ignored) { break; }
+                    } else {
+                        break;
+                    }
+                }
                 if (code < 200 || code >= 300) {
-                    postMain(() -> cb.onResult(null, "HTTP " + code));
+                    final String friendly = extractFriendlyApiError(code, errBody);
+                    postMain(() -> cb.onResult(null, friendly));
                     return;
                 }
                 String raw = readStreamAllLarge(conn.getInputStream());
@@ -1035,7 +1059,7 @@ public final class StudioLlamaBackend {
                 if (choices != null && choices.length() > 0) {
                     JSONObject msgObj = choices.getJSONObject(0).optJSONObject("message");
                     if (msgObj != null && !msgObj.isNull("content")) {
-                        content = msgObj.optString("content", "").trim();
+                        content = stripReasoningTags(msgObj.optString("content", "")).trim();
                     }
                 }
                 final String finalContent = content;
@@ -1164,34 +1188,47 @@ public final class StudioLlamaBackend {
             msgs.put(u);
             body.put("messages", msgs);
 
-            if (isRequestCancelled(reqSeq)) return;
-            boolean bypassProxy = isLocal || StudioAiConfig.isPrivateOrLocalUrl(endpoint);
-            conn = bypassProxy
-                ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
-                : openConnectionRespectingProxy(context, endpoint, 15_000, 90_000);
-            mActiveChatConn = conn;
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(15_000);
-            conn.setReadTimeout(90_000);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Accept", "text/event-stream");
-            if (!apiKey.isEmpty()) {
-                conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-            }
-
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload);
-                os.flush();
-            }
+            boolean bypassProxy = isLocal || StudioAiConfig.isPrivateOrLocalUrl(endpoint);
+            int code = -1;
+            String errBody = "";
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (isRequestCancelled(reqSeq)) return;
+                if (conn != null) conn.disconnect();
+                conn = bypassProxy
+                    ? (HttpURLConnection) new URL(endpoint).openConnection(Proxy.NO_PROXY)
+                    : openConnectionRespectingProxy(context, endpoint, 15_000, 90_000);
+                mActiveChatConn = conn;
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(15_000);
+                conn.setReadTimeout(90_000);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Accept", "text/event-stream");
+                if (!apiKey.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+                }
 
-            if (isRequestCancelled(reqSeq)) return;
-            int code = conn.getResponseCode();
-            if (isRequestCancelled(reqSeq)) return;
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(payload);
+                    os.flush();
+                }
+
+                if (isRequestCancelled(reqSeq)) return;
+                code = conn.getResponseCode();
+                if (isRequestCancelled(reqSeq)) return;
+                if (code >= 200 && code < 300) {
+                    break;
+                }
+                errBody = readStreamAll(conn.getErrorStream());
+                if (attempt == 0 && isTransientHttpStatus(code)) {
+                    try { Thread.sleep(1_200L); } catch (InterruptedException ignored) { break; }
+                } else {
+                    break;
+                }
+            }
             if (code < 200 || code >= 300) {
-                String errBody = readStreamAll(conn.getErrorStream());
-                String msg = "AI backend HTTP " + code + (errBody.isEmpty() ? "" : ": " + trimEllipsis(errBody, 180));
+                String msg = extractFriendlyApiError(code, errBody);
                 postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(msg); });
                 return;
             }
@@ -1272,17 +1309,104 @@ public final class StudioLlamaBackend {
         }
     }
 
-    /** Extracts the first shell command inside a fenced code block (```bash ... ```) if present. */
+    /**
+     * Strips reasoning-model chain-of-thought tags ({@code <think>...</think>}) emitted by
+     * DeepSeek-R1, Qwen 3, Ollama thinking models, etc. so structured parsers read only the final reply.
+     */
+    @NonNull
+    public static String stripReasoningTags(@Nullable String text) {
+        if (text == null || text.isEmpty()) return "";
+        String cleaned = text.replaceAll("(?is)<think>.*?</think>", "").trim();
+        // Handle truncated unclosed <think> block if max_tokens ran out mid-thought
+        int openIdx = cleaned.toLowerCase(Locale.ROOT).indexOf("<think>");
+        if (openIdx >= 0) {
+            cleaned = cleaned.substring(0, openIdx).trim();
+        }
+        return cleaned;
+    }
+
+    private static boolean isTransientHttpStatus(int code) {
+        return code == 429 || code == 502 || code == 503 || code == 504;
+    }
+
+    /** Extracts a human-readable error message from OpenAI / Gemini / Groq / Ollama JSON error payloads. */
+    @NonNull
+    public static String extractFriendlyApiError(int code, @Nullable String rawBody) {
+        String extracted = "";
+        if (rawBody != null && !rawBody.trim().isEmpty()) {
+            try {
+                JSONObject obj = new JSONObject(rawBody.trim());
+                JSONObject errObj = obj.optJSONObject("error");
+                if (errObj != null) {
+                    extracted = errObj.optString("message", "").trim();
+                } else {
+                    extracted = obj.optString("message", obj.optString("error", "")).trim();
+                }
+            } catch (Throwable ignored) {
+                extracted = rawBody.trim();
+            }
+        }
+        String hint;
+        if (code == 401 || code == 403) hint = "Invalid or expired API key";
+        else if (code == 429) hint = "Rate limit or quota reached";
+        else if (code == 404) hint = "Model or endpoint not found";
+        else if (code >= 500) hint = "AI server temporarily unavailable";
+        else hint = "AI backend HTTP " + code;
+
+        if (!extracted.isEmpty()) {
+            return hint + " (HTTP " + code + "): " + trimEllipsis(extracted, 180);
+        }
+        return hint + " (HTTP " + code + ")";
+    }
+
+    /**
+     * Extracts the first shell command inside a fenced code block, preferring explicit shell
+     * blocks ({@code ```sh}, {@code ```bash}, {@code ```zsh}, {@code ```shell}) over non-shell
+     * blocks ({@code ```json}, {@code ```python}, etc.) and stripping leading {@code $ } prompts.
+     */
     @Nullable
     public static String extractFirstShellCommand(@NonNull String text) {
-        int start = text.indexOf("```");
-        if (start < 0) return null;
-        int lineEnd = text.indexOf('\n', start + 3);
-        if (lineEnd < 0) return null;
-        int end = text.indexOf("```", lineEnd + 1);
-        if (end < 0) return null;
-        String code = text.substring(lineEnd + 1, end).trim();
-        return code.isEmpty() ? null : code;
+        String cleaned = stripReasoningTags(text);
+        if (cleaned.isEmpty()) return null;
+        String fallbackUnlabeled = null;
+        int pos = 0;
+        while (pos < cleaned.length()) {
+            int start = cleaned.indexOf("```", pos);
+            if (start < 0) break;
+            int lineEnd = cleaned.indexOf('\n', start + 3);
+            if (lineEnd < 0) break;
+            int end = cleaned.indexOf("```", lineEnd + 1);
+            if (end < 0) break;
+
+            String lang = cleaned.substring(start + 3, lineEnd).trim().toLowerCase(Locale.ROOT);
+            String code = normalizeExtractedShellBlock(cleaned.substring(lineEnd + 1, end));
+            if (code != null) {
+                if ("sh".equals(lang) || "bash".equals(lang) || "zsh".equals(lang)
+                    || "shell".equals(lang) || "console".equals(lang) || "termux".equals(lang)) {
+                    return code;
+                }
+                if (lang.isEmpty() && fallbackUnlabeled == null) {
+                    fallbackUnlabeled = code;
+                }
+            }
+            pos = end + 3;
+        }
+        return fallbackUnlabeled;
+    }
+
+    @Nullable
+    private static String normalizeExtractedShellBlock(@NonNull String rawCode) {
+        StringBuilder out = new StringBuilder();
+        for (String line : rawCode.replace("\r\n", "\n").split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            if (t.startsWith("$ ")) t = t.substring(2).trim();
+            if (t.isEmpty()) continue;
+            if (out.length() > 0) out.append(" && ");
+            out.append(t);
+        }
+        String res = out.toString().trim();
+        return res.isEmpty() ? null : res;
     }
 
     @NonNull

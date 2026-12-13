@@ -33,11 +33,14 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * ShizukuXtra-style Quick Commands reference popup summoned from the Welcome HUD {@code i} button.
- * Lets users search, insert into the active prompt, execute directly, or copy built-in Termux Studio
- * CLI commands with a single tap.
+ * ShizukuXtra-style Quick Commands reference popup summoned from the side drawer {@code i} button
+ * next to Settings. Lets users search, browse recently used commands, insert into the active prompt,
+ * execute directly, copy built-in Termux Studio CLI commands, or jump into AI App Health Monitor.
  */
 public final class StudioQuickCommandsDialog {
+
+    private static final String PREF_RECENT_COMMANDS = "studio_quick_commands_recent";
+    private static final int MAX_RECENT = 4;
 
     public static final class CommandItem {
         @NonNull public final String category;
@@ -104,6 +107,7 @@ public final class StudioQuickCommandsDialog {
         list.add(new CommandItem("Reset & Recovery", "renew session", "Reset the active terminal session cleanly"));
         list.add(new CommandItem("Reset & Recovery", "renew settings", "Restore Termux Studio preferences to defaults"));
         list.add(new CommandItem("Reset & Recovery", "renew termux", "Soft reset Termux environment (keeps ~/ home files)"));
+        list.add(new CommandItem("Reset & Recovery", "dpkg --configure -a && apt --fix-broken install -y", "Repair interrupted APT/dpkg package state safely"));
 
         CATALOG = Collections.unmodifiableList(list);
     }
@@ -221,9 +225,19 @@ public final class StudioQuickCommandsDialog {
 
         final AlertDialog[] dialogRef = new AlertDialog[1];
 
+        TextView healthChip = createActionPill(activity, "Health Audit", 0xFF252D38, palette.primaryLight, v -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            StudioAiHealthMonitor.showHealthMonitorDialog(activity);
+        });
+        headerRow.addView(healthChip);
+
         Runnable rebuild = () -> {
             String query = searchInput.getText() == null ? "" : searchInput.getText().toString();
-            populateCommands(activity, listContainer, filterCatalog(query), palette, dialogRef);
+            List<CommandItem> filtered = filterCatalog(query);
+            List<CommandItem> display = query.trim().isEmpty()
+                ? prependRecentCommands(activity, filtered)
+                : filtered;
+            populateCommands(activity, listContainer, display, palette, dialogRef);
         };
         rebuild.run();
 
@@ -239,6 +253,50 @@ public final class StudioQuickCommandsDialog {
 
         AlertDialog dialog = StudioDialogHelper.showThemedDialog(activity, builder);
         dialogRef[0] = dialog;
+    }
+
+    @NonNull
+    private static List<CommandItem> prependRecentCommands(@NonNull Context context,
+                                                           @NonNull List<CommandItem> base) {
+        String raw = StudioPrefsManager.getSharedPreferences(context).getString(PREF_RECENT_COMMANDS, "");
+        if (raw.trim().isEmpty()) return base;
+        String[] recentCmds = raw.split("\n");
+        List<CommandItem> out = new ArrayList<>(base.size() + MAX_RECENT);
+        for (String rc : recentCmds) {
+            String cmd = rc.trim();
+            if (cmd.isEmpty()) continue;
+            for (CommandItem item : base) {
+                if (item.command.equals(cmd)) {
+                    out.add(new CommandItem("Recently Used", item.command, item.description));
+                    break;
+                }
+            }
+        }
+        out.addAll(base);
+        return out;
+    }
+
+    private static void recordRecentCommand(@NonNull Context context, @NonNull String command) {
+        try {
+            String raw = StudioPrefsManager.getSharedPreferences(context).getString(PREF_RECENT_COMMANDS, "");
+            List<String> list = new ArrayList<>();
+            list.add(command);
+            if (!raw.isEmpty()) {
+                for (String line : raw.split("\n")) {
+                    String t = line.trim();
+                    if (!t.isEmpty() && !t.equals(command) && list.size() < MAX_RECENT) {
+                        list.add(t);
+                    }
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append('\n');
+                sb.append(list.get(i));
+            }
+            StudioPrefsManager.getSharedPreferences(context).edit()
+                .putString(PREF_RECENT_COMMANDS, sb.toString()).apply();
+        } catch (Throwable ignored) {}
     }
 
     private static void populateCommands(
@@ -405,6 +463,7 @@ public final class StudioQuickCommandsDialog {
         @NonNull String command,
         boolean execute
     ) {
+        recordRecentCommand(activity, command);
         TerminalSession session = activity.getCurrentSession();
         if (session == null || !session.isRunning()) {
             copyToClipboard(activity, command);

@@ -42,6 +42,27 @@ public final class StudioAiAppOptimizer {
 
     private static final Pattern CMD_NOT_FOUND_PATTERN = Pattern.compile(
         "(?i)(?:bash:|sh:|zsh:)?\\s*([a-zA-Z0-9._+-]+):\\s*command not found");
+    private static final Pattern PY_MODULE_PATTERN = Pattern.compile(
+        "No module named ['\"]([A-Za-z0-9._-]+)['\"]");
+    private static final Pattern NODE_MODULE_PATTERN = Pattern.compile(
+        "Cannot find module ['\"]([^'\"./][^'\"]*)['\"]");
+    private static final Pattern SCRIPT_PERM_DENIED_PATTERN = Pattern.compile(
+        "([./A-Za-z0-9_-]+(?:\\.sh)?)\\s*:\\s*Permission denied");
+    private static final Pattern DANGEROUS_CMD_PATTERN = Pattern.compile(
+        "(?i)(?:^|[;&|`(]\\s*)(?:"
+            + "rm\\s+[^\\n;&|]*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)[^\\n;&|]*(?:\\s+/|\\s+~|\\s+\\$HOME|\\s+\\$PREFIX|\\s+\\*)(?:\\s|$)"
+            + "|mkfs(?:\\.[a-z0-9]+)?\\b"
+            + "|dd\\s+[^\\n;&|]*\\bof=/dev/"
+            + "|shred\\b|wipefs\\b|fdisk\\b"
+            + "|chmod\\s+-R\\s+777\\s+/"
+            + "|reboot\\b|poweroff\\b|shutdown\\b"
+            + "|:\\(\\)\\s*\\{"
+            + "|>\\s*/dev/(?:sd|mmcblk|block|nvme)"
+            + ")");
+    private static final Pattern SECRET_KV_PATTERN = Pattern.compile(
+        "(?i)\\b(api[_-]?key|access[_-]?token|auth[_-]?token|bearer|password|passwd|secret[_-]?key|client[_-]?secret|private[_-]?key)(\\s*[:=]\\s*['\"]?)([^\\s'\"`,;]{6,})");
+    private static final Pattern SECRET_TOKEN_PATTERN = Pattern.compile(
+        "\\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})\\b");
 
     public static final class TuningResult {
         public final boolean applied;
@@ -295,10 +316,73 @@ public final class StudioAiAppOptimizer {
                 null,
                 false);
         }
+        if (lower.contains("release file for") && (lower.contains("not valid yet") || lower.contains("expired"))
+            || lower.contains("badsig") || lower.contains("gpg error")) {
+            return new ErrorDiagnosis(
+                "APT repository metadata or signing key failed verification (often caused by mirror sync lag or device clock skew). Refresh package lists or switch mirrors.",
+                "pkg update -y",
+                false);
+        }
+        if (lower.contains("ssl certificate problem") || lower.contains("certificate_verify_failed")
+            || lower.contains("unable to get local issuer certificate")) {
+            return new ErrorDiagnosis(
+                "TLS/SSL root certificate validation failed. Refreshing Termux's ca-certificates bundle resolves most HTTPS verification errors.",
+                "pkg install -y ca-certificates",
+                false);
+        }
+        if (lower.contains("temporary failure resolving") || lower.contains("could not resolve host")
+            || lower.contains("name or service not known")) {
+            return new ErrorDiagnosis(
+                "DNS hostname lookup failed. Verify Wi-Fi/mobile connectivity, VPN, or Protective Proxy DoH settings before retrying.",
+                null,
+                false);
+        }
+        if (lower.contains("address already in use") || lower.contains("eaddrinuse")) {
+            return new ErrorDiagnosis(
+                "Another process is already bound to that TCP/UDP port. Inspect active listeners to find and stop the conflicting PID.",
+                "ss -tulpn",
+                false);
+        }
+        Matcher pyMatcher = PY_MODULE_PATTERN.matcher(raw);
+        if (pyMatcher.find()) {
+            String mod = pyMatcher.group(1);
+            if (mod != null && !mod.isEmpty()) {
+                return new ErrorDiagnosis(
+                    "Python module '" + mod + "' is not installed in the active environment.",
+                    "pip install " + mod,
+                    false);
+            }
+        }
+        Matcher nodeMatcher = NODE_MODULE_PATTERN.matcher(raw);
+        if (nodeMatcher.find()) {
+            String mod = nodeMatcher.group(1);
+            if (mod != null && !mod.isEmpty() && mod.matches("[a-zA-Z0-9@._/-]{1,64}")) {
+                return new ErrorDiagnosis(
+                    "Node.js package '" + mod + "' is missing from node_modules.",
+                    "npm install " + mod,
+                    false);
+            }
+        }
         if (lower.contains("permission denied") && (lower.contains("/storage") || lower.contains("sdcard"))) {
             return new ErrorDiagnosis(
                 "Android scoped storage blocked direct filesystem access. Run termux-setup-storage or mount the folder via Studio SAF Mounts.",
                 "termux-setup-storage",
+                false);
+        }
+        Matcher scriptPerm = SCRIPT_PERM_DENIED_PATTERN.matcher(raw);
+        if (scriptPerm.find()) {
+            String path = scriptPerm.group(1);
+            if (path != null && (path.startsWith("./") || path.endsWith(".sh"))) {
+                return new ErrorDiagnosis(
+                    "Script '" + path + "' does not have execute (+x) permission yet.",
+                    "chmod +x " + path,
+                    false);
+            }
+        }
+        if (lower.contains("not a git repository")) {
+            return new ErrorDiagnosis(
+                "Current directory is not inside a Git repository. Initialize one or cd into your project folder.",
+                "git init",
                 false);
         }
         Matcher cmdMatcher = CMD_NOT_FOUND_PATTERN.matcher(raw);
@@ -316,6 +400,28 @@ public final class StudioAiAppOptimizer {
                 + ". Check the command syntax, permissions, and environment variables, or ask your loaded AI for deeper analysis.",
             null,
             false);
+    }
+
+    /**
+     * Safety gate preventing any AI-hallucinated destructive command from ever being exposed as a
+     * 1-tap {@code Run} action in Error Doctor or Copilot.
+     */
+    public static boolean isCommandSafeForOneTap(@Nullable String command) {
+        if (command == null) return false;
+        String trimmed = command.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 240) return false;
+        return !DANGEROUS_CMD_PATTERN.matcher(trimmed).find();
+    }
+
+    /**
+     * Redacts API keys, Bearer tokens, JWTs, and inline credentials from terminal output before
+     * sending live context to Cloud or Local AI backends.
+     */
+    @NonNull
+    public static String redactSecretsForAi(@Nullable String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String step1 = SECRET_TOKEN_PATTERN.matcher(raw).replaceAll("[REDACTED_TOKEN]");
+        return SECRET_KV_PATTERN.matcher(step1).replaceAll("$1$2[REDACTED]");
     }
 
     /**
@@ -341,7 +447,7 @@ public final class StudioAiAppOptimizer {
             + "a single safe shell command fixes it, place ONLY that command in a fenced ```sh block. "
             + "Never suggest destructive commands (rm -rf /, wiping user data).";
         String userPrompt = "Source: " + (source == null ? "terminal" : source)
-            + "\nError: " + errorMessage
+            + "\nError: " + redactSecretsForAi(errorMessage)
             + (localFallback.suggestedCommand != null
                 ? ("\nLocal heuristic hint: " + localFallback.suggestedCommand)
                 : "");
@@ -350,16 +456,21 @@ public final class StudioAiAppOptimizer {
             appContext,
             systemPrompt,
             userPrompt,
-            220,
+            260,
             (responseText, err) -> {
                 if (responseText != null && !responseText.trim().isEmpty()) {
-                    String trimmed = responseText.trim();
+                    String trimmed = StudioLlamaBackend.stripReasoningTags(responseText).trim();
                     String cmd = StudioLlamaBackend.extractFirstShellCommand(trimmed);
+                    if (cmd != null && !isCommandSafeForOneTap(cmd)) {
+                        cmd = null;
+                    }
                     if ((cmd == null || cmd.trim().isEmpty()) && localFallback.suggestedCommand != null) {
                         cmd = localFallback.suggestedCommand;
                     }
-                    final String finalCmd = (cmd != null && !cmd.trim().isEmpty()) ? cmd.trim() : null;
-                    main.post(() -> callback.onDiagnosisReady(new ErrorDiagnosis(trimmed, finalCmd, true)));
+                    final String finalCmd = (cmd != null && !cmd.trim().isEmpty() && isCommandSafeForOneTap(cmd))
+                        ? cmd.trim() : null;
+                    main.post(() -> callback.onDiagnosisReady(new ErrorDiagnosis(
+                        trimmed.isEmpty() ? localFallback.explanation : trimmed, finalCmd, true)));
                 } else {
                     main.post(() -> callback.onDiagnosisReady(localFallback));
                 }

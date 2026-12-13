@@ -46,7 +46,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Autonomous **AI App Health Monitor** baked into Termux Studio.
@@ -88,7 +87,8 @@ public final class StudioAiHealthMonitor {
         t.setDaemon(true);
         return t;
     });
-    private static final AtomicBoolean sAuditInProgress = new AtomicBoolean(false);
+    private static final Object sAuditLock = new Object();
+    private static final long AUDIT_COALESCE_WINDOW_MS = 2_000L;
     @Nullable private static volatile AuditReport sLatestReport;
 
     public enum Status {
@@ -343,11 +343,11 @@ public final class StudioAiHealthMonitor {
     @NonNull
     public static AuditReport runGlobalAuditBlocking(@NonNull Context context, boolean allowAutoFix) {
         final Context appContext = context.getApplicationContext();
-        if (!sAuditInProgress.compareAndSet(false, true)) {
-            AuditReport existing = sLatestReport;
-            if (existing != null) return existing;
-        }
-        try {
+        synchronized (sAuditLock) {
+            AuditReport recent = sLatestReport;
+            if (recent != null && (System.currentTimeMillis() - recent.timestampMs) < AUDIT_COALESCE_WINDOW_MS) {
+                return recent;
+            }
             List<ModuleCheck> checks = new ArrayList<>();
             List<String> autoFixes = new ArrayList<>();
 
@@ -415,8 +415,6 @@ public final class StudioAiHealthMonitor {
             persistLatestReport(appContext, report);
             Logger.logInfo(LOG_TAG, "AI Health Audit finished: " + report.toCompactSummaryLine());
             return report;
-        } finally {
-            sAuditInProgress.set(false);
         }
     }
 
@@ -585,6 +583,31 @@ public final class StudioAiHealthMonitor {
             return new ModuleCheck("Bootstrap & CLI Wrappers", Status.WARN,
                 "Some native CLI shims or PRoot bridges are missing", null);
         }
+
+        // Detect shell-hook drift after apt upgrades (re-appeared second-stage fallback or legacy profile.d bash hooks)
+        File fallbackHook = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
+            + "/etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh");
+        File legacyAcHook = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
+            + "/etc/profile.d/studio_autocorrect.sh");
+        File legacyVaultHook = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH
+            + "/etc/profile.d/studio_vault_flag.sh");
+        boolean hookDrift = fallbackHook.exists() || legacyAcHook.exists() || legacyVaultHook.exists();
+        if (hookDrift && allowAutoFix) {
+            try {
+                if (fallbackHook.exists()) {
+                    com.termux.app.TermuxInstaller.runBootstrapSecondStageIfNeeded(ctx);
+                }
+                if (legacyAcHook.exists()) StudioCommandAutoCorrect.syncToPrefix(ctx);
+                if (legacyVaultHook.exists()) StudioNativeServices.ensureStartedBlocking(ctx);
+                if (!fallbackHook.exists() && !legacyAcHook.exists() && !legacyVaultHook.exists()) {
+                    String fix = "Cleaned drifted profile.d bootstrap/bash hooks for clean terminal startup";
+                    autoFixes.add(fix);
+                    return new ModuleCheck("Bootstrap & CLI Wrappers", Status.FIXED,
+                        "Bootstrap, Termux:API shims & clean shell startup hooks verified", fix);
+                }
+            } catch (Throwable ignored) {}
+        }
+
         // Warn if dpkg lock file has been untouched for >30m and might indicate an interrupted apt run
         if (dpkgLock.isFile() && dpkgLock.length() > 0
             && (System.currentTimeMillis() - dpkgLock.lastModified()) > 30L * 60L * 1000L) {
@@ -794,17 +817,32 @@ public final class StudioAiHealthMonitor {
             }
         } catch (Throwable ignored) {}
 
+        long freeStorageMb = -1L;
+        boolean lowStorage = false;
+        try {
+            File target = ctx.getFilesDir();
+            if (target != null && target.exists()) {
+                android.os.StatFs statFs = new android.os.StatFs(target.getAbsolutePath());
+                freeStorageMb = statFs.getAvailableBytes() / (1024L * 1024L);
+                lowStorage = freeStorageMb < 300L;
+            }
+        } catch (Throwable ignored) {}
+
         String detail = "RAM avail=" + (availMb > 0 ? (availMb + " MB") : "n/a")
             + (lowRam ? " (LOW)" : "")
+            + (freeStorageMb >= 0 ? (", Disk free=" + freeStorageMb + " MB" + (lowStorage ? " (LOW)" : "")) : "")
             + ", BatteryOpt=" + (batteryExempt ? "unrestricted" : "restricted")
             + ", ErrorLog=" + majorErrs + " major / " + medErrs + " med";
 
-        if (hygiene.filesRemoved > 0 && !lowRam && batteryExempt && majorErrs == 0) {
+        if (hygiene.filesRemoved > 0 && !lowRam && !lowStorage && batteryExempt && majorErrs == 0) {
             return new ModuleCheck("System, RAM & Error Log", Status.FIXED, detail, hygiene.summary);
         }
-        if (lowRam || !batteryExempt || majorErrs > 0) {
+        if (lowRam || lowStorage || !batteryExempt || majorErrs > 0) {
+            StringBuilder hint = new StringBuilder();
+            if (lowStorage) hint.append(" — free up storage (run 'apt clean')");
+            if (!batteryExempt) hint.append(" — set Battery to Unrestricted for background reliability");
             return new ModuleCheck("System, RAM & Error Log", Status.WARN,
-                detail + (!batteryExempt ? " — set Battery to Unrestricted for background reliability" : ""),
+                detail + hint,
                 hygiene.filesRemoved > 0 ? hygiene.summary : null);
         }
         return new ModuleCheck("System, RAM & Error Log", Status.OK, detail, null);

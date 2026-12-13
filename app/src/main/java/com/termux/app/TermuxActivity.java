@@ -988,10 +988,24 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
 
     private void setSettingsButtonView() {
+        ImageButton quickCommandsButton = findViewById(R.id.drawer_quick_commands_info_button);
+        if (quickCommandsButton != null) {
+            quickCommandsButton.setOnClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                getDrawer().closeDrawers();
+                com.termux.app.custom.StudioQuickCommandsDialog.show(this);
+            });
+        }
+
         ImageButton settingsButton = findViewById(R.id.settings_button);
-        settingsButton.setOnClickListener(v -> {
-            ActivityUtils.startActivity(this, new Intent(this, SettingsActivity.class));
-        });
+        if (settingsButton != null) {
+            settingsButton.setOnClickListener(v -> {
+                boolean haptics = StudioPrefsManager.getSharedPreferences(this).getBoolean("studio_visual_bell_and_haptics", true);
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                ActivityUtils.startActivity(this, new Intent(this, SettingsActivity.class));
+            });
+        }
     }
 
     private void setNewSessionButtonView() {

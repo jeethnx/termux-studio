@@ -328,22 +328,22 @@ public final class StudioErrorLogPanel {
         body.setText("Analyzing error with " + StudioAiHealthMonitor.describeLoadedAi(mActivity) + "…");
         container.addView(body);
 
-        TextView runFixBtn = new TextView(mActivity);
-        runFixBtn.setText("Run Suggested Fix in Terminal");
-        runFixBtn.setTextSize(12.5f);
-        runFixBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        runFixBtn.setTextColor(Color.WHITE);
-        runFixBtn.setGravity(Gravity.CENTER);
-        runFixBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
-        GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setCornerRadius(dp(18));
-        btnBg.setColor(StudioThemeEngine.getActivePalette(mActivity).primary);
-        runFixBtn.setBackground(btnBg);
-        runFixBtn.setVisibility(View.GONE);
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+        LinearLayout actionRow = new LinearLayout(mActivity);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        actionRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btnLp.topMargin = dp(12);
-        container.addView(runFixBtn, btnLp);
+        rowLp.topMargin = dp(12);
+        container.addView(actionRow, rowLp);
+
+        StudioThemeEngine.Palette palette = StudioThemeEngine.getActivePalette(mActivity);
+        TextView copyFixBtn = makeDoctorChip("Copy", 0xFF2D333C, 0xFFD0D7DE);
+        TextView insertFixBtn = makeDoctorChip("Insert", 0xFF2D333C, palette.primaryLight);
+        TextView runFixBtn = makeDoctorChip("Run Fix", palette.primary, 0xFF0E1116);
+        actionRow.addView(copyFixBtn);
+        actionRow.addView(insertFixBtn);
+        actionRow.addView(runFixBtn);
 
         com.google.android.material.dialog.MaterialAlertDialogBuilder builder =
             StudioDialogHelper.newThemedBuilder(mActivity)
@@ -361,13 +361,36 @@ public final class StudioErrorLogPanel {
                 StringBuilder sb = new StringBuilder();
                 sb.append(diagnosis.fromLoadedAi ? "[Loaded AI Diagnosis]\n" : "[Instant Local Diagnosis]\n");
                 sb.append(diagnosis.explanation);
-                if (diagnosis.suggestedCommand != null && !diagnosis.suggestedCommand.isEmpty()) {
-                    sb.append("\n\nSuggested fix command:\n$ ").append(diagnosis.suggestedCommand);
-                    runFixBtn.setVisibility(View.VISIBLE);
+                if (diagnosis.suggestedCommand != null && !diagnosis.suggestedCommand.isEmpty()
+                    && StudioAiAppOptimizer.isCommandSafeForOneTap(diagnosis.suggestedCommand)) {
+                    final String fixCmd = diagnosis.suggestedCommand;
+                    sb.append("\n\nSuggested fix command:\n$ ").append(fixCmd);
+                    actionRow.setVisibility(View.VISIBLE);
+                    copyFixBtn.setOnClickListener(v -> {
+                        try {
+                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                mActivity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(android.content.ClipData.newPlainText("AI Fix", fixCmd));
+                                android.widget.Toast.makeText(mActivity, "Copied fix command", android.widget.Toast.LENGTH_SHORT).show();
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                    insertFixBtn.setOnClickListener(v -> {
+                        com.termux.terminal.TerminalSession session = mActivity.getCurrentSession();
+                        if (session != null && session.isRunning()) {
+                            session.write(fixCmd);
+                            hide();
+                            dialog.dismiss();
+                        } else {
+                            android.widget.Toast.makeText(mActivity,
+                                "No active terminal session", android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
                     runFixBtn.setOnClickListener(v -> {
                         com.termux.terminal.TerminalSession session = mActivity.getCurrentSession();
                         if (session != null && session.isRunning()) {
-                            session.write(diagnosis.suggestedCommand + "\n");
+                            session.write(fixCmd + "\n");
                             hide();
                             dialog.dismiss();
                         } else {
@@ -379,6 +402,27 @@ public final class StudioErrorLogPanel {
                 body.setText(sb.toString());
                 StudioFontHelper.applyGlobalFont(mActivity, container);
             });
+    }
+
+    @NonNull
+    private TextView makeDoctorChip(@NonNull String label, int bgColor, int textColor) {
+        TextView tv = new TextView(mActivity);
+        tv.setText(label);
+        tv.setTextSize(12f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(textColor);
+        tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(bgColor);
+        tv.setBackground(bg);
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginStart(dp(8));
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private int severityColor(@NonNull StudioErrorLogManager.Severity severity) {

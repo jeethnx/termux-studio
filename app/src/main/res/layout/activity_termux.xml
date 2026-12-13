@@ -147,6 +147,17 @@
                         android:textSize="18sp" />
 
                     <ImageButton
+                        android:id="@+id/drawer_quick_commands_info_button"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/action_quick_commands_reference"
+                        android:padding="12dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_status_info"
+                        app:tint="?attr/studioColorPrimary" />
+
+                    <ImageButton
                         android:id="@+id/settings_button"
                         android:layout_width="48dp"
                         android:layout_height="48dp"

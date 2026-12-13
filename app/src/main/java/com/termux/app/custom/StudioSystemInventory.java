@@ -239,8 +239,16 @@ public final class StudioSystemInventory {
     private static volatile Snapshot sCachedSnapshot = null;
     private static final Map<String, Snapshot> sRemoteSnapshots = new ConcurrentHashMap<>();
     private static final Set<String> sRemoteProbesInFlight = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private static final ExecutorService sScanExecutor = Executors.newSingleThreadExecutor();
-    private static final ExecutorService sRemoteProbeExecutor = Executors.newCachedThreadPool();
+    private static final ExecutorService sScanExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "StudioInventory-scan");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService sRemoteProbeExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "StudioInventory-remote");
+        t.setDaemon(true);
+        return t;
+    });
     private static volatile boolean sScanInFlight = false;
 
     private StudioSystemInventory() {}
