@@ -34,7 +34,8 @@ public final class StudioCommandAutoCorrect {
     private static final String LOG_TAG = "StudioCommandAutoCorrect";
     public static final String PREF_KEY = "studio_command_autocorrect";
     private static final String FLAG_FILE = "etc/.studio_autocorrect_enabled";
-    private static final String SCRIPT_REL_PATH = "etc/profile.d/studio_autocorrect.sh";
+    private static final String SCRIPT_REL_PATH = "etc/termux-studio/studio_autocorrect.sh";
+    private static final String LEGACY_PROFILE_D_SCRIPT = "etc/profile.d/studio_autocorrect.sh";
 
     private StudioCommandAutoCorrect() {}
 
@@ -76,12 +77,14 @@ public final class StudioCommandAutoCorrect {
             if (scriptParent != null && !scriptParent.exists()) scriptParent.mkdirs();
 
             String script = buildAutoCorrectShellScript();
-            try (FileOutputStream fos = new FileOutputStream(scriptFile, false)) {
-                fos.write(script.getBytes(StandardCharsets.UTF_8));
+            StudioBridgeSupport.writeFile(scriptFile, script.getBytes(StandardCharsets.UTF_8), 0644);
+            // Clean up legacy profile.d copy so POSIX sh/dash/zsh shells never parse bash-only syntax
+            // and bash never double-sources the hook.
+            File legacyFile = new File(prefixDir, LEGACY_PROFILE_D_SCRIPT);
+            if (legacyFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                legacyFile.delete();
             }
-            try {
-                android.system.Os.chmod(scriptFile.getAbsolutePath(), 0644);
-            } catch (Throwable ignored) {}
             StudioEnvironmentBridge.syncAutoCorrectFlagFile(context);
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed syncing command auto-correct hook: " + t.getMessage());
@@ -92,6 +95,7 @@ public final class StudioCommandAutoCorrect {
     private static String buildAutoCorrectShellScript() {
         return "# Termux Studio Command-Aware Input Auto-Correct Module\n"
             + "# Controlled live by Settings -> Command Input Auto-Correct\n"
+            + "[ -n \"${BASH_VERSION:-}\" ] || return 0\n"
             + "_studio_ac_flag=\"${PREFIX:-" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "}/etc/.studio_autocorrect_enabled\"\n"
             + "if [ -f \"$_studio_ac_flag\" ]; then\n"
             + "    shopt -s cdspell 2>/dev/null || true\n"

@@ -99,7 +99,11 @@ public final class StudioLlamaBackend {
     }
 
     private static volatile StudioLlamaBackend sInstance;
-    private final ExecutorService mExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService mExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "StudioLlamaWorker");
+        t.setDaemon(true);
+        return t;
+    });
     @Nullable private final Handler mMain = initMainHandlerSafe();
 
     @Nullable
@@ -109,6 +113,14 @@ public final class StudioLlamaBackend {
             return looper != null ? new Handler(looper) : null;
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private void postMain(@NonNull Runnable task) {
+        if (mMain != null) {
+            mMain.post(task);
+        } else {
+            task.run();
         }
     }
     private final AtomicBoolean mInstalling = new AtomicBoolean(false);
@@ -188,7 +200,7 @@ public final class StudioLlamaBackend {
                 String activePath = StudioAiConfig.getActiveGgufPath(context);
                 boolean wasActive = targetPath.equals(activePath) || targetPath.equals(mLoadedModelPath);
                 if (wasActive) {
-                    mMain.post(() -> cb.onProgress("Stopping LLama server to release model…", 25));
+                    postMain(() -> cb.onProgress("Stopping LLama server to release model…", 25));
                     stopLocalServer();
                 }
 
@@ -199,7 +211,7 @@ public final class StudioLlamaBackend {
                     partFile.delete();
                 }
                 if (!deletedMain && modelFile.exists()) {
-                    mMain.post(() -> cb.onFinished(false, "Could not delete " + modelFile.getName() + " (check storage permissions)"));
+                    postMain(() -> cb.onFinished(false, "Could not delete " + modelFile.getName() + " (check storage permissions)"));
                     return;
                 }
 
@@ -212,9 +224,9 @@ public final class StudioLlamaBackend {
                         StudioAiConfig.setActiveGgufPath(context, "");
                     }
                 }
-                mMain.post(() -> cb.onFinished(true, "Deleted " + modelFile.getName() + " from storage & options"));
+                postMain(() -> cb.onFinished(true, "Deleted " + modelFile.getName() + " from storage & options"));
             } catch (Throwable t) {
-                mMain.post(() -> cb.onFinished(false, "Delete failed: " + t.getMessage()));
+                postMain(() -> cb.onFinished(false, "Delete failed: " + t.getMessage()));
             }
         });
     }
@@ -288,7 +300,7 @@ public final class StudioLlamaBackend {
                     if (now - lastReport > 350) {
                         lastReport = now;
                         final long mb = total / (1024 * 1024);
-                        mMain.post(() -> cb.onProgress("Importing " + dest.getName() + " (" + mb + " MB)…", -1));
+                        postMain(() -> cb.onProgress("Importing " + dest.getName() + " (" + mb + " MB)…", -1));
                     }
                 }
                 fos.flush();
@@ -301,11 +313,11 @@ public final class StudioLlamaBackend {
                 }
                 StudioAiConfig.setActiveGgufPath(context, dest.getAbsolutePath());
                 StudioAiConfig.setBackendMode(context, StudioAiConfig.BACKEND_LOCAL_LLAMA);
-                mMain.post(() -> cb.onFinished(true, "Imported & selected " + dest.getName()));
+                postMain(() -> cb.onFinished(true, "Imported & selected " + dest.getName()));
             } catch (Throwable t) {
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
-                mMain.post(() -> cb.onFinished(false, "Import failed: " + t.getMessage()));
+                postMain(() -> cb.onFinished(false, "Import failed: " + t.getMessage()));
             }
         });
     }
@@ -314,7 +326,7 @@ public final class StudioLlamaBackend {
     public void downloadCatalogModel(@NonNull Context context, @NonNull StudioAiConfig.CatalogModel model,
                                      @NonNull ProgressCallback cb) {
         if (!mDownloading.compareAndSet(false, true)) {
-            mMain.post(() -> cb.onFinished(false, "A model download is already in progress"));
+            postMain(() -> cb.onFinished(false, "A model download is already in progress"));
             return;
         }
         mExecutor.execute(() -> {
@@ -325,7 +337,7 @@ public final class StudioLlamaBackend {
             File tmp = new File(modelsDir, model.fileName + ".part");
             HttpURLConnection conn = null;
             try {
-                mMain.post(() -> cb.onProgress("Connecting to Hugging Face for " + model.displayName + "…", 0));
+                postMain(() -> cb.onProgress("Connecting to Hugging Face for " + model.displayName + "…", 0));
                 long existingBytes = (tmp.isFile() && tmp.length() > 0) ? tmp.length() : 0L;
                 String currentUrl = model.downloadUrl;
                 int status = -1;
@@ -384,7 +396,7 @@ public final class StudioLlamaBackend {
                                 String label = totalMb > 0
                                     ? "Downloading " + model.fileName + " (" + mb + "/" + totalMb + " MB · " + pct + "%)"
                                     : "Downloading " + model.fileName + " (" + mb + " MB)…";
-                                mMain.post(() -> cb.onProgress(label, pct));
+                                postMain(() -> cb.onProgress(label, pct));
                             }
                         }
                         fos.flush();
@@ -398,9 +410,9 @@ public final class StudioLlamaBackend {
                 if (!tmp.renameTo(dest)) throw new IllegalStateException("Could not save GGUF model file");
                 StudioAiConfig.setActiveGgufPath(context, dest.getAbsolutePath());
                 StudioAiConfig.setBackendMode(context, StudioAiConfig.BACKEND_LOCAL_LLAMA);
-                mMain.post(() -> cb.onFinished(true, "Downloaded & selected " + model.displayName));
+                postMain(() -> cb.onFinished(true, "Downloaded & selected " + model.displayName));
             } catch (Throwable t) {
-                mMain.post(() -> cb.onFinished(false, "Download failed: " + t.getMessage()));
+                postMain(() -> cb.onFinished(false, "Download failed: " + t.getMessage()));
             } finally {
                 if (conn != null) conn.disconnect();
                 mDownloading.set(false);
@@ -413,7 +425,7 @@ public final class StudioLlamaBackend {
                                       @NonNull ProgressCallback cb) {
         String url = rawUrl.trim();
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            mMain.post(() -> cb.onFinished(false, "URL must start with http:// or https://"));
+            postMain(() -> cb.onFinished(false, "URL must start with http:// or https://"));
             return;
         }
         String fileName = "custom_model_" + (System.currentTimeMillis() / 1000L) + ".gguf";
@@ -449,7 +461,7 @@ public final class StudioLlamaBackend {
                     found.add(new DetectedLocalServer(preset.id, preset.label, preset.baseUrl, models));
                 }
             }
-            mMain.post(() -> cb.onServersDetected(found));
+            postMain(() -> cb.onServersDetected(found));
         });
     }
 
@@ -462,9 +474,9 @@ public final class StudioLlamaBackend {
             String key = apiKey != null ? apiKey.trim() : "";
             List<String> models = probeEndpointModelsSync(context, baseUrl, key, isLocal || StudioAiConfig.isPrivateOrLocalUrl(baseUrl), 6_000);
             if (models == null) {
-                mMain.post(() -> cb.onModelsFetched(Collections.emptyList(), "Could not reach model list endpoint at " + baseUrl));
+                postMain(() -> cb.onModelsFetched(Collections.emptyList(), "Could not reach model list endpoint at " + baseUrl));
             } else {
-                mMain.post(() -> cb.onModelsFetched(models, null));
+                postMain(() -> cb.onModelsFetched(models, null));
             }
         });
     }
@@ -571,12 +583,12 @@ public final class StudioLlamaBackend {
      */
     public void installLlamaCppPlugin(@NonNull Context context, @NonNull ProgressCallback cb) {
         if (!mInstalling.compareAndSet(false, true)) {
-            mMain.post(() -> cb.onFinished(false, "LLama installation is already running"));
+            postMain(() -> cb.onFinished(false, "LLama installation is already running"));
             return;
         }
         mExecutor.execute(() -> {
             try {
-                mMain.post(() -> cb.onProgress("Installing LLama AI Suite Plugin…", 10));
+                postMain(() -> cb.onProgress("Installing LLama AI Suite Plugin…", 10));
                 String prefix = TermuxConstants.TERMUX_PREFIX_DIR_PATH;
                 String home = TermuxConstants.TERMUX_HOME_DIR_PATH;
                 String script =
@@ -640,7 +652,7 @@ public final class StudioLlamaBackend {
                         if (!trimmed.isEmpty()) {
                             lastLine = trimmed;
                             final String msg = trimmed.length() > 96 ? trimmed.substring(0, 96) + "…" : trimmed;
-                            mMain.post(() -> cb.onProgress(msg, -1));
+                            postMain(() -> cb.onProgress(msg, -1));
                         }
                     }
                 }
@@ -648,16 +660,16 @@ public final class StudioLlamaBackend {
                 boolean ok = code == 0 && StudioAiConfig.isLlamaBinaryInstalled();
                 if (ok) {
                     StudioAiConfig.setPluginInstalled(context, true);
-                    mMain.post(() -> cb.onFinished(true, "LLama AI Suite Plugin installed successfully!"));
+                    postMain(() -> cb.onFinished(true, "LLama AI Suite Plugin installed successfully!"));
                 } else {
                     String err = "LLama install exited " + code + (lastLine.isEmpty() ? "" : ": " + lastLine);
                     StudioErrorLogManager.getInstance(context).record(
                         StudioErrorLogManager.Severity.MAJOR, "AI Suite", err);
-                    mMain.post(() -> cb.onFinished(false, err));
+                    postMain(() -> cb.onFinished(false, err));
                 }
             } catch (Throwable t) {
                 Logger.logWarn(LOG_TAG, "LLama install failed: " + t.getMessage());
-                mMain.post(() -> cb.onFinished(false, "Install error: " + t.getMessage()));
+                postMain(() -> cb.onFinished(false, "Install error: " + t.getMessage()));
             } finally {
                 mInstalling.set(false);
             }
@@ -760,23 +772,23 @@ public final class StudioLlamaBackend {
         mExecutor.execute(() -> {
             File modelFile = new File(ggufPath);
             if (!modelFile.isFile()) {
-                mMain.post(() -> cb.onFinished(false, "GGUF model file not found: " + ggufPath));
+                postMain(() -> cb.onFinished(false, "GGUF model file not found: " + ggufPath));
                 return;
             }
             File serverBin = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/llama-server");
             if (!serverBin.isFile() || !serverBin.canExecute()) {
-                mMain.post(() -> cb.onFinished(false, "LLama engine is not installed yet — tap Install LLama first"));
+                postMain(() -> cb.onFinished(false, "LLama engine is not installed yet — tap Install LLama first"));
                 return;
             }
 
             syncRunningServerIfNeeded(context);
             if (isLocalServerHealthy() && ggufPath.equals(mLoadedModelPath)) {
-                mMain.post(() -> cb.onFinished(true, "LLama already running with " + modelFile.getName()));
+                postMain(() -> cb.onFinished(true, "LLama already running with " + modelFile.getName()));
                 return;
             }
 
             stopLocalServer();
-            mMain.post(() -> cb.onProgress("Loading " + modelFile.getName() + " into LLama…", 20));
+            postMain(() -> cb.onProgress("Loading " + modelFile.getName() + " into LLama…", 20));
 
             try {
                 int ctx = StudioAiConfig.getLlamaContextSize(context);
@@ -825,11 +837,11 @@ public final class StudioLlamaBackend {
                     if (health == 200) {
                         StudioAiConfig.setActiveGgufPath(context, ggufPath);
                         StudioAiConfig.setBackendMode(context, StudioAiConfig.BACKEND_LOCAL_LLAMA);
-                        mMain.post(() -> cb.onFinished(true, "Loaded " + modelFile.getName() + " on LLama"));
+                        postMain(() -> cb.onFinished(true, "Loaded " + modelFile.getName() + " on LLama"));
                         return;
                     } else if (health == 503 && !notified503) {
                         notified503 = true;
-                        mMain.post(() -> cb.onProgress("Warming weights for " + modelFile.getName() + "…", 65));
+                        postMain(() -> cb.onProgress("Warming weights for " + modelFile.getName() + "…", 65));
                     }
                     try {
                         int exitCode = proc.exitValue();
@@ -840,16 +852,16 @@ public final class StudioLlamaBackend {
                         String msg = "LLama server exited (" + exitCode + ")"
                             + (lastErr.isEmpty() ? "" : ": " + trimEllipsis(lastErr, 140));
                         mLoadedModelPath = null;
-                        mMain.post(() -> cb.onFinished(false, msg));
+                        postMain(() -> cb.onFinished(false, msg));
                         return;
                     } catch (IllegalThreadStateException stillRunning) {
                         Thread.sleep(350);
                     }
                 }
-                mMain.post(() -> cb.onFinished(false, "Timed out waiting for LLama server to finish loading GGUF"));
+                postMain(() -> cb.onFinished(false, "Timed out waiting for LLama server to finish loading GGUF"));
             } catch (Throwable t) {
                 mLoadedModelPath = null;
-                mMain.post(() -> cb.onFinished(false, "Failed starting LLama: " + t.getMessage()));
+                postMain(() -> cb.onFinished(false, "Failed starting LLama: " + t.getMessage()));
             }
         });
     }
@@ -953,7 +965,7 @@ public final class StudioLlamaBackend {
                         // Seamless Cloud fallback for Copilot when local LLama isn't warm
                         StudioAiConfig.EffectiveCloudConfig cloud = StudioAiConfig.resolveEffectiveCloudConfig(context);
                         if (cloud.apiKey.isEmpty()) {
-                            mMain.post(() -> cb.onResult(null, "Local LLama server not running"));
+                            postMain(() -> cb.onResult(null, "Local LLama server not running"));
                             return;
                         }
                         baseUrl = cloud.baseUrl;
@@ -961,13 +973,13 @@ public final class StudioLlamaBackend {
                         apiKey = cloud.apiKey;
                         bypassProxy = StudioAiConfig.isPrivateOrLocalUrl(baseUrl);
                     } else {
-                        mMain.post(() -> cb.onResult(null, "Local LLama server not running"));
+                        postMain(() -> cb.onResult(null, "Local LLama server not running"));
                         return;
                     }
                 } else {
                     StudioAiConfig.EffectiveCloudConfig cloud = StudioAiConfig.resolveEffectiveCloudConfig(context);
                     if (cloud.apiKey.isEmpty()) {
-                        mMain.post(() -> cb.onResult(null, "Cloud API key not set"));
+                        postMain(() -> cb.onResult(null, "Cloud API key not set"));
                         return;
                     }
                     baseUrl = cloud.baseUrl;
@@ -1013,7 +1025,7 @@ public final class StudioLlamaBackend {
 
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
-                    mMain.post(() -> cb.onResult(null, "HTTP " + code));
+                    postMain(() -> cb.onResult(null, "HTTP " + code));
                     return;
                 }
                 String raw = readStreamAllLarge(conn.getInputStream());
@@ -1027,10 +1039,10 @@ public final class StudioLlamaBackend {
                     }
                 }
                 final String finalContent = content;
-                mMain.post(() -> cb.onResult(finalContent.isEmpty() ? null : finalContent,
+                postMain(() -> cb.onResult(finalContent.isEmpty() ? null : finalContent,
                     finalContent.isEmpty() ? "Empty reply" : null));
             } catch (Throwable t) {
-                mMain.post(() -> cb.onResult(null, t.getMessage()));
+                postMain(() -> cb.onResult(null, t.getMessage()));
             } finally {
                 if (conn != null) conn.disconnect();
             }
@@ -1045,7 +1057,7 @@ public final class StudioLlamaBackend {
                                             @NonNull StreamCallback cb) {
         if (isRequestCancelled(reqSeq)) return;
         if (!StudioAiConfig.isLlamaBinaryInstalled()) {
-            mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("LLama engine is not installed yet. Tap 'Config' → 'Engine' → 'Install LLama', or switch to Cloud."); });
+            postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("LLama engine is not installed yet. Tap 'Config' → 'Engine' → 'Install LLama', or switch to Cloud."); });
             return;
         }
         String modelPath = StudioAiConfig.getActiveGgufPath(context);
@@ -1056,7 +1068,7 @@ public final class StudioLlamaBackend {
                 StudioAiConfig.setActiveGgufPath(context, modelPath);
             } else {
                 StudioAiConfig.setActiveGgufPath(context, "");
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("No GGUF model loaded yet. Tap 'Config' → 'Models' to download or import any .gguf file."); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("No GGUF model loaded yet. Tap 'Config' → 'Models' to download or import any .gguf file."); });
                 return;
             }
         }
@@ -1083,7 +1095,7 @@ public final class StudioLlamaBackend {
             }
             if (isRequestCancelled(reqSeq)) return;
             if (!startedOk[0]) {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(startErr[0]); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(startErr[0]); });
                 return;
             }
         }
@@ -1118,7 +1130,7 @@ public final class StudioLlamaBackend {
             if (isRequestCancelled(reqSeq)) return;
             String endpoint = baseUrl.endsWith("/") ? baseUrl + "chat/completions" : baseUrl + "/chat/completions";
             if (!isLocal && apiKey.isEmpty()) {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' → 'Auto-Fetch Key' or enter your API key."); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("Cloud API key not configured. Tap 'Config' → 'Cloud' → 'Auto-Fetch Key' or enter your API key."); });
                 return;
             }
 
@@ -1180,7 +1192,7 @@ public final class StudioLlamaBackend {
             if (code < 200 || code >= 300) {
                 String errBody = readStreamAll(conn.getErrorStream());
                 String msg = "AI backend HTTP " + code + (errBody.isEmpty() ? "" : ": " + trimEllipsis(errBody, 180));
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(msg); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError(msg); });
                 return;
             }
 
@@ -1213,7 +1225,7 @@ public final class StudioLlamaBackend {
                                         full.append(piece);
                                         final String d = piece;
                                         final String snap = full.toString();
-                                        mMain.post(() -> {
+                                        postMain(() -> {
                                             if (!isRequestCancelled(reqSeq)) cb.onToken(d, snap);
                                         });
                                     }
@@ -1232,7 +1244,7 @@ public final class StudioLlamaBackend {
                                     if (!content.isEmpty()) {
                                         full.append(content);
                                         final String snap = full.toString();
-                                        mMain.post(() -> {
+                                        postMain(() -> {
                                             if (!isRequestCancelled(reqSeq)) cb.onToken(content, snap);
                                         });
                                     }
@@ -1246,13 +1258,13 @@ public final class StudioLlamaBackend {
             if (isRequestCancelled(reqSeq)) return;
             final String result = full.toString().trim();
             if (result.isEmpty()) {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI returned an empty response."); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI returned an empty response."); });
             } else {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onComplete(result); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onComplete(result); });
             }
         } catch (Throwable t) {
             if (!isRequestCancelled(reqSeq)) {
-                mMain.post(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI request failed: " + t.getMessage()); });
+                postMain(() -> { if (!isRequestCancelled(reqSeq)) cb.onError("AI request failed: " + t.getMessage()); });
             }
         } finally {
             if (mActiveChatConn == conn) mActiveChatConn = null;

@@ -27,7 +27,6 @@ public final class StudioQuickSettingsTiles {
     public static final String EXTRA_STUDIO_QUICK_ACTION = "com.termux.studio.QUICK_ACTION";
     public static final String ACTION_LAUNCH_X11 = "launch_x11";
     public static final String ACTION_OPEN_PRIVILEGE = "open_privilege";
-    public static final String ACTION_OPEN_DOCTOR = "open_doctor";
     public static final String ACTION_OPEN_TUNNELS = "open_tunnels";
     public static final String ACTION_OPEN_CLIPBOARD = "open_clipboard";
     public static final String ACTION_OPEN_VAULT = "open_vault";
@@ -132,13 +131,11 @@ public final class StudioQuickSettingsTiles {
         @Override
         public void onClick() {
             super.onClick();
-            if (StudioPhantomKillerManager.isShizukuReady()) {
-                refreshTile();
-                launchActivityFromTile(this, buildQuickActionIntent(this, ACTION_OPEN_DOCTOR), 7102);
-            } else {
+            if (!StudioPhantomKillerManager.isShizukuReady()) {
                 WirelessAdbEngine.autoConnectIfPossible(getApplicationContext());
-                launchActivityFromTile(this, buildQuickActionIntent(this, ACTION_OPEN_PRIVILEGE), 7103);
             }
+            refreshTile();
+            launchActivityFromTile(this, buildQuickActionIntent(this, ACTION_OPEN_PRIVILEGE), 7103);
         }
 
         private void refreshTile() {

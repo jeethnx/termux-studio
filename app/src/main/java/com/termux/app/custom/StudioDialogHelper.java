@@ -90,6 +90,14 @@ public final class StudioDialogHelper {
             android.graphics.drawable.InsetDrawable insetBg =
                 new android.graphics.drawable.InsetDrawable(surface, insetH, insetV, insetH, insetV);
             window.setBackgroundDrawable(insetBg);
+
+            // Cap dialog width on unfolded foldables (e.g., Pixel 11 Pro Fold) / tablets so dialogs stay crisp & centered
+            android.util.DisplayMetrics dm = context.getResources().getDisplayMetrics();
+            int screenWidthDp = context.getResources().getConfiguration().screenWidthDp;
+            int maxW = StudioFoldableSupport.computeDialogMaxWidthPx(dm.widthPixels, screenWidthDp, dm.density);
+            if (maxW > 0) {
+                window.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
         }
 
         StudioFontHelper.applyToDialog(context, dialog);

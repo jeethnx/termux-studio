@@ -204,11 +204,41 @@ public class NativeUpgradeController {
 
         checkBiometricLock();
         applyHudPreferences();
+        applyFoldableLayout(mActivity.getResources().getConfiguration());
         applyTurboWakeLock();
         refreshStatusIcons();
         View rootForGesture = mActivity.findViewById(R.id.activity_termux_root_relative_layout);
         if (rootForGesture != null) {
             rootForGesture.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateRightEdgeGestureExclusion());
+        }
+    }
+
+    /** Adapts HUD padding, navigation drawer width, AI split sidebar, and edge gestures on fold/unfold. */
+    public void onConfigurationChanged(@NonNull android.content.res.Configuration newConfig) {
+        applyFoldableLayout(newConfig);
+        if (mAiPanelController != null) {
+            mAiPanelController.onConfigurationChanged(newConfig);
+        }
+        mMainHandler.post(this::updateRightEdgeGestureExclusion);
+    }
+
+    private void applyFoldableLayout(@Nullable android.content.res.Configuration config) {
+        if (config == null) return;
+        float density = mActivity.getResources().getDisplayMetrics().density;
+        int screenWidthDp = config.screenWidthDp;
+
+        if (mWelcomeHud != null) {
+            int padH = StudioFoldableSupport.computeHudHorizontalPaddingPx(screenWidthDp, density);
+            mWelcomeHud.setPaddingRelative(padH, mWelcomeHud.getPaddingTop(), padH, mWelcomeHud.getPaddingBottom());
+        }
+
+        View leftDrawer = mActivity.findViewById(R.id.left_drawer);
+        if (leftDrawer != null && leftDrawer.getLayoutParams() != null) {
+            int desiredDrawerW = StudioFoldableSupport.computeDrawerWidthPx(screenWidthDp, density);
+            if (leftDrawer.getLayoutParams().width != desiredDrawerW) {
+                leftDrawer.getLayoutParams().width = desiredDrawerW;
+                leftDrawer.requestLayout();
+            }
         }
     }
 
@@ -462,6 +492,13 @@ public class NativeUpgradeController {
                 return true;
             });
         }
+        android.widget.ImageButton quickCommandsInfoBtn = mWelcomeHud.findViewById(R.id.hud_quick_commands_info_btn);
+        if (quickCommandsInfoBtn != null) {
+            StudioThemeEngine.Palette p = StudioThemeEngine.getActivePalette(mActivity);
+            ImageViewCompat.setImageTintList(quickCommandsInfoBtn, ColorStateList.valueOf(p.primaryLight));
+            quickCommandsInfoBtn.setOnClickListener(v -> StudioQuickCommandsDialog.show(mActivity));
+        }
+
         View repoRefreshBtn = mWelcomeHud.findViewById(R.id.hud_repo_refresh_btn);
         if (repoRefreshBtn != null) {
             repoRefreshBtn.setOnClickListener(v -> {

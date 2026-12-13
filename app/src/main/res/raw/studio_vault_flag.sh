@@ -1,5 +1,6 @@
 # Termux Studio Secret Vault -v Flag Shell Hook
 # Auto-managed by Termux Studio; sourced from bash.bashrc and distro studio_native_env.sh.
+[ -n "${BASH_VERSION:-}" ] || return 0
 
 _studio_vault_is_stub() {
   local f="$1"

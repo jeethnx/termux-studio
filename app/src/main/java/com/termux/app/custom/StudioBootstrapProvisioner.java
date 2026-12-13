@@ -61,6 +61,7 @@ public final class StudioBootstrapProvisioner {
         final Context appContext = context.getApplicationContext();
         sProvisionExecutor.execute(() -> {
             try {
+                com.termux.app.TermuxInstaller.runBootstrapSecondStageIfNeeded(appContext);
                 SystemTelemetryHelper.silenceLegacyMotd();
                 setupBashBashrc();
 
@@ -179,7 +180,7 @@ public final class StudioBootstrapProvisioner {
         }
     }
 
-    public static void setupBashBashrc() {
+    public static synchronized void setupBashBashrc() {
         try {
             if (!new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/dpkg").exists()) return;
             File etcDir = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/etc");
@@ -192,11 +193,11 @@ public final class StudioBootstrapProvisioner {
                 "case \"$PWD\" in /data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home*|" + TermuxConstants.TERMUX_HOME_DIR_PATH + ") cd \"$HOME\" 2>/dev/null ;; esac\n" +
                 "__studio_precmd() { local rc=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$rc\"; }\n" +
                 "case \";${PROMPT_COMMAND:-};\" in *\";__studio_precmd;\"*) ;; *) PROMPT_COMMAND=\"__studio_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}\" ;; esac\n" +
-                "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n" +
-                "export PS0=$'\\033]133;C\\007'\n" +
+                "PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n" +
+                "PS0=$'\\033]133;C\\007'\n" +
                 "alias termux-change-repo=\"am broadcast -a com.termux.action.CHANGE_REPO -p " + TermuxConstants.TERMUX_PACKAGE_NAME + " >/dev/null 2>&1 || true\"\n" +
-                "if [ -f \"$PREFIX/etc/profile.d/studio_autocorrect.sh\" ]; then source \"$PREFIX/etc/profile.d/studio_autocorrect.sh\"; fi\n" +
-                "if [ -f \"$PREFIX/etc/profile.d/studio_vault_flag.sh\" ]; then source \"$PREFIX/etc/profile.d/studio_vault_flag.sh\"; fi\n" +
+                "if [ -f \"$PREFIX/etc/termux-studio/studio_autocorrect.sh\" ]; then source \"$PREFIX/etc/termux-studio/studio_autocorrect.sh\"; fi\n" +
+                "if [ -f \"$PREFIX/etc/termux-studio/studio_vault_flag.sh\" ]; then source \"$PREFIX/etc/termux-studio/studio_vault_flag.sh\"; fi\n" +
                 "# <<< TERMUX STUDIO CANONICAL HOME <<<\n";
 
             String existingContent = "";
@@ -231,12 +232,7 @@ public final class StudioBootstrapProvisioner {
 
             String newContent = existingContent.trim() + "\n\n" + block;
             if (!newContent.equals(originalContent)) {
-                try (FileOutputStream out = new FileOutputStream(bashrcFile, false)) {
-                    out.write(newContent.getBytes(StandardCharsets.UTF_8));
-                }
-                try {
-                    android.system.Os.chmod(bashrcFile.getAbsolutePath(), 0644);
-                } catch (Throwable ignored) {}
+                StudioBridgeSupport.writeFile(bashrcFile, newContent.getBytes(StandardCharsets.UTF_8), 0644);
             }
 
             // Also add lightweight Zsh preexec/precmd OSC 133 hooks if zsh is installed.
@@ -292,13 +288,8 @@ public final class StudioBootstrapProvisioner {
                 "if command -v eza >/dev/null 2>&1; then alias ll='eza -la'; else alias ll='ls -la'; fi\n" +
                 "if command -v bat >/dev/null 2>&1; then alias cat='bat --paging=never --style=plain'; else unalias cat 2>/dev/null || true; fi\n" +
                 "if [ \"$PWD\" = \"/data/user/0/" + TermuxConstants.TERMUX_PACKAGE_NAME + "/files/home\" ]; then cd \"" + TermuxConstants.TERMUX_HOME_DIR_PATH + "\"; fi\n" +
-                "export PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'\n";
-            try (FileOutputStream out = new FileOutputStream(aliasesFile)) {
-                out.write(script.getBytes(StandardCharsets.UTF_8));
-            }
-            try {
-                android.system.Os.chmod(aliasesFile.getAbsolutePath(), 0644);
-            } catch (Throwable ignored) {}
+                "if [ -n \"${BASH_VERSION:-}\" ]; then PS1='\\['\"\\e[38;5;254m\"'\\]\\w\\['\"\\e[0m\"'\\] \\$ \\['\"\\e]133;B\\a\"'\\]'; fi\n";
+            StudioBridgeSupport.writeFile(aliasesFile, script.getBytes(StandardCharsets.UTF_8), 0644);
             
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed to write studio_aliases.sh: " + t.getMessage());

@@ -307,6 +307,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mHintModeController = new com.termux.app.custom.StudioHintModeController(this);
         com.termux.app.custom.StudioDynamicShortcuts.syncDynamicShortcuts(this);
         com.termux.app.custom.StudioClipboardManager.getInstance(this).startMonitoring();
+        com.termux.app.custom.StudioAiAppOptimizer.autoTuneLocalAiForDevice(this, false);
+        com.termux.app.custom.StudioAiHealthMonitor.schedulePeriodicAudit(this);
+        com.termux.app.custom.StudioAiHealthMonitor.scheduleStartupAuditIfDue(this);
 
         // Global boot loading overlay: show loading screen on cold boot, then drop into shell prompt once ready.
         if (!mIsActivityRecreated) {
@@ -527,9 +530,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                 case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_PRIVILEGE:
                     com.termux.app.custom.StudioNativeAuthority.showAuthorityDashboardDialog(this);
                     break;
-                case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_DOCTOR:
-                    com.termux.app.custom.StudioDiagnosticsDoctor.showDiagnosticsDialog(this);
-                    break;
                 case com.termux.app.custom.StudioQuickSettingsTiles.ACTION_OPEN_TUNNELS:
                     com.termux.app.custom.StudioTunnelManager.showTunnelManagerDialog(this);
                     break;
@@ -648,7 +648,20 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (mTerminalView != null) mTerminalView.onScreenUpdated();
+        if (mNativeUpgradeController != null) {
+            mNativeUpgradeController.onConfigurationChanged(newConfig);
+        }
+        if (mTermuxActivityRootView != null) {
+            androidx.core.view.ViewCompat.requestApplyInsets(mTermuxActivityRootView);
+        }
+        if (mTerminalView != null) {
+            mTerminalView.post(() -> {
+                if (mTerminalView != null) {
+                    mTerminalView.updateSize();
+                    mTerminalView.onScreenUpdated();
+                }
+            });
+        }
     }
 
     @Override

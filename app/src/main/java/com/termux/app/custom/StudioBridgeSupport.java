@@ -64,13 +64,29 @@ final class StudioBridgeSupport {
         return new File(PREFIX_PATH, "bin");
     }
 
-    /** Write {@code content} to {@code file} and restrict it to the owner ({@code chmod mode}). */
+    /** Atomically writes {@code content} to {@code file} via a sibling temp file and applies {@code chmod mode}. */
     static boolean writeFile(@NonNull File file, @NonNull byte[] content, int mode) {
         try {
-            try (OutputStream out = new FileOutputStream(file, false)) {
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            File tmp = new File(parent, "." + file.getName() + ".tmp." + Thread.currentThread().getId() + "." + System.nanoTime());
+            try (OutputStream out = new FileOutputStream(tmp, false)) {
                 out.write(content);
             }
-            Os.chmod(file.getAbsolutePath(), mode);
+            try {
+                Os.chmod(tmp.getAbsolutePath(), mode);
+            } catch (Throwable ignored) {}
+            if (!tmp.renameTo(file)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                try (OutputStream out = new FileOutputStream(file, false)) {
+                    out.write(content);
+                }
+                Os.chmod(file.getAbsolutePath(), mode);
+            }
             return true;
         } catch (Throwable t) {
             Logger.logWarn(LOG_TAG, "Failed to write " + file.getAbsolutePath() + ": " + t.getMessage());

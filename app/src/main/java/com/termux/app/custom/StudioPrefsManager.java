@@ -67,6 +67,27 @@ public final class StudioPrefsManager {
     public static final String FONT_MONOSPACE = "monospace";
     public static final String FONT_SYSTEM = "system";
 
+    public static final String KEY_STUDIO_TERMINAL_FONT_SIZE = "studio_terminal_font_size";
+    public static final int TERMINAL_FONT_MIN_PT = 6;
+    public static final int TERMINAL_FONT_MAX_PT = 32;
+    public static final int TERMINAL_FONT_DEFAULT_PT = 12;
+
+    /** Converts a Settings slider value in pt (6..32) to Termux terminal font size in pixels. */
+    public static int fontPtToPx(int pt, float density, int minPx, int maxPx) {
+        int clampedPt = Math.max(TERMINAL_FONT_MIN_PT, Math.min(TERMINAL_FONT_MAX_PT, pt));
+        float safeDensity = density > 0.5f ? density : 1.0f;
+        int px = Math.round(clampedPt * safeDensity);
+        if (px % 2 == 1 && px + 1 <= maxPx) px++;
+        return Math.max(minPx, Math.min(maxPx, px));
+    }
+
+    /** Converts Termux terminal font size in pixels back to the Settings slider pt range (6..32). */
+    public static int fontPxToPt(int px, float density) {
+        float safeDensity = density > 0.5f ? density : 1.0f;
+        int pt = Math.round(px / safeDensity);
+        return Math.max(TERMINAL_FONT_MIN_PT, Math.min(TERMINAL_FONT_MAX_PT, pt));
+    }
+
     public static final String DISTRO_NATIVE = "native";
 
     /** Non-native proot-distro environments. Also guards against shell injection in launch commands. */

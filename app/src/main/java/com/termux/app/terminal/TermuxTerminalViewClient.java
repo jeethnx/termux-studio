@@ -114,6 +114,11 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
      * Should be called when mActivity.onResume() is called
      */
     public void onResume() {
+        // Re-apply font size in case it was adjusted via the Settings slider.
+        if (mActivity.getTerminalView() != null && mActivity.getPreferences() != null) {
+            mActivity.getTerminalView().setTextSize(mActivity.getPreferences().getFontSize());
+        }
+
         // Show the soft keyboard if required
         setSoftKeyboardState(true, mActivity.isActivityRecreated());
 

@@ -18,6 +18,19 @@
             app:useSimpleSummaryProvider="true"
             app:iconSpaceReserved="false" />
 
+        <SeekBarPreference
+            app:key="studio_terminal_font_size"
+            app:title="Terminal Font Size"
+            app:summary="Drag to adjust terminal text size"
+            app:min="6"
+            android:max="32"
+            app:defaultValue="12"
+            app:seekBarIncrement="1"
+            app:showSeekBarValue="true"
+            app:updatesContinuously="true"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
         <ListPreference
             app:key="studio_accent_palette"
             app:title="@string/studio_accent_palette_title"
@@ -271,6 +284,39 @@
             app:persistent="false"
             app:iconSpaceReserved="false" />
 
+        <SwitchPreferenceCompat
+            app:key="studio_ai_health_monitor_enabled"
+            app:title="AI App Health Monitor"
+            app:summary="Periodically audits every module, bridge &amp; process in the background and reports to your loaded AI on request"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SeekBarPreference
+            app:key="studio_ai_health_interval_hours"
+            app:title="AI Health Audit Interval (Hours)"
+            app:summary="How often the AI Health Monitor runs a global system-wide module check"
+            app:defaultValue="4"
+            app:min="1"
+            android:max="24"
+            app:showSeekBarValue="true"
+            app:dependency="studio_ai_health_monitor_enabled"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreferenceCompat
+            app:key="studio_ai_health_autofix_enabled"
+            app:title="AI Health Auto-Fix"
+            app:summary="Automatically restart dead bridges, restore wrappers, clean stale temp files &amp; tune local AI hardware settings"
+            app:defaultValue="true"
+            app:dependency="studio_ai_health_monitor_enabled"
+            app:iconSpaceReserved="false" />
+
+        <Preference
+            app:key="studio_ai_health_report_now"
+            app:title="AI Health Status &amp; Manual Audit"
+            app:summary="Run a global check now or request a status report from your loaded AI"
+            app:persistent="false"
+            app:iconSpaceReserved="false" />
+
         <Preference
             app:key="studio_launch_x11_btn"
             app:title="Launch Native X11 Desktop (XFCE4)"
@@ -334,13 +380,6 @@
             app:key="studio_one_tap_admin"
             app:title="Admin Privileges"
             app:summary="Grant or revoke Device Admin privileges directly inside Termux Studio"
-            app:persistent="false"
-            app:iconSpaceReserved="false" />
-
-        <Preference
-            app:key="studio_diagnostics_doctor"
-            app:title="Live Diagnostics &amp; Bridge Watchdog"
-            app:summary="Hardware telemetry, 16KB page check, Samsung/Pixel background health, bridge restart &amp; process guard (studio-doctor)"
             app:persistent="false"
             app:iconSpaceReserved="false" />
 

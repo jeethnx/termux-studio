@@ -84,7 +84,7 @@ public final class StudioErrorLogManager {
 
     private static final String PREF_KEY_ENABLED = "studio_error_log_recording_enabled";
     private static final int MAX_ENTRIES = 300;
-    private static final long TAIL_POLL_MS = 450L;
+    private static final long TAIL_POLL_MS = 1000L;
     private static final long DEDUP_WINDOW_MS = 4000L;
 
     private static final Pattern MAJOR_PATTERN = Pattern.compile(
@@ -116,7 +116,11 @@ public final class StudioErrorLogManager {
     private final Context mContext;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> mListeners = new CopyOnWriteArrayList<>();
-    private final ScheduledExecutorService mExecutor = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService mExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "StudioErrorLogTailer");
+        t.setDaemon(true);
+        return t;
+    });
     private final List<Entry> mEntries = new ArrayList<>();
     private final Map<String, Long> mRecentDedup = new LinkedHashMap<String, Long>(64, 0.75f, true) {
         @Override

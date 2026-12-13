@@ -36,19 +36,19 @@ public final class StudioDynamicShortcuts {
                 .setRank(0)
                 .build();
 
-            ShortcutInfoCompat doctor = new ShortcutInfoCompat.Builder(appCtx, "studio_dyn_doctor")
-                .setShortLabel("Diagnostics")
-                .setLongLabel("System & Bridge Watchdog")
-                .setIcon(IconCompat.createWithResource(appCtx, R.drawable.ic_status_error_log))
-                .setIntent(StudioQuickSettingsTiles.buildQuickActionIntent(appCtx, StudioQuickSettingsTiles.ACTION_OPEN_DOCTOR))
-                .setRank(1)
-                .build();
-
             ShortcutInfoCompat tunnels = new ShortcutInfoCompat.Builder(appCtx, "studio_dyn_tunnels")
                 .setShortLabel("Port Tunnels")
                 .setLongLabel("Local Port Forwarder & Tunnels")
                 .setIcon(IconCompat.createWithResource(appCtx, R.drawable.ic_status_server))
                 .setIntent(StudioQuickSettingsTiles.buildQuickActionIntent(appCtx, StudioQuickSettingsTiles.ACTION_OPEN_TUNNELS))
+                .setRank(1)
+                .build();
+
+            ShortcutInfoCompat clipboard = new ShortcutInfoCompat.Builder(appCtx, "studio_dyn_clipboard")
+                .setShortLabel("Clipboard")
+                .setLongLabel("Clipboard History & Secret Guard")
+                .setIcon(IconCompat.createWithResource(appCtx, R.drawable.ic_status_vault))
+                .setIntent(StudioQuickSettingsTiles.buildQuickActionIntent(appCtx, StudioQuickSettingsTiles.ACTION_OPEN_CLIPBOARD))
                 .setRank(2)
                 .build();
 
@@ -60,7 +60,7 @@ public final class StudioDynamicShortcuts {
                 .setRank(3)
                 .build();
 
-            List<ShortcutInfoCompat> list = Arrays.asList(x11, doctor, tunnels, vault);
+            List<ShortcutInfoCompat> list = Arrays.asList(x11, tunnels, clipboard, vault);
             ShortcutManagerCompat.setDynamicShortcuts(appCtx, list);
         } catch (Throwable t) {
             Logger.logDebug(LOG_TAG, "Dynamic shortcuts sync skipped: " + t.getMessage());
@@ -69,12 +69,14 @@ public final class StudioDynamicShortcuts {
 
     /** Reports shortcut usage to Android's launcher ranking service (Samsung One UI &amp; Pixel Launcher). */
     public static void reportQuickActionUsed(@NonNull Context context, @NonNull String quickAction) {
-        String id = null;
-        if (StudioQuickSettingsTiles.ACTION_LAUNCH_X11.equals(quickAction)) id = "studio_dyn_x11";
-        else if (StudioQuickSettingsTiles.ACTION_OPEN_DOCTOR.equals(quickAction)) id = "studio_dyn_doctor";
-        else if (StudioQuickSettingsTiles.ACTION_OPEN_TUNNELS.equals(quickAction)) id = "studio_dyn_tunnels";
-        else if (StudioQuickSettingsTiles.ACTION_OPEN_VAULT.equals(quickAction)) id = "studio_dyn_vault";
-        if (id == null) return;
+        String id;
+        switch (quickAction) {
+            case StudioQuickSettingsTiles.ACTION_LAUNCH_X11: id = "studio_dyn_x11"; break;
+            case StudioQuickSettingsTiles.ACTION_OPEN_TUNNELS: id = "studio_dyn_tunnels"; break;
+            case StudioQuickSettingsTiles.ACTION_OPEN_CLIPBOARD: id = "studio_dyn_clipboard"; break;
+            case StudioQuickSettingsTiles.ACTION_OPEN_VAULT: id = "studio_dyn_vault"; break;
+            default: return;
+        }
         try {
             ShortcutManagerCompat.reportShortcutUsed(context.getApplicationContext(), id);
         } catch (Throwable ignored) {}

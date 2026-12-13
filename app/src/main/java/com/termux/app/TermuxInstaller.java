@@ -56,7 +56,7 @@ import static com.termux.shared.termux.TermuxConstants.TERMUX_STAGING_PREFIX_DIR
  * <p/>
  * (5.2) For every other zip entry, extract it into $STAGING_PREFIX and set execute permissions if necessary.
  */
-final class TermuxInstaller {
+public final class TermuxInstaller {
 
     private static final String LOG_TAG = "TermuxInstaller";
 
@@ -233,6 +233,10 @@ final class TermuxInstaller {
                     // Recreate env file since termux prefix was wiped earlier
                     TermuxShellEnvironment.writeEnvironmentToFile(activity);
 
+                    // Execute Termux bootstrap second stage silently during bootstrap installation so the
+                    // profile.d fallback script never dumps postinst output into the user's first shell.
+                    runBootstrapSecondStageIfNeeded(activity);
+
                     // Prepare clean shell defaults on this background thread before spawning the first session
                     // so the initial boot opens cleanly with MOTD silenced and studio hooks ready.
                     com.termux.app.custom.SystemTelemetryHelper.silenceLegacyMotd();
@@ -386,6 +390,121 @@ final class TermuxInstaller {
                 }
             }
         }.start();
+    }
+
+    /**
+     * Runs Termux's bootstrap second-stage script silently in the background (if present and not
+     * already completed) and removes {@code etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh}
+     * so interactive login shells drop cleanly to {@code ~ $} without dumping postinst output.
+     */
+    public static synchronized void runBootstrapSecondStageIfNeeded(Context context) {
+        if (context == null) return;
+        File prefixDir = new File(TERMUX_PREFIX_DIR_PATH);
+        if (!new File(prefixDir, "bin/bash").exists()) return;
+
+        File secondStageScript = new File(prefixDir,
+            "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh");
+        File lockFile = new File(prefixDir,
+            "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh.lock");
+        File fallbackProfileScript = new File(prefixDir,
+            "etc/profile.d/01-termux-bootstrap-second-stage-fallback.sh");
+
+        boolean lockExists = false;
+        try {
+            Os.lstat(lockFile.getAbsolutePath());
+            lockExists = true;
+        } catch (Throwable ignored) {}
+
+        if (lockExists) {
+            if (fallbackProfileScript.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                fallbackProfileScript.delete();
+            }
+            return;
+        }
+
+        if (!secondStageScript.isFile()) {
+            if (fallbackProfileScript.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                fallbackProfileScript.delete();
+            }
+            return;
+        }
+
+        try {
+            //noinspection OctalInteger
+            Os.chmod(secondStageScript.getAbsolutePath(), 0700);
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            secondStageScript.setExecutable(true, true);
+        }
+
+        Process proc = null;
+        try {
+            Logger.logInfo(LOG_TAG, "Running Termux bootstrap second stage silently...");
+            ProcessBuilder pb = new ProcessBuilder(
+                new File(prefixDir, "bin/bash").getAbsolutePath(),
+                secondStageScript.getAbsolutePath()
+            );
+            java.util.HashMap<String, String> env =
+                new TermuxShellEnvironment().getEnvironment(context, false);
+            env.remove("LD_PRELOAD");
+            pb.environment().clear();
+            pb.environment().putAll(env);
+            pb.directory(new File(TermuxConstants.TERMUX_HOME_DIR_PATH));
+            pb.redirectErrorStream(true);
+            proc = pb.start();
+            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (output.length() < 16384) {
+                        output.append(line).append('\n');
+                    }
+                }
+            }
+            boolean finished;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finished = proc.waitFor(60, java.util.concurrent.TimeUnit.SECONDS);
+                if (!finished) {
+                    proc.destroyForcibly();
+                }
+            } else {
+                proc.waitFor();
+                finished = true;
+            }
+            if (!finished) {
+                Logger.logWarn(LOG_TAG, "Bootstrap second stage timed out after 60s");
+            } else {
+                int exitCode = proc.exitValue();
+                if (exitCode == 0) {
+                    Logger.logInfo(LOG_TAG, "Bootstrap second stage completed silently (exit 0).");
+                    if (fallbackProfileScript.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        fallbackProfileScript.delete();
+                    }
+                } else {
+                    Logger.logWarn(LOG_TAG, "Bootstrap second stage exited with code " + exitCode + ":\n" + output);
+                    // Even on non-zero exit, if the script created its lock symlink, remove the fallback
+                    // script so it cannot spam future interactive shells.
+                    try {
+                        Os.lstat(lockFile.getAbsolutePath());
+                        if (fallbackProfileScript.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            fallbackProfileScript.delete();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable t) {
+            Logger.logWarn(LOG_TAG, "Failed running bootstrap second stage silently: " + t.getMessage());
+        } finally {
+            if (proc != null) {
+                try { proc.destroy(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static Error ensureDirectoryExists(File directory) {

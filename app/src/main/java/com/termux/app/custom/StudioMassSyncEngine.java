@@ -883,10 +883,10 @@ public final class StudioMassSyncEngine {
         sb.append("==========================================").append("\n\n");
 
         sb.append("[1] TRACKED ENVIRONMENT INVENTORY:\n");
-        sb.append("  + APT Packages Installed: ").append(afterMap.size()).append("\n");
-        sb.append("  + CLI Tools in $PREFIX/bin: ").append(snapshot.binCount).append("\n");
-        sb.append("  + Python pip Packages: ").append(snapshot.pipPackages.size()).append("\n");
-        sb.append("  + Global npm Packages: ").append(snapshot.npmPackages.size()).append("\n");
+        sb.append("  + APT Packages Installed: ").append(afterMap.size()).append(" packages (total count)\n");
+        sb.append("  + CLI Tools in $PREFIX/bin: ").append(snapshot.binCount).append(" binaries\n");
+        sb.append("  + Python pip Packages: ").append(snapshot.pipPackages.size()).append(" packages\n");
+        sb.append("  + Global npm Packages: ").append(snapshot.npmPackages.size()).append(" packages\n");
         sb.append("  + Saved Inventory: ~/.studio_installed_inventory.json\n\n");
 
         sb.append("[2] VERIFIED REPOSITORY STATUS:\n");

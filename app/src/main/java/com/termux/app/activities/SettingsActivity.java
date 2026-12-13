@@ -222,6 +222,7 @@ public class SettingsActivity extends AppCompatActivity {
                 if (usbPref != null) updateUsbOtgSummary(usbPref, context);
                 Preference wirelessPref = findPreference("studio_wireless_adb_pair");
                 if (wirelessPref != null) updateWirelessAdbSummary(wirelessPref, context);
+                syncTerminalFontSizeSlider(context);
             }
         }
 
@@ -310,6 +311,7 @@ public class SettingsActivity extends AppCompatActivity {
                 });
             }
             
+            configureTerminalFontSizePreference(context);
             configureAppLockPreferences(context);
             configureNativeUpgradePreferences(context);
 
@@ -323,6 +325,44 @@ public class SettingsActivity extends AppCompatActivity {
                     configureAboutPreference(context);
                 }
             }.start();
+        }
+
+        private void configureTerminalFontSizePreference(@NonNull Context context) {
+            androidx.preference.SeekBarPreference fontSlider = findPreference(StudioPrefsManager.KEY_STUDIO_TERMINAL_FONT_SIZE);
+            if (fontSlider == null) return;
+            fontSlider.setMin(StudioPrefsManager.TERMINAL_FONT_MIN_PT);
+            fontSlider.setMax(StudioPrefsManager.TERMINAL_FONT_MAX_PT);
+            fontSlider.setSeekBarIncrement(1);
+            fontSlider.setUpdatesContinuously(true);
+            syncTerminalFontSizeSlider(context);
+
+            fontSlider.setOnPreferenceChangeListener((preference, newValue) -> {
+                if (!(newValue instanceof Integer)) return false;
+                int newPt = (Integer) newValue;
+                com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences termuxPrefs =
+                    com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences.build(context);
+                if (termuxPrefs == null) return false;
+                int[] bounds = com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences.getDefaultFontSizes(context);
+                float density = context.getResources().getDisplayMetrics().density;
+                int newPx = StudioPrefsManager.fontPtToPx(newPt, density, bounds[1], bounds[2]);
+                termuxPrefs.setFontSize(newPx);
+                StudioPrefsManager.notifyConfigChanged();
+                fontSlider.setSummary(newPt + " pt (" + newPx + " px) \u2014 Live terminal text size");
+                return true;
+            });
+        }
+
+        private void syncTerminalFontSizeSlider(@NonNull Context context) {
+            androidx.preference.SeekBarPreference fontSlider = findPreference(StudioPrefsManager.KEY_STUDIO_TERMINAL_FONT_SIZE);
+            if (fontSlider == null) return;
+            com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences termuxPrefs =
+                com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences.build(context);
+            if (termuxPrefs == null) return;
+            int currentPx = termuxPrefs.getFontSize();
+            float density = context.getResources().getDisplayMetrics().density;
+            int currentPt = StudioPrefsManager.fontPxToPt(currentPx, density);
+            fontSlider.setValue(currentPt);
+            fontSlider.setSummary(currentPt + " pt (" + currentPx + " px) \u2014 Live terminal text size");
         }
 
         private void configureAppLockPreferences(@NonNull Context context) {
@@ -520,17 +560,6 @@ public class SettingsActivity extends AppCompatActivity {
                             activity,
                             () -> updateOneTapAdminSummary(oneTapAdminPref, activity)
                         );
-                    }
-                    return true;
-                });
-            }
-
-            Preference doctorPref = findPreference("studio_diagnostics_doctor");
-            if (doctorPref != null) {
-                doctorPref.setOnPreferenceClickListener(p -> {
-                    Activity activity = getActivity();
-                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                        com.termux.app.custom.StudioDiagnosticsDoctor.showDiagnosticsDialog(activity);
                     }
                     return true;
                 });
@@ -740,6 +769,49 @@ public class SettingsActivity extends AppCompatActivity {
                             );
                         }
                     }
+                    return true;
+                });
+            }
+
+            SwitchPreferenceCompat aiHealthToggle = findPreference(com.termux.app.custom.StudioAiHealthMonitor.PREF_ENABLED);
+            androidx.preference.SeekBarPreference aiHealthInterval = findPreference(com.termux.app.custom.StudioAiHealthMonitor.PREF_INTERVAL_HOURS);
+            SwitchPreferenceCompat aiHealthAutoFix = findPreference(com.termux.app.custom.StudioAiHealthMonitor.PREF_AUTOFIX_ENABLED);
+            Preference aiHealthReportPref = findPreference("studio_ai_health_report_now");
+            if (aiHealthReportPref != null) {
+                aiHealthReportPref.setSummary(com.termux.app.custom.StudioAiHealthMonitor.getSettingsSummary(context));
+                aiHealthReportPref.setOnPreferenceClickListener(p -> {
+                    Activity activity = getActivity();
+                    if (activity != null && !activity.isFinishing()) {
+                        com.termux.app.custom.StudioAiHealthMonitor.showHealthMonitorDialog(activity);
+                    }
+                    return true;
+                });
+            }
+            if (aiHealthToggle != null) {
+                aiHealthToggle.setOnPreferenceChangeListener((p, newVal) -> {
+                    boolean enabled = Boolean.TRUE.equals(newVal);
+                    com.termux.app.custom.StudioAiHealthMonitor.setEnabled(context, enabled);
+                    if (aiHealthReportPref != null) {
+                        aiHealthReportPref.setSummary(com.termux.app.custom.StudioAiHealthMonitor.getSettingsSummary(context));
+                    }
+                    return true;
+                });
+            }
+            if (aiHealthInterval != null) {
+                aiHealthInterval.setOnPreferenceChangeListener((p, newVal) -> {
+                    int hours = (newVal instanceof Number)
+                        ? ((Number) newVal).intValue()
+                        : com.termux.app.custom.StudioAiHealthMonitor.DEFAULT_INTERVAL_HOURS;
+                    com.termux.app.custom.StudioAiHealthMonitor.setIntervalHours(context, hours);
+                    if (aiHealthReportPref != null) {
+                        aiHealthReportPref.setSummary(com.termux.app.custom.StudioAiHealthMonitor.getSettingsSummary(context));
+                    }
+                    return true;
+                });
+            }
+            if (aiHealthAutoFix != null) {
+                aiHealthAutoFix.setOnPreferenceChangeListener((p, newVal) -> {
+                    com.termux.app.custom.StudioAiHealthMonitor.setAutoFixEnabled(context, Boolean.TRUE.equals(newVal));
                     return true;
                 });
             }

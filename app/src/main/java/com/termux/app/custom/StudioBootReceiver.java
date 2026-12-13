@@ -121,11 +121,12 @@ public final class StudioBootReceiver extends BroadcastReceiver {
         StudioProtectiveProxyServer.getInstance(context).ensureRunningIfEnabled();
         WirelessAdbEngine.autoConnectIfPossible(context);
 
-        // Re-schedule periodic mass sync alarm after reboot (SystemEventReceiver is non-exported).
+        // Re-schedule periodic mass sync & AI Health Monitor alarms after reboot.
         try {
             if (StudioPrefsManager.getSharedPreferences(context).getBoolean("studio_auto_mass_sync_enabled", true)) {
                 StudioMassSyncEngine.scheduleIntervalPolling(context);
             }
+            StudioAiHealthMonitor.schedulePeriodicAudit(context);
         } catch (Throwable ignored) {}
 
         // 2. Ensure ~/.termux/boot exists and scan scripts

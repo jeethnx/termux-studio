@@ -44,6 +44,14 @@ public class SystemEventReceiver extends BroadcastReceiver {
                     com.termux.app.custom.StudioMassSyncEngine.runFullAuditAndSync(context, false);
                 }
                 break;
+            case com.termux.app.custom.StudioAiHealthMonitor.ACTION_AI_HEALTH_AUDIT:
+                if (com.termux.app.custom.StudioAiHealthMonitor.isEnabled(context)) {
+                    com.termux.app.custom.StudioAiHealthMonitor.runGlobalAuditAsync(
+                        context,
+                        com.termux.app.custom.StudioAiHealthMonitor.isAutoFixEnabled(context),
+                        null);
+                }
+                break;
             case "com.termux.action.ADD_CHECKLIST_PKG":
                 if (intent.getStringExtra("pkg") != null) com.termux.app.custom.StudioUserPackagePlugin.addUserPackage(intent.getStringExtra("pkg"));
                 break;
@@ -59,6 +67,7 @@ public class SystemEventReceiver extends BroadcastReceiver {
                     .getBoolean("studio_auto_mass_sync_enabled", true)) {
                     com.termux.app.custom.StudioMassSyncEngine.scheduleIntervalPolling(context);
                 }
+                com.termux.app.custom.StudioAiHealthMonitor.schedulePeriodicAudit(context);
                 break;
             case Intent.ACTION_PACKAGE_ADDED:
             case Intent.ACTION_PACKAGE_REMOVED:

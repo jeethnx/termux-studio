@@ -138,30 +138,69 @@ public class StudioNativeUpgradesUnitTest {
     }
 
     @Test
-    public void diagnosticsDoctorParsesRssAndFormatsSamsungPixelReports() {
-        assertEquals(24576L, StudioDiagnosticsDoctor.parseVmRssKbLine("VmRSS:\t   24576 kB"));
-        assertEquals(0L, StudioDiagnosticsDoctor.parseVmRssKbLine(null));
-        assertEquals(0L, StudioDiagnosticsDoctor.parseVmRssKbLine("VmRSS: invalid"));
+    public void aiHealthMonitorClampsIntervalsScoresAndDetectsRequests() {
+        assertEquals(1, StudioAiHealthMonitor.clampIntervalHours(0));
+        assertEquals(1, StudioAiHealthMonitor.clampIntervalHours(-5));
+        assertEquals(4, StudioAiHealthMonitor.clampIntervalHours(4));
+        assertEquals(24, StudioAiHealthMonitor.clampIntervalHours(99));
 
-        StudioDiagnosticsDoctor.Snapshot pixelSnap = new StudioDiagnosticsDoctor.Snapshot(
-            "Google", "Pixel 9 Pro", "16", 36, "arm64-v8a", 16384L, 8, "8 cores (1.20–3.10 GHz)",
-            6400, 16384, false, 84, 31.2f, false, false, true, true, false, true,
-            Collections.singletonList(new StudioNativeServices.BridgeStatus("Shizuku / rish Bridge", true, 41234, "librish.so ELF • Shizuku ready")),
-            Collections.singletonList(new StudioDiagnosticsDoctor.ChildProcessInfo(4242, 12288, "bash -l")),
-            2
-        );
-        String pixelReport = StudioDiagnosticsDoctor.formatPlainReport(pixelSnap);
-        assertTrue(pixelReport.contains("16 KB page size"));
-        assertTrue(pixelReport.contains("Google Pixel tip"));
-        assertTrue(pixelReport.contains("[UP] Shizuku / rish Bridge"));
+        assertEquals(100, StudioAiHealthMonitor.computeHealthScore(10, 0, 0, 0));
+        assertEquals(99, StudioAiHealthMonitor.computeHealthScore(8, 2, 0, 0));
+        assertTrue(StudioAiHealthMonitor.computeHealthScore(7, 0, 2, 1) < 90);
+        assertEquals(0, StudioAiHealthMonitor.computeHealthScore(0, 0, 0, 5));
 
-        StudioDiagnosticsDoctor.Snapshot samsungSnap = new StudioDiagnosticsDoctor.Snapshot(
-            "samsung", "SM-S938B", "15", 35, "arm64-v8a", 4096L, 8, "8 cores",
-            5120, 12288, false, 90, 30.0f, true, false, true, true, true, false,
-            Collections.emptyList(), Collections.emptyList(), 0
+        assertTrue(StudioAiHealthMonitor.isHealthReportRequest("/health"));
+        assertTrue(StudioAiHealthMonitor.isHealthReportRequest("Give me an app health report"));
+        assertTrue(StudioAiHealthMonitor.isHealthReportRequest("Can you check all modules and give a status report?"));
+        assertFalse(StudioAiHealthMonitor.isHealthReportRequest("how do I grep recursively in linux?"));
+
+        StudioAiHealthMonitor.AuditReport sample = new StudioAiHealthMonitor.AuditReport(
+            1700000000000L, 96, 8, 1, 1, 0,
+            "Google Pixel 9 Pro (Android 16 / API 36)",
+            "Local llama.cpp (Qwen2.5-Coder)", true,
+            Arrays.asList(
+                new StudioAiHealthMonitor.ModuleCheck("Native Loopback Bridges", StudioAiHealthMonitor.Status.FIXED,
+                    "All 4 bridges recovered", "Restarted 1 stopped bridge"),
+                new StudioAiHealthMonitor.ModuleCheck("AI Suite & Loaded Model", StudioAiHealthMonitor.Status.OK,
+                    "Local llama.cpp ready", null)
+            ),
+            Collections.singletonList("Restarted 1 stopped bridge")
         );
-        String samsungReport = StudioDiagnosticsDoctor.formatPlainReport(samsungSnap);
-        assertTrue(samsungReport.contains("Samsung One UI tip"));
+        String structured = sample.toStructuredReportText();
+        assertTrue(structured.contains("Overall Score: 96%"));
+        assertTrue(structured.contains("[FIXED] Native Loopback Bridges"));
+        assertTrue(structured.contains("Auto-Fixes Applied (1):"));
+        assertTrue(sample.toCompactSummaryLine().contains("Health 96%"));
+    }
+
+    @Test
+    public void aiAppOptimizerTunesHardwareTriagesErrorsAndFormatsTitles() {
+        // Hardware auto-tuner (big.LITTLE thermal-safe thread & RAM context sizing)
+        assertEquals(4, StudioAiAppOptimizer.computeRecommendedLlamaThreads(8));
+        assertEquals(2, StudioAiAppOptimizer.computeRecommendedLlamaThreads(4));
+        assertEquals(6, StudioAiAppOptimizer.computeRecommendedLlamaThreads(16));
+
+        assertEquals(2048, StudioAiAppOptimizer.computeRecommendedLlamaContext(6L * 1024L * 1024L * 1024L));
+        assertEquals(4096, StudioAiAppOptimizer.computeRecommendedLlamaContext(8L * 1024L * 1024L * 1024L));
+        assertEquals(8192, StudioAiAppOptimizer.computeRecommendedLlamaContext(16L * 1024L * 1024L * 1024L));
+
+        // Deterministic error triage
+        StudioAiAppOptimizer.ErrorDiagnosis dpkgDiag =
+            StudioAiAppOptimizer.triageErrorLocally("apt", "E: Could not get lock /var/lib/dpkg/lock-frontend");
+        assertNotNull(dpkgDiag.suggestedCommand);
+        assertTrue(dpkgDiag.suggestedCommand.contains("dpkg --configure -a"));
+
+        StudioAiAppOptimizer.ErrorDiagnosis phantomDiag =
+            StudioAiAppOptimizer.triageErrorLocally("session", "bash crashed (signal 9, exit 137)");
+        assertTrue(phantomDiag.explanation.contains("Phantom Process Killer"));
+
+        StudioAiAppOptimizer.ErrorDiagnosis cmdDiag =
+            StudioAiAppOptimizer.triageErrorLocally("bash", "bash: jq: command not found");
+        assertEquals("pkg search jq", cmdDiag.suggestedCommand);
+
+        // Smart session titles
+        assertEquals("python3 · server.py", StudioAiAppOptimizer.deriveSmartSessionTitle("python3 -u /tmp/server.py --port 8080", "/tmp"));
+        assertEquals("termux-app", StudioAiAppOptimizer.deriveSmartSessionTitle("bash", "/data/data/com.termux/files/home/projects/termux-app"));
     }
 
     @Test
@@ -184,5 +223,64 @@ public class StudioNativeUpgradesUnitTest {
             server.stop();
             assertFalse(server.isRunning());
         }
+    }
+
+    @Test
+    public void quickCommandsCatalogIsCompleteFilteredAndExcludesRemovedTools() {
+        java.util.List<StudioQuickCommandsDialog.CommandItem> all = StudioQuickCommandsDialog.getCatalog();
+        assertTrue(all.size() >= 20);
+        boolean foundRish = false;
+        boolean foundPlaceholder = false;
+        for (StudioQuickCommandsDialog.CommandItem item : all) {
+            assertFalse("Removed watchdog CLI must not appear in Quick Commands",
+                item.command.contains("studio-doctor"));
+            if ("rish".equals(item.command)) foundRish = true;
+            if (item.hasPlaceholder) foundPlaceholder = true;
+        }
+        assertTrue(foundRish);
+        assertTrue(foundPlaceholder);
+
+        java.util.List<StudioQuickCommandsDialog.CommandItem> rishMatches = StudioQuickCommandsDialog.filterCatalog("RISH");
+        assertFalse(rishMatches.isEmpty());
+        assertEquals(all.size(), StudioQuickCommandsDialog.filterCatalog("   ").size());
+        assertTrue(StudioQuickCommandsDialog.filterCatalog("zzznonexistentcommand999").isEmpty());
+    }
+
+    @Test
+    public void fontSizeConversionClampsAndRoundTripsAcrossDensities() {
+        float density = 3.0f;
+        int minPx = 12;
+        int maxPx = 256;
+        int defaultPx = StudioPrefsManager.fontPtToPx(StudioPrefsManager.TERMINAL_FONT_DEFAULT_PT, density, minPx, maxPx);
+        assertEquals(36, defaultPx);
+        assertEquals(12, StudioPrefsManager.fontPxToPt(defaultPx, density));
+
+        // Clamping extremes
+        assertEquals(18, StudioPrefsManager.fontPtToPx(1, density, minPx, maxPx));
+        assertEquals(StudioPrefsManager.TERMINAL_FONT_MIN_PT, StudioPrefsManager.fontPxToPt(4, density));
+        assertEquals(StudioPrefsManager.TERMINAL_FONT_MAX_PT, StudioPrefsManager.fontPxToPt(256, density));
+    }
+
+    @Test
+    public void foldableSupportAdaptsForPixelProFoldUnfoldedAndCoverDisplays() {
+        android.content.res.Configuration cover = new android.content.res.Configuration();
+        cover.screenWidthDp = 412;
+        assertFalse(StudioFoldableSupport.isExpandedDisplay(cover));
+        assertEquals(-1, StudioFoldableSupport.computeDialogMaxWidthPx(1080, 412, 2.625f));
+        assertEquals(Math.round(280f * 2.625f), StudioFoldableSupport.computeDrawerWidthPx(412, 2.625f));
+        assertEquals(Math.round(18f * 2.625f), StudioFoldableSupport.computeHudHorizontalPaddingPx(412, 2.625f));
+
+        android.content.res.Configuration unfolded = new android.content.res.Configuration();
+        unfolded.screenWidthDp = 790;
+        assertTrue(StudioFoldableSupport.isExpandedDisplay(unfolded));
+        int dialogMaxW = StudioFoldableSupport.computeDialogMaxWidthPx(2076, 790, 2.625f);
+        assertTrue(dialogMaxW > 0 && dialogMaxW < 2076);
+        assertEquals(Math.round(320f * 2.625f), StudioFoldableSupport.computeDrawerWidthPx(790, 2.625f));
+        assertEquals(Math.round(24f * 2.625f), StudioFoldableSupport.computeHudHorizontalPaddingPx(790, 2.625f));
+
+        int unfoldedSidebar = StudioFoldableSupport.computeSidebarTargetWidthPx(2076, 2.625f, true);
+        int coverSidebar = StudioFoldableSupport.computeSidebarTargetWidthPx(1080, 2.625f, false);
+        assertTrue(unfoldedSidebar > coverSidebar);
+        assertTrue(unfoldedSidebar < 2076 / 2);
     }
 }

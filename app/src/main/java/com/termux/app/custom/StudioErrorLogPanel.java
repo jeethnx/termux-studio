@@ -284,6 +284,24 @@ public final class StudioErrorLogPanel {
         srcView.setAlpha(0.85f);
         meta.addView(srcView);
 
+        View metaSpacer = new View(mActivity);
+        meta.addView(metaSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView aiFixBtn = new TextView(mActivity);
+        aiFixBtn.setText("AI Fix");
+        aiFixBtn.setTextSize(10f);
+        aiFixBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        aiFixBtn.setTextColor(Color.WHITE);
+        aiFixBtn.setPadding(dp(7), dp(2), dp(7), dp(2));
+        GradientDrawable fixBg = new GradientDrawable();
+        fixBg.setCornerRadius(dp(999));
+        fixBg.setColor(StudioThemeEngine.getActivePalette(mActivity).primary);
+        aiFixBtn.setBackground(fixBg);
+        aiFixBtn.setClickable(true);
+        aiFixBtn.setFocusable(true);
+        aiFixBtn.setOnClickListener(v -> showAiErrorFixDialog(entry));
+        meta.addView(aiFixBtn);
+
         row.addView(meta);
 
         TextView msgView = new TextView(mActivity);
@@ -294,6 +312,73 @@ public final class StudioErrorLogPanel {
         row.addView(msgView);
 
         return row;
+    }
+
+    private void showAiErrorFixDialog(@NonNull StudioErrorLogManager.Entry entry) {
+        if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
+
+        LinearLayout container = new LinearLayout(mActivity);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        container.setPadding(pad, dp(10), pad, dp(10));
+
+        TextView body = new TextView(mActivity);
+        body.setTextSize(13f);
+        body.setTextColor(0xFFECEFF1);
+        body.setText("Analyzing error with " + StudioAiHealthMonitor.describeLoadedAi(mActivity) + "…");
+        container.addView(body);
+
+        TextView runFixBtn = new TextView(mActivity);
+        runFixBtn.setText("Run Suggested Fix in Terminal");
+        runFixBtn.setTextSize(12.5f);
+        runFixBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        runFixBtn.setTextColor(Color.WHITE);
+        runFixBtn.setGravity(Gravity.CENTER);
+        runFixBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setCornerRadius(dp(18));
+        btnBg.setColor(StudioThemeEngine.getActivePalette(mActivity).primary);
+        runFixBtn.setBackground(btnBg);
+        runFixBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = dp(12);
+        container.addView(runFixBtn, btnLp);
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder builder =
+            StudioDialogHelper.newThemedBuilder(mActivity)
+                .setTitle("AI Error Doctor")
+                .setView(container)
+                .setPositiveButton("Close", null);
+
+        androidx.appcompat.app.AlertDialog dialog = StudioDialogHelper.showThemedDialog(mActivity, builder);
+        StudioAiAppOptimizer.diagnoseErrorWithLoadedAi(
+            mActivity,
+            entry.source,
+            entry.message,
+            diagnosis -> {
+                if (mActivity.isFinishing() || mActivity.isDestroyed()) return;
+                StringBuilder sb = new StringBuilder();
+                sb.append(diagnosis.fromLoadedAi ? "[Loaded AI Diagnosis]\n" : "[Instant Local Diagnosis]\n");
+                sb.append(diagnosis.explanation);
+                if (diagnosis.suggestedCommand != null && !diagnosis.suggestedCommand.isEmpty()) {
+                    sb.append("\n\nSuggested fix command:\n$ ").append(diagnosis.suggestedCommand);
+                    runFixBtn.setVisibility(View.VISIBLE);
+                    runFixBtn.setOnClickListener(v -> {
+                        com.termux.terminal.TerminalSession session = mActivity.getCurrentSession();
+                        if (session != null && session.isRunning()) {
+                            session.write(diagnosis.suggestedCommand + "\n");
+                            hide();
+                            dialog.dismiss();
+                        } else {
+                            android.widget.Toast.makeText(mActivity,
+                                "No active terminal session to run fix", android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+                body.setText(sb.toString());
+                StudioFontHelper.applyGlobalFont(mActivity, container);
+            });
     }
 
     private int severityColor(@NonNull StudioErrorLogManager.Severity severity) {

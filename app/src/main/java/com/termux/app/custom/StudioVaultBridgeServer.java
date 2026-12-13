@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>Terminal {@code -v} Vault flag editing &amp; PIN-protected execution ({@code nano file.txt -v},
  *       {@code vim deploy.sh -v}, executing vault-locked scripts).</li>
  *   <li>Renew Protocol CLI ({@code renew session|debian|ubuntu|alpine|termux|ai|filesystem|settings|TERMUX}).</li>
- *   <li>Diagnostics ({@code studio-doctor}), Local Tunnel ({@code studio-tunnel}), and Clipboard History ({@code studio-clip}).</li>
+ *   <li>Local Tunnel ({@code studio-tunnel}), Clipboard History ({@code studio-clip}), and AI Health Monitor.</li>
  * </ul>
  */
 public final class StudioVaultBridgeServer {
@@ -213,18 +213,6 @@ public final class StudioVaultBridgeServer {
                     }
                     String encoded = Base64.encodeToString(msg.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                     StudioBridgeSupport.writeLine(out, (ok ? "OK " : "ERR ") + encoded);
-                    break;
-                }
-
-                case "DOCTOR": {
-                    java.util.List<String> cliArgs = new java.util.ArrayList<>();
-                    for (int i = 1; i < parts.length; i++) {
-                        cliArgs.add(StudioBridgeSupport.decodeBase64(parts[i]));
-                    }
-                    Activity fg = NativeSecretSafeMonitor.getInstance().getAttachedActivity();
-                    StudioDiagnosticsDoctor.CliResult res = StudioDiagnosticsDoctor.handleDoctorCli(mContext, fg, cliArgs);
-                    String encoded = Base64.encodeToString(res.output.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-                    StudioBridgeSupport.writeLine(out, (res.ok ? "OK " : "ERR ") + encoded);
                     break;
                 }
 

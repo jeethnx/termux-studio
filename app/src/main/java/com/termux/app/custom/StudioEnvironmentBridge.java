@@ -141,7 +141,8 @@ public final class StudioEnvironmentBridge {
             writePortableFromRaw(context, R.raw.bytemixer, new File(binDir, "byte-mixer"));
             writePortableFromRaw(context, R.raw.usb_bridge, new File(binDir, "usb-bridge"));
             writePortableFromRaw(context, R.raw.adb_bridge, new File(binDir, "adb-bridge"));
-            writePortableFromRaw(context, R.raw.studio_doctor, new File(binDir, "studio-doctor"));
+            //noinspection ResultOfMethodCallIgnored
+            new File(binDir, "studio-doctor").delete();
             writePortableFromRaw(context, R.raw.studio_tunnel, new File(binDir, "studio-tunnel"));
             writePortableFromRaw(context, R.raw.studio_clip, new File(binDir, "studio-clip"));
             //noinspection ResultOfMethodCallIgnored

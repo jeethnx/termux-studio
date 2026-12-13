@@ -43,8 +43,8 @@ android {
         applicationId "com.termux"
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
-        versionCode 123
-        versionName "0.119.4-Studio"
+        versionCode 124
+        versionName "0.119.5-Studio"
 
         if (appVersionName) versionName = appVersionName
         validateVersionName(versionName)

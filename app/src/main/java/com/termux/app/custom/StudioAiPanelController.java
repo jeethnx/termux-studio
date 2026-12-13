@@ -266,10 +266,20 @@ public final class StudioAiPanelController {
 
     private int getSidebarTargetWidth() {
         int containerW = getContainerWidth();
-        int proportional = Math.round(containerW * 0.48f);
-        int minW = dp(248);
-        int maxW = Math.max(minW, Math.min(dp(340), Math.round(containerW * 0.68f)));
-        return Math.max(minW, Math.min(maxW, proportional));
+        float density = mActivity.getResources().getDisplayMetrics().density;
+        boolean expanded = StudioFoldableSupport.isExpandedDisplay(mActivity);
+        return StudioFoldableSupport.computeSidebarTargetWidthPx(containerW, density, expanded);
+    }
+
+    /** Re-adapts sidebar / split-pane dimensions cleanly on fold/unfold or rotation transitions. */
+    public void onConfigurationChanged(@NonNull android.content.res.Configuration newConfig) {
+        if (mSplitContainer != null) {
+            mSplitContainer.post(() -> {
+                if (mMode == Mode.SIDEBAR && mSidebarHost != null && mSidebarHost.getVisibility() == View.VISIBLE) {
+                    applySidebarProgress(mSidebarProgress);
+                }
+            });
+        }
     }
 
     private int widthForProgress(float p) {
@@ -1272,7 +1282,7 @@ public final class StudioAiPanelController {
 
         String liveCtx = (mContextProvider != null && StudioAiConfig.isAiFeaturesEnabled(mActivity))
             ? mContextProvider.getLiveTerminalContext() : null;
-        StudioLlamaBackend.getInstance().sendChatStreaming(mActivity, priorHistory, prompt, liveCtx, new StudioLlamaBackend.StreamCallback() {
+        StudioLlamaBackend.StreamCallback chatCallback = new StudioLlamaBackend.StreamCallback() {
             @Override
             public void onToken(@NonNull String delta, @NonNull String fullSoFar) {
                 if (turnId != mActiveChatTurnId) return;
@@ -1302,7 +1312,46 @@ public final class StudioAiPanelController {
                 renderChatHistory();
                 scrollChatToBottom();
             }
-        });
+        };
+        dispatchPromptWithOptionalHealthAudit(priorHistory, prompt, liveCtx, turnId, assistantMsg, false, chatCallback);
+    }
+
+    private void dispatchPromptWithOptionalHealthAudit(@NonNull List<StudioLlamaBackend.ChatMessage> priorHistory,
+                                                       @NonNull String prompt,
+                                                       @Nullable String baseLiveCtx,
+                                                       long turnId,
+                                                       @NonNull StudioLlamaBackend.ChatMessage assistantMsg,
+                                                       boolean isHud,
+                                                       @NonNull StudioLlamaBackend.StreamCallback callback) {
+        if (!StudioAiHealthMonitor.isHealthReportRequest(prompt)) {
+            StudioLlamaBackend.getInstance().sendChatStreaming(mActivity, priorHistory, prompt, baseLiveCtx, callback);
+            return;
+        }
+        if (!isHud) {
+            assistantMsg.content = "Running global AI Health Audit across all modules…";
+            updateLastAssistantBubble(assistantMsg.content);
+        }
+        StudioAiHealthMonitor.runGlobalAuditAsync(
+            mActivity,
+            StudioAiHealthMonitor.isAutoFixEnabled(mActivity),
+            report -> {
+                if (turnId != mActiveChatTurnId) return;
+                String structured = report.toStructuredReportText();
+                if (!StudioAiConfig.isAiLoadedAndReady(mActivity)) {
+                    callback.onComplete(structured
+                        + "\n\n(No AI model/key loaded yet — configure Local llama.cpp, a Local AI Server, or Cloud AI for AI-synthesized health summaries.)");
+                    return;
+                }
+                StringBuilder ctx = new StringBuilder();
+                if (baseLiveCtx != null && !baseLiveCtx.isEmpty()) {
+                    ctx.append(baseLiveCtx).append("\n\n");
+                }
+                ctx.append("FRESH LIVE GLOBAL APP HEALTH AUDIT (report these factual findings concisely to the user, "
+                    + "highlighting overall score, auto-fixes already applied, and exact steps for any warnings/errors):\n");
+                ctx.append(structured);
+                StudioLlamaBackend.getInstance().sendChatStreaming(
+                    mActivity, priorHistory, prompt, ctx.toString(), callback);
+            });
     }
 
     /** Displays a pinned Copilot suggestion/error-fix card at the top of Atlas chat. */
@@ -1442,7 +1491,7 @@ public final class StudioAiPanelController {
 
         String liveCtx = (mContextProvider != null && StudioAiConfig.isAiFeaturesEnabled(mActivity))
             ? mContextProvider.getLiveTerminalContext() : null;
-        StudioLlamaBackend.getInstance().sendChatStreaming(mActivity, priorHistory, prompt, liveCtx, new StudioLlamaBackend.StreamCallback() {
+        StudioLlamaBackend.StreamCallback hudCallback = new StudioLlamaBackend.StreamCallback() {
             @Override
             public void onToken(@NonNull String delta, @NonNull String fullSoFar) {
                 if (turnId != mActiveChatTurnId) return;
@@ -1490,7 +1539,8 @@ public final class StudioAiPanelController {
                 clampHudOutputMaxHeight();
                 renderChatHistory();
             }
-        });
+        };
+        dispatchPromptWithOptionalHealthAudit(priorHistory, prompt, liveCtx, turnId, assistantMsg, true, hudCallback);
     }
 
     /* ------------------------------------------------------------------------------------ */

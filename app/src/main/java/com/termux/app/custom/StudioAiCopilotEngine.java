@@ -1331,6 +1331,9 @@ public final class StudioAiCopilotEngine implements StudioAiPanelController.Term
         TerminalSession session = mActivity.getCurrentSession();
         StringBuilder sb = new StringBuilder();
         sb.append(StudioSystemInventory.buildAiContextSummary(mActivity, getActiveEnvName(), session));
+        sb.append("App Health Monitor: ")
+            .append(StudioAiHealthMonitor.getCompactAiContextSummary(mActivity))
+            .append('\n');
 
         if (session != null) {
             TerminalEmulator emu = session.getEmulator();

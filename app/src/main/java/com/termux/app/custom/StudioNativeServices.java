@@ -111,7 +111,7 @@ public final class StudioNativeServices {
         return ports;
     }
 
-    /** Returns a live health snapshot of all built-in bridges for {@code studio-doctor}. */
+    /** Returns a live health snapshot of all built-in bridges for {@link StudioAiHealthMonitor}. */
     @NonNull
     public static List<BridgeStatus> getBridgeHealthSnapshot(@NonNull Context context) {
         List<BridgeStatus> out = new ArrayList<>();
@@ -290,7 +290,9 @@ public final class StudioNativeServices {
             installWrapper(context, R.raw.bytemixer, new File(bin, "byte-mixer"));
             installWrapper(context, R.raw.usb_bridge, new File(bin, "usb-bridge"));
             installWrapper(context, R.raw.adb_bridge, new File(bin, "adb-bridge"));
-            installWrapper(context, R.raw.studio_doctor, new File(bin, "studio-doctor"));
+            // Clean up removed studio-doctor script if present on upgrade
+            //noinspection ResultOfMethodCallIgnored
+            new File(bin, "studio-doctor").delete();
             installWrapper(context, R.raw.studio_tunnel, new File(bin, "studio-tunnel"));
             installWrapper(context, R.raw.studio_clip, new File(bin, "studio-clip"));
             // Clean up previously provisioned NFC bridge scripts if present on upgrade
@@ -301,13 +303,17 @@ public final class StudioNativeServices {
             //noinspection ResultOfMethodCallIgnored
             new File(bin, "hw-bridge").delete();
 
-            // Install Vault -v flag profile.d shell hook
-            File profileD = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/profile.d");
-            if (!profileD.isDirectory()) //noinspection ResultOfMethodCallIgnored
-                profileD.mkdirs();
-            if (profileD.isDirectory()) {
-                installWrapper(context, R.raw.studio_vault_flag, new File(profileD, "studio_vault_flag.sh"));
+            // Install Vault -v flag hook under $PREFIX/etc/termux-studio/ (sourced only by interactive bash,
+            // never from profile.d where POSIX sh/dash would reject bash array syntax).
+            File studioEtc = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/termux-studio");
+            if (!studioEtc.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                studioEtc.mkdirs();
+            if (studioEtc.isDirectory()) {
+                installWrapper(context, R.raw.studio_vault_flag, new File(studioEtc, "studio_vault_flag.sh"));
             }
+            // Remove legacy profile.d copy so POSIX sh/dash/zsh login shells never fail to parse it.
+            //noinspection ResultOfMethodCallIgnored
+            new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "etc/profile.d/studio_vault_flag.sh").delete();
 
             // Install built-in Termux:API bridge at $PREFIX/libexec/termux-api (replacing any broken
             // symlink pointing to termux-api-broadcast without touching termux-api-broadcast itself).
